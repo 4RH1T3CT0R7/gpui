@@ -66,6 +66,7 @@ pub(crate) struct TestWindowState {
     scale_factor: f32,
     appearance: WindowAppearance,
     decorations: Decorations,
+    pub(crate) top_border: Option<crate::Hsla>,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
 }
@@ -169,6 +170,7 @@ impl TestWindow {
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
+            top_border: None,
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
         })))
@@ -879,5 +881,9 @@ impl PlatformWindow for TestWindow {
 
     fn window_decorations(&self) -> Decorations {
         self.0.lock().decorations
+    }
+
+    fn client_top_border(&self) -> Option<crate::Hsla> {
+        self.0.lock().top_border
     }
 }

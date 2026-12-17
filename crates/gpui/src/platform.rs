@@ -1513,6 +1513,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
+    /// Color of a one-device-pixel frame edge to reserve and paint above the
+    /// window root when the system omits the top edge of its frame.
+    fn client_top_border(&self) -> Option<Hsla> {
+        None
+    }
     fn set_app_id(&mut self, _app_id: &str) {}
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())

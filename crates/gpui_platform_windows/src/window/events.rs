@@ -87,6 +87,10 @@ impl WindowsWindowInner {
                 },
             ),
             WM_THEMECHANGED => self.handle_theme_changed_msg(),
+            WM_DWMCOLORIZATIONCOLORCHANGED => {
+                self.refresh_border_accent();
+                None
+            }
             WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
@@ -1362,7 +1366,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_system_settings_changed(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -1381,6 +1385,7 @@ impl WindowsWindowInner {
 
             self.system_settings().update(wparam.0);
         } else {
+            self.refresh_border_accent();
             self.handle_system_theme_changed(handle, lparam)?;
         };
 

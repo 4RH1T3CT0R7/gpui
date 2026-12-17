@@ -4193,7 +4193,7 @@ impl Window {
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
-        let root_size = {
+        let mut root_size = {
             #[cfg(any(feature = "inspector", debug_assertions))]
             {
                 if self.inspector.is_some() {
@@ -4214,6 +4214,12 @@ impl Window {
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
+        let top_border = self.platform_window.client_top_border();
+        let mut root_origin = Point::default();
+        if top_border.is_some() {
+            root_origin.y = px(1.0 / scale_factor);
+            root_size.height = (root_size.height - root_origin.y).max(px(0.));
+        }
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
@@ -4224,7 +4230,7 @@ impl Window {
             .as_mut()
             .unwrap()
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+        root_element.prepaint_as_root(root_origin, root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
@@ -4244,7 +4250,7 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
-            element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+            element.prepaint_as_root(root_origin, root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
         } else if let Some(element) = cx.prepaint_drag_preview(self) {
@@ -4279,6 +4285,16 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+
+        if let Some(color) = top_border {
+            self.paint_quad(crate::fill(
+                Bounds::new(
+                    Point::default(),
+                    size(self.viewport_size.width, root_origin.y),
+                ),
+                color,
+            ));
+        }
 
         #[cfg(feature = "profiler")]
         self.window_profiler
@@ -10130,6 +10146,49 @@ mod tests {
             } else {
                 root
             }
+        }
+    }
+
+    #[test]
+    fn client_top_border_reserves_one_device_pixel() {
+        let mut cx = TestAppContext::single();
+        let child_bounds = Rc::new(Cell::new(Bounds::default()));
+        let window = cx.add_window({
+            let child_bounds = child_bounds.clone();
+            move |_, _| RootView {
+                explicit_size: false,
+                child_bounds,
+            }
+        });
+        let mut platform = cx.test_window(window.into());
+        platform.simulate_scale_factor_change(1.25);
+        for (active, color) in [
+            (true, Some(crate::red())),
+            (false, Some(crate::blue())),
+            (true, None),
+        ] {
+            platform.0.lock().top_border = color;
+            platform.simulate_active_status_change(active);
+            platform.simulate_frame_request(RequestFrameOptions::default());
+            cx.update_window(window.into(), |_, window, _| {
+                let viewport = window.viewport_size();
+                let child = child_bounds.get();
+                assert_eq!(child.top(), if color.is_some() { px(0.8) } else { px(0.) });
+                assert_eq!(child.bottom(), viewport.height);
+                let quads = window.painted_quads();
+                if let Some(color) = color {
+                    let [border] = quads.as_slice() else {
+                        panic!("expected one border")
+                    };
+                    assert_eq!(border.bounds.origin, Point::default());
+                    assert_eq!(border.bounds.size.height, ScaledPixels(1.));
+                    assert_eq!(border.bounds.size.width, viewport.width.scale(1.25));
+                    assert_eq!(border.background, color.into());
+                } else {
+                    assert!(quads.is_empty());
+                }
+            })
+            .unwrap();
         }
     }
 

@@ -212,12 +212,50 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
+    client_top_border: Option<ClientTopBorder>,
     pub(crate) handle: AnyWindowHandle,
     hide_title_bar: bool,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
     parent_hwnd: Option<HWND>,
+}
+
+#[derive(Default)]
+struct ClientTopBorder {
+    accent: Cell<Option<Hsla>>,
+    refresh: Cell<Option<Task<()>>>,
+}
+
+impl ClientTopBorder {
+    fn accent_color() -> Option<Hsla> {
+        let dwm = windows_registry::CURRENT_USER
+            .open(r"Software\Microsoft\Windows\DWM")
+            .ok()?;
+        if dwm.get_u32("ColorPrevalence").ok()? != 1 {
+            return None;
+        }
+        let color = rgb(dwm.get_u32("ColorizationColor").ok()?);
+        let balance = match dwm.get_u32("ColorizationColorBalance").ok()? {
+            percent @ 0..=100 => percent,
+            _ => 80,
+        };
+        Some(
+            rgb(0xd9d9d9)
+                .blend(color.opacity(balance as f32 / 100.))
+                .into(),
+        )
+    }
+
+    fn active_color(&self, build: u32) -> Hsla {
+        self.accent.get().unwrap_or_else(|| {
+            if build < 17763 {
+                white()
+            } else {
+                rgba(0x262626a8).into()
+            }
+        })
+    }
 }
 
 impl WindowsWindowState {
@@ -554,8 +592,29 @@ impl WindowsWindowInner {
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
             system_settings: WindowsSystemSettings::new(),
+            client_top_border: context.client_top_border.take(),
             parent_hwnd: context.parent_hwnd,
         }))
+    }
+
+    fn refresh_border_accent(self: &Rc<Self>) {
+        let Some(border) = &self.client_top_border else {
+            return;
+        };
+        let window = Rc::downgrade(self);
+        let executor = &self.resources.executor;
+        let accent = executor
+            .background_executor()
+            .spawn(async { ClientTopBorder::accent_color() });
+        border.refresh.set(Some(executor.spawn(async move {
+            let accent = accent.await;
+            if let Some(window) = window.upgrade()
+                && let Some(border) = &window.client_top_border
+                && border.accent.replace(accent) != accent
+            {
+                window.state.force_render_pending.set(true);
+            }
+        })));
     }
 
     /// Places the still-hidden window so its visible frame covers `frame`.
@@ -714,6 +773,7 @@ struct Callbacks {
 
 struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
+    client_top_border: Option<ClientTopBorder>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
     display: WindowsDisplay,
@@ -840,8 +900,12 @@ impl WindowResources {
                 }),
             ),
         };
+        let is_popup = params.kind == WindowKind::PopUp;
+        let custom_frame = !is_popup && hide_title_bar;
         let mut context = WindowCreateContext {
             inner: None,
+            client_top_border: (custom_frame && windows_build_number < 22000)
+                .then(ClientTopBorder::default),
             handle,
             hide_title_bar,
             display: if fullscreen { target } else { display },
@@ -882,13 +946,13 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
         }
+        this.refresh_border_accent();
         this.place_requested_frame(
             requested_frame,
-            !is_popup && hide_title_bar && windows_build_number >= 22000,
+            custom_frame && windows_build_number >= 22000,
         )
         .log_err();
         if this.state.is_maximized() && target.handle != display.handle {
@@ -977,6 +1041,18 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
+    fn client_top_border(&self) -> Option<Hsla> {
+        let border = self.client_top_border.as_ref()?;
+        if self.is_fullscreen() || self.is_maximized() {
+            return None;
+        }
+        Some(if self.is_active() {
+            border.active_color(self.resources.windows_build_number)
+        } else {
+            rgba(0x55555580).into()
+        })
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.state.bounds()
     }
@@ -2891,6 +2967,28 @@ mod tests {
         })?;
         assert_eq!(captured, Some(load_cursor(CursorStyle::PointingHand)?));
         assert_eq!(released, Some(load_cursor(CursorStyle::Arrow)?));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_title_bar_paints_only_the_missing_frame_edge() -> anyhow::Result<()> {
+        let quads = inspect_window(gpui::WindowBounds::Windowed, None, async |cx, _, _| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.painted_quads()
+            })
+            .unwrap()
+        })?;
+        if crate::util::windows_build_number() < 22000 {
+            let [border] = quads.as_slice() else {
+                panic!("expected a top border on Windows 10");
+            };
+            assert_eq!(border.bounds.top(), gpui::ScaledPixels(0.));
+            assert_eq!(border.bounds.bottom(), gpui::ScaledPixels(1.));
+            assert_eq!(border.background, gpui::rgba(0x55555580).into());
+        } else {
+            assert!(quads.is_empty());
+        }
         Ok(())
     }
 
