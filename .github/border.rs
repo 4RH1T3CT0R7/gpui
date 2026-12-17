@@ -4,8 +4,16 @@ use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelu
 
 struct Probe(u32);
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+}
+
 impl Render for Probe {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let pid = std::env::var("PROBE_PARENT").unwrap().parse().unwrap();
+        // SAFETY: Only the PID of the capture process is passed, with no pointers.
+        unsafe { AllowSetForegroundWindow(pid) };
         div().size_full().bg(rgb(self.0)).border_1().border_color(rgb(0x0000ff))
     }
 }

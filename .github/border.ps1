@@ -22,6 +22,7 @@ $other.Location = [Drawing.Point]::new(0,0)
 $other.Size = [Drawing.Size]::new(140,90)
 $other.Show()
 $failures = @()
+$env:PROBE_PARENT = "$PID"
 function Capture($state) {
     $name = "$Label-$mode-$theme-$state"
     $max = $state -eq 'maximized'
@@ -40,7 +41,8 @@ function Capture($state) {
         try { $g.CopyFromScreen($p.X-$offset,$p.Y-$offset,0,0,$image.Size) } finally { $g.Dispose() }
         $rows = (0..4 | ForEach-Object { $image.GetPixel(200,($offset+$_)).Name }) -join ','
         $focused = [Desktop]::GetForegroundWindow() -eq $h
-        $ready = $focused -eq $active -and [Desktop]::IsZoomed($h) -eq $max -and $rows.Contains('ff0000ff')
+        $target = if ($active) { $h } else { $other.Handle }
+        $ready = [Desktop]::GetForegroundWindow() -eq $target -and [Desktop]::IsZoomed($h) -eq $max -and $rows.Contains('ff0000ff')
         if ($ready -and $last -eq $rows) { $stable++ } else { $stable = 0 }
         $last = $rows
         if ($stable -ge 6 -or $clock.Elapsed.TotalSeconds -gt 10) { break }
@@ -71,10 +73,16 @@ foreach ($mode in 'composition','hwnd') {
             } until ($h -ne 0)
             [void][Desktop]::SetForegroundWindow($h)
             Capture active
-            $other.Hide()
-            $other.Show()
-            $other.Activate()
-            [void][Desktop]::SetForegroundWindow($other.Handle)
+            if (![Desktop]::SetForegroundWindow($other.Handle)) {
+                [void][Desktop]::ShowWindowAsync($h,6)
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while ([Desktop]::GetForegroundWindow() -eq $h -and $clock.Elapsed.TotalSeconds -lt 3) {
+                    [Windows.Forms.Application]::DoEvents()
+                    [void][Desktop]::DwmFlush()
+                }
+                $other.Activate()
+                [void][Desktop]::ShowWindowAsync($h,4)
+            }
             Capture inactive
             [void][Desktop]::SetForegroundWindow($h)
             [void][Desktop]::ShowWindowAsync($h,3)
