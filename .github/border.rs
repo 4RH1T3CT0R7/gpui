@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size};
 
 struct Probe(u32);

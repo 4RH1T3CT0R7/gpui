@@ -71,6 +71,8 @@ foreach ($mode in 'composition','hwnd') {
             } until ($h -ne 0)
             [void][Desktop]::SetForegroundWindow($h)
             Capture active
+            $other.Hide()
+            $other.Show()
             $other.Activate()
             [void][Desktop]::SetForegroundWindow($other.Handle)
             Capture inactive
