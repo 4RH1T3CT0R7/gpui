@@ -1,0 +1,45 @@
+name: Windows 10 border experiment
+on:
+  push:
+    branches: [veykril/win10-border-ci]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: before
+            revision: 284ddd398d15f29b6db90e2fab715c7ea657703c
+          - label: after
+            revision: 7cf8422854ad5ab21fbc8f3acf20383dbd2a847b
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ matrix.revision }}
+          path: source
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - name: Build identical probe on both revisions
+        working-directory: source
+        run: |
+          Copy-Item ../.github/border.rs crates/gpui/examples/hello_world.rs
+          cargo build --locked -p gpui --example hello_world
+      - name: Sample the disposable desktop
+        run: ./.github/border.ps1 ${{ matrix.label }}
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: border-${{ matrix.label }}
+          path: captures/
+          retention-days: 7
+      - name: Check regression test under default features
+        if: always() && matrix.label == 'after'
+        working-directory: source
+        run: cargo test --locked -p gpui_platform_windows --lib custom_title_bar_paints_only_the_missing_frame_edge
