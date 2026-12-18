@@ -122,7 +122,7 @@ impl NativeViews {
         }
     }
 
-    pub(super) fn place(&self, visible: &[PaintNativeView]) -> bool {
+    pub(super) fn place(&self, visible: &[PaintNativeView]) {
         let mut views = self.views.borrow_mut();
         views.retain(|weak| {
             let Some(view) = weak.upgrade() else {
@@ -144,7 +144,6 @@ impl NativeViews {
             }
             true
         });
-        !views.is_empty()
     }
 
     pub(super) fn update_pointer_layer(

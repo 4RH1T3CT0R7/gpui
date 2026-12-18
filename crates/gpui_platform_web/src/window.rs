@@ -923,11 +923,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
-        let mut state = self.inner.state.borrow_mut();
-        state.background_appearance = background;
-        state
-            .renderer
-            .update_transparency(background != WindowBackgroundAppearance::Opaque);
+        self.inner.state.borrow_mut().background_appearance = background;
     }
 
     fn minimize(&self) {
@@ -1073,14 +1069,14 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        // Changing alpha mode rebuilds the pipelines. Keep it stable while
-        // attached views scroll in and out of the viewport.
-        let has_views = self.inner.native_views.place(&scene.native_views);
+        self.inner.native_views.place(&scene.native_views);
         self.inner
             .native_views
             .update_pointer_layer(&scene.native_view_hitboxes, &self.inner.canvas);
         let mut state = self.inner.state.borrow_mut();
-        state.renderer.update_transparency(has_views);
+        let transparent = state.background_appearance != WindowBackgroundAppearance::Opaque
+            || !scene.native_views.is_empty();
+        state.renderer.update_transparency(transparent);
         state.renderer.draw(scene);
         gpui::DrawOutcome::Presented
     }

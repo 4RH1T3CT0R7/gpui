@@ -67,7 +67,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    grayscale_subpixel: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1019,7 +1019,11 @@ impl WgpuRendererCore {
                 &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
-                    write_mask: wgpu::ColorWrites::COLOR,
+                    write_mask: if cfg!(target_family = "wasm") {
+                        wgpu::ColorWrites::ALL
+                    } else {
+                        wgpu::ColorWrites::COLOR
+                    },
                 })],
                 false,
                 subpixel_module,
@@ -1116,12 +1120,16 @@ impl WgpuRenderer {
             return;
         }
         self.surface_config.alpha_mode = new_alpha_mode;
-        let format = SurfaceFormats::of(&self.surface_config).view;
-
-        let Some(core) = self.core_mut() else {
-            return;
-        };
-        core.rebuild_pipelines(format, new_alpha_mode);
+        // Browser compositing reads the framebuffer, not the fragment output.
+        // Both blend conventions accumulate premultiplied pixels over transparent
+        // black, so changing canvas alpha mode doesn't require new pipelines.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let format = SurfaceFormats::of(&self.surface_config).view;
+            if let Some(core) = self.core_mut() {
+                core.rebuild_pipelines(format, new_alpha_mode);
+            }
+        }
 
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
@@ -1385,6 +1393,7 @@ impl WgpuRendererCore {
         &self.resources
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rebuild_pipelines(
         &mut self,
         surface_format: wgpu::TextureFormat,
@@ -1476,7 +1485,10 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            // A cached glyph may have been rasterized before the view appeared.
+            grayscale_subpixel: u32::from(
+                cfg!(target_family = "wasm") && !scene.native_views.is_empty(),
+            ),
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
