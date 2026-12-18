@@ -1191,8 +1191,15 @@ impl FrameRecords {
         found
     }
 
-    /// Marks the first visible occurrence of each native view in prepaint order as
-    /// `BlockMouse` and duplicates as `Normal`.
+    // The browser already delivers wheel events over exposed HTML directly
+    // to the DOM. A wheel event that reached GPUI through a blocking overlay
+    // must still be able to scroll its ancestors.
+    const NATIVE_VIEW_HITBOX: crate::HitboxBehavior = cfg_select! {
+        target_family = "wasm" => crate::HitboxBehavior::BlockMouseExceptScroll,
+        _ => crate::HitboxBehavior::BlockMouse,
+    };
+
+    /// Only the first visible occurrence of each native view blocks input.
     pub(crate) fn prepare_native_view_hitboxes(&mut self) {
         if self.native_view_hitboxes.is_empty() {
             return;
@@ -1214,7 +1221,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 hitbox.behavior = if seen.insert(native_id) {
-                    crate::HitboxBehavior::BlockMouse
+                    Self::NATIVE_VIEW_HITBOX
                 } else {
                     crate::HitboxBehavior::Normal
                 };
@@ -1243,7 +1250,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 let behavior = if kept.contains(&hitbox.id) {
-                    crate::HitboxBehavior::BlockMouse
+                    Self::NATIVE_VIEW_HITBOX
                 } else {
                     crate::HitboxBehavior::Normal
                 };

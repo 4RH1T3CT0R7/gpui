@@ -1,11 +1,15 @@
-use gpui::{Bounds, NativeViewId, PaintNativeView, Rgba, ScaledPixels};
+use gpui::{Bounds, HitboxId, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlCanvasElement, HtmlElement};
 
-pub(super) struct NativeViews {
-    pub(super) container: HtmlElement,
+pub(crate) struct NativeViews {
+    pub(crate) container: HtmlElement,
+    pub(crate) pointer_layer: HtmlElement,
+    pub(super) blockers: RefCell<Vec<(HitboxId, Bounds<ScaledPixels>)>>,
+    path: RefCell<String>,
     css_scale: Cell<(f32, f32)>,
     views: RefCell<Vec<Weak<Attachment>>>,
 }
@@ -42,8 +46,16 @@ impl NativeViews {
             .replace_with_with_node_1(&container)
             .map_err(dom_error)?;
         container.append_child(canvas).map_err(dom_error)?;
+        // Clip a transparent hit target, never the canvas: a translucent
+        // GPUI overlay must remain visible even where clicks pass through.
+        let pointer_layer = div(document)?;
+        pointer_layer.style().set_css_text("display:none;position:absolute;inset:0;touch-action:none;user-select:none;-webkit-user-select:none");
+        container.append_child(&pointer_layer).map_err(dom_error)?;
         Ok(Self {
             container,
+            pointer_layer,
+            blockers: RefCell::default(),
+            path: RefCell::default(),
             css_scale: Cell::new((1., 1.)),
             views: RefCell::default(),
         })
@@ -63,7 +75,6 @@ impl NativeViews {
             .owner_document()
             .ok_or_else(|| anyhow::anyhow!("window has no document"))?;
         let host = div(&document)?;
-        host.set_inert(true);
         host.style().set_css_text("display:none");
         host.append_child(&element).map_err(dom_error)?;
         self.container
@@ -85,28 +96,102 @@ impl NativeViews {
         self.css_scale.set((x, y));
     }
 
-    pub(super) fn place(&self, visible: &[PaintNativeView]) -> bool {
+    pub(crate) fn focused(&self) -> Option<NativeViewId> {
+        let active = self.container.owner_document()?.active_element()?;
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|view| view.host.contains(Some(&active)))
+            .map(|view| view.id)
+    }
+
+    pub(super) fn focus(&self, id: NativeViewId) {
+        let view = self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|view| view.id == id);
+        if let Some(view) = view
+            && self.focused() != Some(id)
+        {
+            let options = web_sys::FocusOptions::new();
+            options.set_prevent_scroll(true);
+            let _ = view.element.focus_with_options(&options);
+        }
+    }
+
+    pub(super) fn place(&self, visible: &[PaintNativeView], canvas: &HtmlCanvasElement) -> bool {
         let mut views = self.views.borrow_mut();
+        let mut holes = Vec::new();
         views.retain(|weak| {
             let Some(view) = weak.upgrade() else {
                 return false;
             };
-            let placement = visible
+            let paint = visible
                 .iter()
                 .enumerate()
-                .find(|(_, paint)| paint.id == view.id)
-                .map(|(order, paint)| Placement {
-                    bounds: paint.bounds,
-                    clip: paint.bounds.intersect(&paint.content_mask.bounds),
-                    css_scale: self.css_scale.get(),
-                    order: visible.len() - order,
-                    background: paint.background.into(),
-                });
+                .find(|(_, paint)| paint.id == view.id);
+            if let Some((_, paint)) = paint {
+                let blockers = self.blockers.borrow();
+                if let Some(index) = blockers.iter().position(|(id, _)| *id == paint.hitbox_id) {
+                    let mut regions = vec![paint.bounds.intersect(&paint.content_mask.bounds)];
+                    for (_, blocker) in &blockers[..index] {
+                        subtract(&mut regions, *blocker);
+                    }
+                    holes.extend(regions);
+                }
+            }
+            let placement = paint.map(|(order, paint)| Placement {
+                bounds: paint.bounds,
+                clip: paint.bounds.intersect(&paint.content_mask.bounds),
+                css_scale: self.css_scale.get(),
+                order: visible.len() - order,
+                background: paint.background.into(),
+            });
             if view.placement.replace(placement) != placement {
                 view.place(placement);
             }
             true
         });
+        let mut path = String::new();
+        if !holes.is_empty() {
+            let (x, y) = self.css_scale.get();
+            write!(
+                &mut path,
+                "path(evenodd, 'M0 0H{}V{}H0Z",
+                canvas.width() as f32 * x,
+                canvas.height() as f32 * y
+            )
+            .unwrap();
+            for rect in holes {
+                write!(
+                    &mut path,
+                    "M{} {}H{}V{}H{}Z",
+                    rect.left().as_f32() * x,
+                    rect.top().as_f32() * y,
+                    rect.right().as_f32() * x,
+                    rect.bottom().as_f32() * y,
+                    rect.left().as_f32() * x
+                )
+                .unwrap();
+            }
+            path.push_str("')");
+        }
+        let mut old = self.path.borrow_mut();
+        if *old != path {
+            let style = self.pointer_layer.style();
+            if path.is_empty() {
+                let _ = style.set_property("display", "none");
+                let _ = canvas.style().remove_property("pointer-events");
+            } else {
+                let _ = style.set_property("clip-path", &path);
+                let _ = style.set_property("display", "block");
+                let _ = canvas.style().set_property("pointer-events", "none");
+            }
+            *old = path;
+        }
         !views.is_empty()
     }
 }
@@ -126,7 +211,7 @@ impl Attachment {
         };
         // Clip rather than resize the element when it scrolls out of view.
         self.host.style().set_css_text(&format!(
-            "position:absolute;pointer-events:none;contain:strict;z-index:-{};\
+            "position:absolute;contain:strict;z-index:-{};\
              left:{}px;top:{}px;width:{}px;height:{}px;\
              clip-path:inset({}px {}px {}px {}px);background:#{:08x}",
             order,
@@ -140,6 +225,34 @@ impl Attachment {
             (clip.left() - bounds.left()).as_f32() * x,
             u32::from(background),
         ));
+    }
+}
+
+// Keep the holes disjoint: overlapping cuts would cancel in an even-odd path.
+fn subtract(regions: &mut Vec<Bounds<ScaledPixels>>, blocker: Bounds<ScaledPixels>) {
+    for i in (0..regions.len()).rev() {
+        let rect = regions[i];
+        let clip = rect.intersect(&blocker);
+        if clip.is_empty() {
+            continue;
+        }
+        regions.swap_remove(i);
+        for piece in [
+            Bounds::from_corners(rect.origin, point(rect.right(), clip.top())),
+            Bounds::from_corners(point(rect.left(), clip.bottom()), rect.bottom_right()),
+            Bounds::from_corners(
+                point(rect.left(), clip.top()),
+                point(clip.left(), clip.bottom()),
+            ),
+            Bounds::from_corners(
+                point(clip.right(), clip.top()),
+                point(rect.right(), clip.bottom()),
+            ),
+        ] {
+            if !piece.is_empty() {
+                regions.push(piece);
+            }
+        }
     }
 }
 

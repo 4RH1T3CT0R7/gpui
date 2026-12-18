@@ -2370,6 +2370,23 @@ impl Window {
                     .log_err();
             })
         });
+        #[cfg(target_family = "wasm")]
+        platform_window.on_html_blur({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        if window
+                            .focus
+                            .and_then(|id| window.native_view_for_focus(id))
+                            .is_some()
+                        {
+                            window.blur(cx);
+                        }
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_move_tab_to_new_window({
             let mut cx = cx.to_async();
             Box::new(move || {
@@ -4090,6 +4107,20 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
+        #[cfg(target_family = "wasm")]
+        if !self.rendered_frame.scene.native_views.is_empty() {
+            let mut blockers = Vec::new();
+            self.rendered_frame.records.hitboxes_rev(|hitbox| {
+                if hitbox.behavior != HitboxBehavior::Normal {
+                    let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                    if !bounds.is_empty() {
+                        blockers.push((hitbox.id, self.snap_bounds(bounds)));
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            self.platform_window.set_html_hitboxes(&blockers);
+        }
         let outcome = self.platform_window.draw(&self.rendered_frame.scene);
         match outcome {
             crate::DrawOutcome::Presented => {

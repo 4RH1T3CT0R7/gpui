@@ -13,21 +13,12 @@ export function createVideo() {
     video.playsInline = true;
     video.loop = true;
     video.style.cssText = "width:100%;height:100%;background:#182332";
+    video.crossOrigin = "anonymous";
+    video.src = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4";
     return video;
 }
-export function toggleVideo(video) {
-    if (!video.src || video.error) {
-        const picker = document.createElement("input");
-        picker.type = "file";
-        picker.accept = "video/*";
-        picker.onchange = () => {
-            if (!picker.files.length) return;
-            if (video.src) URL.revokeObjectURL(video.src);
-            video.src = URL.createObjectURL(picker.files[0]);
-            video.play().catch(console.error);
-        };
-        picker.click();
-    } else if (video.paused) {
+export function setPlaying(video, playing) {
+    if (playing) {
         video.play().catch(console.error);
     } else {
         video.pause();
@@ -37,8 +28,8 @@ export function toggleVideo(video) {
 extern "C" {
     #[wasm_bindgen(js_name = createVideo)]
     fn create_video() -> HtmlVideoElement;
-    #[wasm_bindgen(js_name = toggleVideo)]
-    fn toggle_video(video: &HtmlVideoElement);
+    #[wasm_bindgen(js_name = setPlaying)]
+    fn set_playing(video: &HtmlVideoElement, playing: bool);
 }
 
 struct Movie {
@@ -48,39 +39,30 @@ struct Movie {
 
 impl Render for Movie {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let playback = div()
+            .id("playback")
+            .absolute()
+            .bottom_4()
+            .left_4()
+            .w(px(84.))
+            .py_2()
+            .bg(rgba(0x10151ee6))
+            .hover(|style| style.bg(rgb(0x345578)))
+            .rounded_md()
+            .flex()
+            .justify_center()
+            .child(if self.video.paused() { "Play" } else { "Pause" });
         let overlay = div()
-            .id("play")
+            .id("video-overlay")
+            .block_mouse_except_scroll()
             .absolute()
             .inset_0()
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, _| toggle_video(&this.video)))
-            .child(
-                div()
-                    .absolute()
-                    .bottom_4()
-                    .left_4()
-                    .px_3()
-                    .py_2()
-                    .bg(rgba(0x000000aa))
-                    .rounded_md()
-                    .child("GPUI overlay"),
-            )
-            .child(
-                div()
-                    .id("fullscreen")
-                    .absolute()
-                    .bottom_4()
-                    .right_4()
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(0x20334b))
-                    .rounded_md()
-                    .child("Fullscreen")
-                    .on_click(|_, window, cx| {
-                        cx.stop_propagation();
-                        window.toggle_fullscreen();
-                    }),
-            );
+            .on_click(cx.listener(|this, _, _, cx| {
+                set_playing(&this.video, this.video.paused());
+                cx.notify();
+            }))
+            .child(playback);
         let movie = div()
             .relative()
             .w_full()
@@ -96,7 +78,7 @@ impl Render for Movie {
             .flex_col()
             .p_6()
             .gap_4()
-            .child("Click to choose a video, then click to pause or play. Scroll to test clipping.")
+            .child("Flower · MDN (CC0)")
             .child(
                 div()
                     .id("scroll")
@@ -104,12 +86,9 @@ impl Render for Movie {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(movie)
-                    .child(
-                        div()
-                            .h(px(800.))
-                            .pt_4()
-                            .child("Scroll back up to the video."),
-                    ),
+                    .child(div().h(px(800.)).pt_4().child(
+                        "The browser plays the HTML video. GPUI renders the play/pause button.",
+                    )),
             )
     }
 }
@@ -125,8 +104,7 @@ fn main() {
                 .expect("load example font");
             cx.open_window(Default::default(), |window, cx| {
                 let video = create_video();
-                let view = NativeView::from_html_element(video.clone().into(), window, cx)
-                    .expect("mount video");
+                let view = NativeView::new(video.clone().into(), window, cx).expect("mount video");
                 cx.new(|_| Movie { video, view })
             })
             .detach_and_log_err(cx);

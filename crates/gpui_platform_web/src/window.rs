@@ -21,6 +21,9 @@ mod native_views;
 
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
+    pub(crate) native_focus: Option<Box<dyn FnMut(gpui::NativeViewId)>>,
+    pub(crate) html_blur: Option<Box<dyn FnMut()>>,
+    pub(crate) native_key: Option<Box<dyn FnMut(gpui::KeyDownEvent) -> bool>>,
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     pub(crate) active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -55,7 +58,7 @@ pub(crate) struct WebWindowMutableState {
 pub(crate) struct WebWindowInner {
     pub(crate) browser_window: web_sys::Window,
     pub(crate) canvas: web_sys::HtmlCanvasElement,
-    native_views: native_views::NativeViews,
+    pub(crate) native_views: native_views::NativeViews,
     pub(crate) ime_mirror: ImeMirror,
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
@@ -812,6 +815,7 @@ impl PlatformWindow for WebWindow {
             move || {
                 if let Some(inner) = inner.upgrade()
                     && !inner.ime_mirror.virtual_keyboard_enabled()
+                    && inner.native_views.focused().is_none()
                     && inner.state.borrow().is_active
                 {
                     inner.suppress_focus_status_events.set(true);
@@ -1012,6 +1016,30 @@ impl PlatformWindow for WebWindow {
         self.inner.native_views.attach(id, element)
     }
 
+    fn set_html_hitboxes(&self, hitboxes: &[(gpui::HitboxId, Bounds<gpui::ScaledPixels>)]) {
+        hitboxes.clone_into(&mut self.inner.native_views.blockers.borrow_mut());
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
+        self.inner.callbacks.borrow_mut().native_focus = Some(callback);
+    }
+
+    fn on_html_blur(&self, callback: Box<dyn FnMut()>) {
+        self.inner.callbacks.borrow_mut().html_blur = Some(callback);
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
+        self.inner.callbacks.borrow_mut().native_key = Some(callback);
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        if let Some(id) = id {
+            self.inner.native_views.focus(id);
+        } else if self.inner.native_views.focused().is_some() {
+            self.inner.ime_mirror.focus();
+        }
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
@@ -1029,7 +1057,10 @@ impl PlatformWindow for WebWindow {
 
         // Changing alpha mode rebuilds the pipelines. Keep it stable while
         // attached views scroll in and out of the viewport.
-        let has_views = self.inner.native_views.place(&scene.native_views);
+        let has_views = self
+            .inner
+            .native_views
+            .place(&scene.native_views, &self.inner.canvas);
         let mut state = self.inner.state.borrow_mut();
         state.renderer.update_transparency(has_views);
         state.renderer.draw(scene);

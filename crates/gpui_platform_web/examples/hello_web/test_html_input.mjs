@@ -1,0 +1,67 @@
+// Run against `trunk serve` with Playwright installed.
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+
+const origin = process.argv[2] ?? "http://127.0.0.1:8080";
+const browser = await chromium.launch({
+    executablePath: process.env.CHROME,
+    args: ["--enable-unsafe-webgpu", "--enable-unsafe-swiftshader"],
+});
+try {
+    for (const backend of ["webgpu", "webgl"]) {
+        const page = await browser.newPage({ viewport: { width: 720, height: 460 } });
+        await page.goto(new URL(`/html-input?backend=${backend}`, origin).href);
+        const field = page.locator('[contenteditable="plaintext-only"]');
+        await field.waitFor();
+        const { x, y, width } = await field.boundingBox();
+        await field.evaluate(element => {
+            element.addEventListener("keydown", event => {
+                if (event.ctrlKey && event.key === "Enter") element.dataset.leaked = "true";
+            });
+        });
+        await page.mouse.click(x + 50, y + 50);
+        await page.keyboard.type("hello");
+        assert.equal(await field.textContent(), "hello");
+        await page.keyboard.press("Control+Enter");
+        assert.equal(await field.getAttribute("data-leaked"), null);
+        assert.equal(await field.textContent(), "", "GPUI reserved shortcut");
+        await page.keyboard.type("again");
+        assert.equal(await field.textContent(), "again");
+        await page.mouse.click(x + width - 50, y + 32);
+        assert.equal(await field.textContent(), "", "GPUI button over HTML");
+        await page.keyboard.type("restored");
+        assert.equal(await field.textContent(), "restored", "focus returned to HTML");
+        await page.keyboard.press("Shift+ArrowLeft");
+        assert.equal(await page.evaluate(() => window.getSelection().toString()), "d");
+        await page.mouse.click(40, 32);
+        assert.equal(await field.evaluate(element => element === document.activeElement), false);
+
+        await page.goto(new URL(`/html-video?backend=${backend}`, origin).href);
+        const video = page.locator("video");
+        await video.waitFor();
+        assert.match(await video.getAttribute("src"), /\/cc0-videos\/flower\.mp4$/);
+        assert.equal(await video.getAttribute("crossorigin"), "anonymous");
+        const bounds = await video.boundingBox();
+        // Exercise the overlay without depending on the external media host.
+        await video.evaluate(element => {
+            Object.defineProperty(element, "paused", { value: true, writable: true });
+            element.play = async () => { element.paused = false; };
+            element.pause = () => { element.paused = true; };
+        });
+        const controlsY = bounds.y + bounds.height - 34;
+        await page.mouse.click(bounds.x + 45, controlsY);
+        assert.equal(await video.evaluate(element => element.paused), false);
+        await page.mouse.click(bounds.x + 45, controlsY);
+        assert.equal(await video.evaluate(element => element.paused), true);
+        await page.mouse.wheel(0, 140);
+        await page.waitForFunction(
+            top => document.querySelector("video").getBoundingClientRect().top < top,
+            bounds.y,
+            { timeout: 3000 },
+        );
+        await page.close();
+        console.log(`PASS: HTML input (${backend})`);
+    }
+} finally {
+    await browser.close();
+}

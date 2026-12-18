@@ -5,27 +5,34 @@ use crate::{
     IntoElement, LayoutId, NativeViewId, PaintNativeView, ParentElement, Pixels, Point, Style,
     Styled, Window, div,
 };
-use anyhow::{Context as _, Result};
+#[cfg(not(target_family = "wasm"))]
+use anyhow::Context as _;
+use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
-    ffi::c_void,
-    ptr::NonNull,
     rc::{Rc, Weak},
 };
+#[cfg(not(target_family = "wasm"))]
+use std::{ffi::c_void, ptr::NonNull};
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
-/// On macOS this hosts an `NSView`. On the web, `NativeView::from_html_element`
-/// hosts a display-only HTML element. The input behavior below applies to macOS.
+/// [`NativeView::new`] takes an `NSView` pointer on macOS and an `HtmlElement`
+/// on the web. Both receive input by default.
 ///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
 /// cover it like they would cover any other element. The view is treated as
 /// opaque, and is not affected by element opacity or transformations.
 ///
-/// Mouse input over the view goes to the view, and to nothing behind it,
+/// On the web the browser targets the embedded element directly. A GPUI
+/// overlay must block mouse input to intercept it. Unlike macOS, GPUI cannot
+/// conditionally intercept a press after the browser has picked its target.
+/// Only reserved key bindings run before the browser handles keyboard input.
+///
+/// On macOS mouse input over the view goes to the view, and to nothing behind it,
 /// wherever the view would be hovered as an element: wherever no element
 /// painted after it blocks the mouse, as one that calls
 /// [`occlude`](InteractiveElement::occlude) or
@@ -78,8 +85,7 @@ impl NativeView {
     ///
     /// # Errors
     ///
-    /// Fails on platforms that cannot composite native views, which is every
-    /// platform but macOS for now.
+    /// Only macOS supports embedding a native view pointer.
     ///
     /// # Safety
     ///
@@ -92,6 +98,7 @@ impl NativeView {
     /// view's frame, whether it is hidden, and its order among the window's other
     /// views, so the caller must leave those alone and must not move the view to
     /// another superview.
+    #[cfg(not(target_family = "wasm"))]
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
         let id = window.next_native_view_id;
         // SAFETY: The caller upholds the platform's requirements for `view`.
@@ -102,19 +109,18 @@ impl NativeView {
 
     /// Shows a detached HTML element beneath the GPUI canvas.
     ///
-    /// The element is inert: paint controls above it in GPUI. Size it to
-    /// fill its host with CSS (e.g. `width:100%; height:100%`). GPUI owns its
-    /// placement until the last handle is dropped.
+    /// Size the element to fill its host with CSS (`width:100%; height:100%`).
+    /// GPUI owns its placement until the last handle is dropped.
+    /// The browser targets the element directly, including its descendants.
+    /// Use `occlude()` on GPUI controls above it to keep those regions in GPUI.
+    /// Only reserved key bindings run before the browser handles keyboard input.
+    /// Make the element focusable to focus it via its GPUI focus handle.
     ///
     /// # Errors
     ///
     /// Returns an error if the element already has a parent or cannot be mounted.
     #[cfg(target_family = "wasm")]
-    pub fn from_html_element(
-        element: web_sys::HtmlElement,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<Self> {
+    pub fn new(element: web_sys::HtmlElement, window: &mut Window, cx: &mut App) -> Result<Self> {
         let id = window.next_native_view_id;
         let attachment = window.platform_window.attach_html_element(id, element)?;
         Ok(Self::attached(id, attachment, window, cx))
@@ -238,9 +244,7 @@ impl Element for NativeViewElement {
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
         let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        // HTML underlays are inert. Wheel and pointer input must still
-        // reach the GPUI elements containing them.
-        if is_visible && !cfg!(target_family = "wasm") {
+        if is_visible {
             window
                 .rendered_frame
                 .records
@@ -312,7 +316,7 @@ impl Window {
         });
     }
 
-    fn native_view_for_focus(&self, focus: FocusId) -> Option<NativeViewId> {
+    pub(super) fn native_view_for_focus(&self, focus: FocusId) -> Option<NativeViewId> {
         self.native_views
             .iter()
             .filter_map(Weak::upgrade)
@@ -1133,8 +1137,14 @@ mod tests {
     }
 
     fn new_native_view(window: &mut Window, cx: &mut App) -> NativeView {
+        let id = window.next_native_view_id;
         // SAFETY: The test platform never reads the view it is given.
-        unsafe { NativeView::new(NonNull::dangling(), window, cx) }
-            .expect("the test platform attaches native views")
+        let attachment = unsafe {
+            window
+                .platform_window
+                .attach_native_view(id, std::ptr::NonNull::dangling())
+        }
+        .expect("the test platform attaches native views");
+        NativeView::attached(id, attachment, window, cx)
     }
 }

@@ -1415,7 +1415,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
-    /// Attaches a display-only HTML element under the web canvas.
+    /// Attaches an HTML element under the web canvas.
     #[cfg(target_family = "wasm")]
     fn attach_html_element(
         &self,
@@ -1423,6 +1423,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         _element: web_sys::HtmlElement,
     ) -> anyhow::Result<Box<dyn std::any::Any>> {
         anyhow::bail!("this window cannot show HTML elements")
+    }
+    /// Sets the front-to-back mouse blockers for HTML hit testing.
+    #[cfg(target_family = "wasm")]
+    fn set_html_hitboxes(
+        &self,
+        _hitboxes: &[(crate::HitboxId, crate::Bounds<crate::ScaledPixels>)],
+    ) {
     }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
@@ -1437,6 +1444,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback invoked when the user moves keyboard input to
     /// a native view through the platform, such as by clicking in it.
     fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
+    /// Called when browser focus leaves the embedded HTML subtree.
+    #[cfg(target_family = "wasm")]
+    fn on_html_blur(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback offered each key press before the native view
     /// that has keyboard input, which returns whether it used the key.
     ///
