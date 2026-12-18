@@ -95,9 +95,20 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(crate) use cell::AppCell;
 
-/// A reference to a GPUI application, typically constructed in the `main` function of your app.
-/// You won't interact with this type much outside of initial configuration and startup.
-pub struct Application(Rc<AppCell>);
+/// Configuration and platform resources for an application. [`Self::run`] or
+/// [`Self::run_embedded`] consumes this configuration to construct the [`App`].
+pub struct Application {
+    platform: Rc<dyn Platform>,
+    foreground_executor: ForegroundExecutor,
+    text_system: Arc<TextSystem>,
+    asset_source: Arc<dyn AssetSource>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
+    http_client: Arc<dyn HttpClient>,
+    restart_arguments: Vec<OsString>,
+    quit_mode: QuitMode,
+    accessibility_force_disabled: bool,
+    reopen: Cell<Option<Box<dyn FnMut(&mut App)>>>,
+}
 
 /// A strong handle to an [`Application`] started with [`Application::run_embedded`].
 ///
@@ -153,16 +164,26 @@ impl AppContext for ApplicationHandle {
     }
 }
 
-/// Represents an application before it is fully launched. Once your app is
-/// configured, you'll start the app with `App::run`.
 impl Application {
     /// Builds an app with a caller-provided platform implementation.
     pub fn with_platform(platform: Rc<dyn Platform>) -> Self {
-        Self(App::new_app(
+        let foreground_executor = platform.foreground_executor();
+        assert!(
+            foreground_executor.background_executor().is_main_thread(),
+            "must construct App on main thread"
+        );
+        Self {
+            text_system: Arc::new(TextSystem::new(platform.text_system())),
             platform,
-            Arc::new(()),
-            Arc::new(NullHttpClient),
-        ))
+            foreground_executor,
+            asset_source: Arc::new(()),
+            image_decoder: Arc::new(crate::DefaultImageDecoder),
+            http_client: Arc::new(NullHttpClient),
+            restart_arguments: Vec::new(),
+            quit_mode: QuitMode::default(),
+            accessibility_force_disabled: false,
+            reopen: Cell::new(None),
+        }
     }
 
     /// Builds an app with accessibility (AccessKit) integration forcibly
@@ -175,9 +196,10 @@ impl Application {
     /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview of
     /// the features this disables.
     pub fn new_inaccessible(platform: Rc<dyn Platform>) -> Self {
-        let this = Self::with_platform(platform);
-        this.configure(|cx| cx.accessibility_force_disabled = true);
-        this
+        Self {
+            accessibility_force_disabled: true,
+            ..Self::with_platform(platform)
+        }
     }
 
     /// Assigns the source of assets for the application.
@@ -186,41 +208,41 @@ impl Application {
     }
 
     /// Assigns an already shared source of assets for the application.
-    pub fn with_shared_assets(self, asset_source: Arc<dyn AssetSource>) -> Self {
-        self.configure(|cx| cx.set_asset_source(asset_source));
+    pub fn with_shared_assets(mut self, asset_source: Arc<dyn AssetSource>) -> Self {
+        self.asset_source = asset_source;
         self
     }
 
     /// Configures arguments to pass when restarting the application.
-    pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
-        self.configure(|cx| cx.restart_arguments = arguments);
+    pub fn with_restart_arguments(mut self, arguments: Vec<OsString>) -> Self {
+        self.restart_arguments = arguments;
         self
     }
 
     /// Replaces the raster decoder for resources and in-memory images.
-    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
-        self.configure(|cx| cx.image_decoder = decoder);
+    pub fn with_image_decoder(mut self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.image_decoder = decoder;
         self
     }
 
     /// Prefers these clipboard image representations without rejecting other formats.
     /// Pass `decoder.formats()` to prefer the decoder's formats, or choose independently.
     pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
-        self.platform()
+        self.platform
             .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
         self
     }
 
     /// Sets the HTTP client for the application.
-    pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
-        self.configure(|cx| cx.http_client = http_client);
+    pub fn with_http_client(mut self, http_client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = http_client;
         self
     }
 
     /// Configures when the application should automatically quit.
     /// By default, [`QuitMode::Default`] is used.
-    pub fn with_quit_mode(self, mode: QuitMode) -> Self {
-        self.configure(|cx| cx.quit_mode = mode);
+    pub fn with_quit_mode(mut self, mode: QuitMode) -> Self {
+        self.quit_mode = mode;
         self
     }
 
@@ -231,7 +253,7 @@ impl Application {
     /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
-        self.platform().set_initial_windowing(request);
+        self.platform.set_initial_windowing(request);
         self
     }
 
@@ -265,9 +287,11 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
-        let this = self.0.clone();
-        self.platform().run(Box::new(move || {
-            this.update(|cx| {
+        let platform = self.platform.clone();
+        let cell = App::new_app(self);
+        let app = cell.clone();
+        platform.run(Box::new(move || {
+            app.update(|cx| {
                 // Some platforms only connect to their display server in `run`.
                 cx.displays_changed();
                 #[cfg(gpui_hot_reload)]
@@ -275,11 +299,7 @@ impl Application {
                 on_finish_launching(cx);
             });
         }));
-        ApplicationHandle { cell: self.0 }
-    }
-
-    fn platform(&self) -> Rc<dyn Platform> {
-        self.0.read(|cx| cx.platform.clone())
+        ApplicationHandle { cell }
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -288,7 +308,7 @@ impl Application {
     where
         F: 'static + FnMut(Vec<String>),
     {
-        self.platform().on_open_urls(Box::new(callback));
+        self.platform.on_open_urls(Box::new(callback));
         self
     }
 
@@ -298,28 +318,28 @@ impl Application {
     where
         F: 'static + FnMut(&mut App),
     {
-        self.platform().on_reopen(self.0.callback(callback));
+        self.reopen.set(Some(Box::new(callback)));
         self
     }
 
     /// Returns a handle to the [`BackgroundExecutor`] associated with this app, which can be used to spawn futures in the background.
     pub fn background_executor(&self) -> BackgroundExecutor {
-        self.0.read(|cx| cx.background_executor.clone())
+        self.foreground_executor.background_executor()
     }
 
     /// Returns a handle to the [`ForegroundExecutor`] associated with this app, which can be used to spawn futures in the foreground.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.0.read(|cx| cx.foreground_executor.clone())
+        self.foreground_executor.clone()
     }
 
     /// Returns a reference to the [`TextSystem`] associated with this app.
     pub fn text_system(&self) -> Arc<TextSystem> {
-        self.0.read(|cx| cx.text_system.clone())
+        self.text_system.clone()
     }
 
     /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        self.0.read(|cx| cx.path_for_auxiliary_executable(name))
+        self.platform.path_for_auxiliary_executable(name)
     }
 }
 
@@ -984,23 +1004,25 @@ pub(crate) struct WindowUpdateEntry {
 }
 
 impl App {
-    fn new_app(
-        platform: Rc<dyn Platform>,
-        asset_source: Arc<dyn AssetSource>,
-        http_client: Arc<dyn HttpClient>,
-    ) -> Rc<AppCell> {
-        let foreground_executor = platform.foreground_executor();
+    fn new_app(application: Application) -> Rc<AppCell> {
+        let Application {
+            platform,
+            foreground_executor,
+            text_system,
+            asset_source,
+            image_decoder,
+            http_client,
+            restart_arguments,
+            quit_mode,
+            accessibility_force_disabled,
+            reopen,
+        } = application;
         let background_executor = foreground_executor.background_executor();
-        assert!(
-            background_executor.is_main_thread(),
-            "must construct App on main thread"
-        );
         #[cfg(feature = "profiler")]
         let foreground_journal =
             crate::profiler::journal::install_foreground_journal(&background_executor);
         let synced_animation_epoch = background_executor.now();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = keyboard_layout.mapper();
@@ -1021,7 +1043,7 @@ impl App {
                 pending_updates: 0,
                 drag: DragState::default(),
                 file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
-                image_decoder: Arc::new(crate::DefaultImageDecoder),
+                image_decoder,
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
@@ -1069,7 +1091,7 @@ impl App {
                 quit_observers: SingleSubscriberSet::new(),
                 restart_observers: SingleSubscriberSet::new(),
                 restart_path: None,
-                restart_arguments: Vec::new(),
+                restart_arguments,
                 window_closed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
@@ -1078,13 +1100,13 @@ impl App {
                 inspector_renderer: None,
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
-                quit_mode: QuitMode::default(),
+                quit_mode,
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
-                accessibility_force_disabled: false,
+                accessibility_force_disabled,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -1101,6 +1123,10 @@ impl App {
         app.update(SystemWindowTabController::init);
         #[cfg(feature = "profiler")]
         app.read(crate::profiler::journal::observe_power);
+
+        if let Some(callback) = reopen.into_inner() {
+            platform.on_reopen(app.callback(callback));
+        }
 
         platform.on_keyboard_layout_change(app.callback(|cx| {
             cx.keyboard_layout = cx.platform.keyboard_layout();
@@ -1402,12 +1428,12 @@ impl App {
         result
     }
 
-    pub(crate) fn start_update(&mut self) {
+    fn start_update(&mut self) {
         self.pending_updates += 1;
     }
 
     #[inline(never)]
-    pub(crate) fn finish_update(&mut self) {
+    fn finish_update(&mut self) {
         if self.pending_updates == 1 {
             self.flush_effects();
         }
@@ -2607,6 +2633,7 @@ impl App {
         &self.asset_source
     }
 
+    #[cfg(feature = "bench-support")]
     fn set_asset_source(&mut self, source: Arc<dyn AssetSource>) {
         self.svg_renderer = SvgRenderer::new(source.clone(), self.text_system.clone());
         self.asset_source = source;
@@ -4029,41 +4056,53 @@ mod test {
         assert_eq!(*observation_count.borrow(), 2);
     }
 
-    #[gpui::test]
-    async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
+    #[test]
+    fn test_restart_preserves_path_and_arguments() {
         #[cfg(unix)]
         let user_data_dir = OsString::from_vec(b"/tmp/app data/\xff".to_vec());
         #[cfg(not(unix))]
         let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
-        let _application = super::Application(cx.application_handle().cell.clone())
-            .with_restart_arguments(arguments.clone());
-        let restart = cx.expect_restart();
+        let dispatcher = crate::TestDispatcher::new(0);
+        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let app = crate::Application::with_platform(platform.clone())
+            .with_restart_arguments(arguments.clone())
+            .run_embedded(|_| {});
+        let mut restart = platform.expect_restart();
 
-        cx.update(|cx| {
+        app.update(|cx| {
             cx.set_restart_path(restart_path.clone());
             cx.restart();
         });
 
-        let (path, restart_arguments) = restart.await.expect("restart was not requested");
+        let (path, restart_arguments) = restart
+            .try_recv()
+            .unwrap()
+            .expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
         assert_eq!(restart_arguments, arguments);
     }
 
-    #[gpui::test]
-    async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
-        let _application = super::Application(cx.application_handle().cell.clone())
-            .with_restart_arguments(vec![OsString::from("--launch-argument")]);
+    #[test]
+    fn test_restart_arguments_can_be_set_after_launch() {
+        let dispatcher = crate::TestDispatcher::new(0);
+        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let app = crate::Application::with_platform(platform.clone())
+            .with_restart_arguments(vec![OsString::from("--launch-argument")])
+            .run_embedded(|_| {});
         let arguments = vec![OsString::from("myapp://open-after-restart")];
-        let restart = cx.expect_restart();
+        let mut restart = platform.expect_restart();
 
-        cx.update(|cx| {
+        app.update(|cx| {
             cx.set_restart_arguments(arguments.clone());
             cx.restart();
         });
 
-        let (_, restart_arguments) = restart.await.expect("restart was not requested");
+        let (_, restart_arguments) = restart
+            .try_recv()
+            .unwrap()
+            .expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
     }
 

@@ -1,4 +1,4 @@
-use crate::{App, Application};
+use crate::App;
 use anyhow::Result;
 use std::{
     cell::{Cell, RefCell},
@@ -8,8 +8,7 @@ use std::{
     rc::Rc,
 };
 
-/// External access to the application. Mutations enter an `App::update`
-/// unless configuring an unlaunched application or running shutdown.
+/// External access to the application. Only shutdown manages its own effects.
 pub(crate) struct AppCell {
     app: RefCell<App>,
     borrow_origin: Cell<Option<BorrowOrigin>>,
@@ -115,13 +114,6 @@ impl AppCell {
         self.borrow_origin.set(Some(attempted));
         let _trace = trace_borrow();
         Ok(f(&mut app))
-    }
-}
-
-impl Application {
-    #[track_caller]
-    pub(super) fn configure(&self, configure: impl FnOnce(&mut App)) {
-        self.0.try_with_mut(configure).unwrap();
     }
 }
 

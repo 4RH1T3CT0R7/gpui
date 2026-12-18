@@ -460,11 +460,9 @@ impl TestAppContext {
             .simulate_scale_factor_change(scale_factor);
     }
 
-    /// Returns true if there's an alert dialog open.
+    /// Receives the executable path and arguments from the next restart request.
     pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.test_platform.expect_restart.borrow_mut().replace(tx);
-        rx
+        self.test_platform.expect_restart()
     }
 
     /// Returns all windows open in the test.
@@ -1152,6 +1150,35 @@ mod tests {
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
+    }
+
+    #[test]
+    fn application_installs_callbacks_at_launch() {
+        let dispatcher = crate::TestDispatcher::new(0);
+        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let application = crate::Application::new_inaccessible(platform.clone());
+        let text_system = application.text_system();
+        let reopened = Rc::new(Cell::new(0));
+        application.on_reopen(|_| panic!("replaced callback"));
+        application.on_reopen({
+            let reopened = reopened.clone();
+            move |cx| {
+                let reopened = reopened.clone();
+                cx.defer(move |_| reopened.set(reopened.get() + 1));
+            }
+        });
+        assert!(platform.app_lifecycle_callback.borrow().is_none());
+        assert!(platform.reopen_callback.take().is_none());
+        let handle = application.run_embedded(move |cx| {
+            assert!(std::sync::Arc::ptr_eq(&text_system, cx.text_system()));
+            assert!(cx.accessibility_force_disabled);
+        });
+        let mut reopen = platform.reopen_callback.take().unwrap();
+        reopen();
+        assert_eq!(reopened.get(), 1);
+        drop(handle);
+        reopen();
+        assert_eq!(reopened.get(), 1);
     }
 
     #[test]

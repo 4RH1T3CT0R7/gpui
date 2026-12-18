@@ -31,6 +31,7 @@ pub(crate) struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: Rc<Cell<Option<Box<dyn FnMut() -> bool>>>>,
+    pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
 
     windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
@@ -51,8 +52,7 @@ pub(crate) struct TestPlatform {
     pub(crate) opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
-    pub(crate) expect_restart:
-        RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
+    expect_restart: RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
@@ -227,9 +227,19 @@ impl TestPlatform {
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
+            reopen_callback: Cell::new(None),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn expect_restart(
+        &self,
+    ) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
+        let (tx, rx) = oneshot::channel();
+        self.expect_restart.borrow_mut().replace(tx);
+        rx
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -729,8 +739,8 @@ impl Platform for TestPlatform {
         self.quit_callback.set(Some(callback));
     }
 
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
-        unimplemented!()
+    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        self.reopen_callback.set(Some(callback));
     }
 
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
