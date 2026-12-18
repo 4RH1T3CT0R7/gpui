@@ -76,6 +76,11 @@ pub(crate) struct NativeViewState {
 impl NativeView {
     /// Attaches a platform view to the window.
     ///
+    /// Native views do not change GPUI's text rendering mode. On the web,
+    /// subpixel-antialiased text cannot blend correctly with the view beneath
+    /// the canvas. Give GPUI text over the view an opaque GPUI background
+    /// or use [`crate::TextRenderingMode::Grayscale`].
+    ///
     /// # Errors
     ///
     /// Fails if the platform cannot attach the view.

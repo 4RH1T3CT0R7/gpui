@@ -1,4 +1,4 @@
-//! Exercises text over a native view as it enters and leaves a transparent window.
+//! Exercises text on an opaque overlay as a native view appears and disappears.
 
 mod backend;
 
@@ -13,6 +13,29 @@ struct Overlay {
     view: Option<NativeView>,
     visible: bool,
     transparent: bool,
+}
+
+impl Overlay {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = web_sys::window().unwrap().document().unwrap();
+        let element: web_sys::HtmlElement = document
+            .create_element("div")
+            .expect("create backdrop")
+            .unchecked_into();
+
+        element.set_id("backdrop");
+        element
+            .style()
+            .set_css_text("width: 100%; height: 100%; background: white;");
+
+        let view = gpui_platform_web::native_view(element, window, cx).expect("mount backdrop");
+
+        Self {
+            view: Some(view),
+            visible: false,
+            transparent: false,
+        }
+    }
 }
 
 impl Render for Overlay {
@@ -52,6 +75,7 @@ impl Render for Overlay {
                     .absolute()
                     .top(px(80.))
                     .left(px(20.))
+                    .bg(rgb(0xffffff))
                     .text_size(px(32.))
                     .text_color(rgb(0x192b42))
                     .child("Dark text"),
@@ -61,30 +85,22 @@ impl Render for Overlay {
 
 fn main() {
     gpui_platform::web_init();
+
     let app = gpui_platform::application_with_web_backend(backend::requested_backend());
     app.run(|cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(include_bytes!(
                 "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
             ))])
-            .unwrap();
+            .expect("load example font");
+
         cx.set_text_rendering_mode(TextRenderingMode::Subpixel);
+
         cx.open_window(Default::default(), |window, cx| {
-            let document = web_sys::window().unwrap().document().unwrap();
-            let element: web_sys::HtmlElement =
-                document.create_element("div").unwrap().unchecked_into();
-            element.set_id("backdrop");
-            element
-                .style()
-                .set_css_text("width:100%;height:100%;background:white");
-            let view = gpui_platform_web::native_view(element, window, cx).unwrap();
-            cx.new(|_| Overlay {
-                view: Some(view),
-                visible: false,
-                transparent: false,
-            })
+            cx.new(|cx| Overlay::new(window, cx))
         })
         .detach_and_log_err(cx);
+
         cx.activate(true);
     });
 }

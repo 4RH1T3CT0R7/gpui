@@ -67,7 +67,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    grayscale_subpixel: u32,
+    pad: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1019,11 +1019,7 @@ impl WgpuRendererCore {
                 &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
-                    write_mask: if cfg!(target_family = "wasm") {
-                        wgpu::ColorWrites::ALL
-                    } else {
-                        wgpu::ColorWrites::COLOR
-                    },
+                    write_mask: wgpu::ColorWrites::COLOR,
                 })],
                 false,
                 subpixel_module,
@@ -1485,10 +1481,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            // A cached glyph may have been rasterized before the view appeared.
-            grayscale_subpixel: u32::from(
-                cfg!(target_family = "wasm") && !scene.native_views.is_empty(),
-            ),
+            pad: 0,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,

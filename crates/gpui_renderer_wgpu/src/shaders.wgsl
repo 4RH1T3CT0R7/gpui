@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    grayscale_subpixel: u32,
+    pad: u32,
 }
 
 struct GammaParams {

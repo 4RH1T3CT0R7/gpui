@@ -64,6 +64,9 @@ pub use window::WebWindow;
 /// on GPUI overlays to intercept input. Only reserved key bindings run before
 /// the browser handles keyboard input.
 ///
+/// Give text over the element an opaque GPUI background or use grayscale
+/// antialiasing. See [`gpui::NativeView::new`] for details.
+///
 /// # Errors
 ///
 /// Fails if the window isn't a web window, the element already has a parent,

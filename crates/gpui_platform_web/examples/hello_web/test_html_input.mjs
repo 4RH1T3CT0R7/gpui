@@ -30,17 +30,11 @@ async function checkCompositing(backend) {
     const initialPipelines = await page.evaluate(() => window.pipelineCreations);
     const alphaMode = () => page.evaluate(() =>
         document.querySelector("canvas").getContext("webgpu").getConfiguration().alphaMode);
+    const label = () => page.screenshot({ clip: { x: 24, y: 86, width: 110, height: 32 } });
+    const before = await label();
     await page.mouse.click(60, 24);
     await backdrop.waitFor();
-    const screenshot = await page.screenshot({ clip: { x: 20, y: 80, width: 165, height: 60 } });
-    const darkPixels = await page.evaluate(async bytes => {
-        const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
-        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
-        ctx.drawImage(bitmap, 0, 0);
-        const { data } = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-        return data.filter((value, i) => i % 4 === 0 && value < 80).length;
-    }, [...screenshot]);
-    assert.ok(darkPixels > 50, "Dark text must cover the white HTML background");
+    assert.ok(before.equals(await label()), "Showing a native view must not change text on an opaque overlay");
     await page.mouse.click(60, 24);
     await backdrop.waitFor({ state: "hidden" });
     if (backend === "webgpu") {
