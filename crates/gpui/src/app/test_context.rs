@@ -4,8 +4,9 @@ use crate::{
     DisplayId, Element, Empty, EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
+    SystemNotification, SystemNotificationResponse, Task, TestBackgroundExecutorExt as _,
+    TestDispatcher, TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions,
+    WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -145,11 +146,6 @@ impl TestAppContext {
     /// Disables accessibility for subsequently created test windows.
     pub fn disable_accessibility(&mut self) {
         self.update(App::disable_accessibility);
-    }
-
-    /// Skip all drawing operations for the duration of this test.
-    pub fn skip_drawing(&mut self) {
-        self.update(App::skip_drawing);
     }
 
     /// Create a single TestAppContext, for non-multi-client tests
@@ -971,13 +967,11 @@ impl VisualTestContext {
         self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
-    /// Simulate an event from the platform, e.g. a ScrollEvent
-    /// Make sure you've called [VisualTestContext::draw] first!
+    /// Deliver a pending frame before platform input so hit testing uses the
+    /// latest layout. Drain ready work and a display tick after dispatch.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.test_window(self.window).simulate_scheduled_frame();
-        self.test_window(self.window)
-            .simulate_input(event.to_platform_input());
-        self.run_until_parked();
+        self.test_platform
+            .simulate_event(self.window, event.to_platform_input());
     }
 
     /// Simulates the user blurring the window.
@@ -1052,6 +1046,7 @@ impl WindowContext for VisualTestContext {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         App, PathPromptOptions, SystemNotification, SystemNotificationAction,
         SystemNotificationResponse, TestAppContext,

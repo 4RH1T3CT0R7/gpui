@@ -812,6 +812,7 @@ impl DispatchNode {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use crate::window::PENDING_INPUT_TIMEOUT;
     use crate::{
         AppContext, Element, ElementId, GlobalElementId, InspectorElementId, Keystroke, LayoutId,
@@ -2550,7 +2551,11 @@ mod tests {
         platform.set_input_handler(handler);
         assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
         cx.update(|window, cx| {
-            window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+            window.dispatch_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(!cx.is_cursor_visible());
+        });
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::default());
+        cx.update(|_, cx| {
             assert!(cx.is_cursor_visible());
             cx.set_cursor_hide_mode(CursorHideMode::Never);
         });

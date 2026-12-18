@@ -4272,7 +4272,7 @@ mod tests {
 
         let move_mouse = |cx: &mut TestAppContext, position| {
             cx.update_window(window, |_, window, cx| {
-                window.simulate_mouse_move(position, cx)
+                window.dispatch_mouse_move(position, cx)
             })
             .unwrap();
             cx.run_until_parked();
@@ -4339,7 +4339,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -4379,7 +4379,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4428,7 +4428,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -4450,13 +4450,13 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(point(px(30.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(30.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
             window.dispatch_event(
                 MouseExitEvent {
                     position: pointer_position,
@@ -4487,7 +4487,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(mouse_position, cx);
+            window.dispatch_mouse_move(mouse_position, cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -5289,7 +5289,7 @@ mod tests {
                     .unwrap()
                     .update(cx, |owner, _| owner.hoverable = true);
                 window.draw(cx).clear(cx);
-                window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+                window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             })
             .unwrap();
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
@@ -5727,7 +5727,7 @@ mod tests {
             cx.update_window(window, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let position = point(px(10.), px(10.));
-                window.simulate_mouse_move(position, cx);
+                window.dispatch_mouse_move(position, cx);
                 window.dispatch_event(
                     MouseDownEvent {
                         position,

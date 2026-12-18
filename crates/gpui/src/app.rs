@@ -990,8 +990,6 @@ pub struct App {
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) skip_drawing: bool,
     pub(crate) cursor_hide_mode: CursorHideMode,
     reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
@@ -1051,8 +1049,6 @@ impl App {
                 platform: platform.clone(),
                 text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
-                #[cfg(any(test, feature = "test-support"))]
-                skip_drawing: false,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 drag: DragState::default(),
@@ -2251,12 +2247,6 @@ impl App {
         self.accessibility_force_disabled = true;
     }
 
-    /// Skips element drawing for the rest of the test.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn skip_drawing(&mut self) {
-        self.skip_drawing = true;
-    }
-
     /// Names this application for test diagnostics.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_name(&mut self, name: &'static str) {
@@ -2754,6 +2744,10 @@ impl App {
 
     /// Clear all stored globals. Does not notify global observers.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use a fresh test application or remove individual globals with `remove_global`"
+    )]
     pub fn clear_globals(&mut self) {
         self.globals_by_type.drain();
     }

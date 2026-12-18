@@ -321,7 +321,7 @@ impl TestWindow {
         if let PlatformInput::MouseMove(_) = &event
             && let Some(platform) = lock.platform.upgrade()
         {
-            platform.simulated_mouse_move();
+            platform.mouse_moved();
         }
         let Some(mut callback) = lock.input_callback.take() else {
             return false;

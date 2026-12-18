@@ -24,6 +24,12 @@
 //!   assert!(true)
 //! }
 //! ```
+mod executor;
+
+pub use executor::TestBackgroundExecutorExt;
+#[cfg(not(target_family = "wasm"))]
+pub use executor::TestForegroundExecutorExt;
+
 use crate::{Entity, Subscription, TestAppContext, TestDispatcher, calculate_seeds};
 use futures::StreamExt as _;
 use proptest::prelude::{Just, Strategy, any};

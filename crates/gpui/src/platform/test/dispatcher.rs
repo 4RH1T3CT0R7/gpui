@@ -1,5 +1,5 @@
 use crate::ForegroundExecutor;
-use gpui_scheduler::{SessionId, TestScheduler, TestSchedulerConfig, Yield};
+use gpui_scheduler::{LocalExecutor, SessionId, TestScheduler, TestSchedulerConfig, Yield};
 use std::{sync::Arc, time::Duration};
 
 /// TestDispatcher provides deterministic async execution for tests.
@@ -42,15 +42,12 @@ impl TestDispatcher {
 
     /// Bind an executor to this session.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
-        ForegroundExecutor::for_session(self.scheduler.clone(), self.session_id)
+        LocalExecutor::for_session(self.scheduler.clone(), self.session_id).into()
     }
 
     /// Create an independent foreground session on the same scheduler.
     pub fn new_session_executor(&self) -> ForegroundExecutor {
-        ForegroundExecutor::for_session(
-            self.scheduler.clone(),
-            self.scheduler.allocate_session_id(),
-        )
+        self.scheduler.foreground().into()
     }
 
     pub fn drain_tasks(&self) {

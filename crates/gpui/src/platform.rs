@@ -623,11 +623,6 @@ pub trait Platform: 'static {
     /// this application's windows.
     fn hide_cursor_until_mouse_moves(&self);
 
-    /// Updates platform cursor state for mouse motion injected without an OS event.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    fn simulated_mouse_move(&self) {}
-
     /// Returns whether the mouse cursor is currently visible.
     fn is_cursor_visible(&self) -> bool;
 

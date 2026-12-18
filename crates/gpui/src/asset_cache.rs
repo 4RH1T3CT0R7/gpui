@@ -151,7 +151,7 @@ pub fn hash<T: Hash>(data: &T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppContext, TestAppContext};
+    use crate::{AppContext, TestAppContext, TestBackgroundExecutorExt as _};
     use futures::channel::oneshot;
     use std::{
         cell::Cell,

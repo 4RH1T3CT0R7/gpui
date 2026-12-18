@@ -93,9 +93,12 @@ pub use seeds::calculate_seeds;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use test::TestForegroundExecutorExt;
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{
-    Observation, apply_seed_to_proptest_config, observe, run_test, run_test_once, seed_strategy,
+    Observation, TestBackgroundExecutorExt, apply_seed_to_proptest_config, observe, run_test,
+    run_test_once, seed_strategy,
 };
 
 /// Do not touch, here be dragons for use by gpui_macros and such.

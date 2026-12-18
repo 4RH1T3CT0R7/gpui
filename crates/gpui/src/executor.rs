@@ -1,6 +1,6 @@
 use crate::{App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
 use futures::{FutureExt as _, future::LocalBoxFuture};
-use gpui_scheduler::{Scheduler, SessionId, SystemTime};
+use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
@@ -208,96 +208,9 @@ impl BackgroundExecutor {
         self.inner.timer(duration)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[track_caller]
-    fn test_scheduler(&self) -> &gpui_scheduler::TestScheduler {
-        self.inner
-            .scheduler()
-            .as_test()
-            .expect("expected a test executor")
-    }
-
-    /// In tests, run an arbitrary number of tasks (determined by the SEED environment variable)
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_random_delay(&self) -> impl Future<Output = ()> + use<> {
-        self.test_scheduler().yield_random()
-    }
-
-    /// In tests, advance virtual time and run tasks as timers expire.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn advance_clock(&self, duration: Duration) {
-        self.test_scheduler().advance_clock(duration)
-    }
-
-    /// In tests, run one task.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn tick(&self) -> bool {
-        self.test_scheduler().tick()
-    }
-
-    /// In tests, drain runnable tasks without advancing virtual time.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn run_until_parked(&self) {
-        self.test_scheduler().run();
-    }
-
-    /// Runs subsequent [`Self::spawn_blocking`] closures on the native blocking pool
-    /// for all executors sharing this test scheduler. Other tasks stay on the test thread.
-    ///
-    /// Worker completion order is not deterministic. Await the returned tasks;
-    /// [`Self::run_until_parked`] does not wait for external work. No separate
-    /// call to [`Self::allow_parking`] is needed.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    pub fn allow_blocking_threads(&self) {
-        self.test_scheduler().allow_blocking_threads();
-    }
-
-    /// Restores test-thread execution for new blocking work without cancelling
-    /// closures already submitted by [`Self::spawn_blocking`].
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    pub fn forbid_blocking_threads(&self) {
-        self.test_scheduler().forbid_blocking_threads();
-    }
-
-    /// Allows the test scheduler to wait for external wakeups. This does not
-    /// move [`Self::spawn_blocking`] work off the test thread.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn allow_parking(&self) {
-        self.test_scheduler().allow_parking();
-
-        if std::env::var("GPUI_RUN_UNTIL_PARKED_LOG").ok().as_deref() == Some("1") {
-            log::warn!("[gpui::executor] allow_parking: enabled");
-        }
-    }
-
-    /// Sets the range of ticks to run before timing out in block_on.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_block_on_ticks(&self, range: std::ops::RangeInclusive<usize>) {
-        self.test_scheduler().set_timeout_ticks(range);
-    }
-
-    /// Undoes the effect of [`Self::allow_parking`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn forbid_parking(&self) {
-        self.test_scheduler().forbid_parking();
-    }
-
-    /// In tests, returns the rng used by the dispatcher.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn rng(&self) -> gpui_scheduler::SharedRng {
-        self.test_scheduler().rng()
-    }
-
     /// How many CPUs are available for background work.
     pub fn num_cpus(&self) -> usize {
         self.inner.scheduler().num_cpus()
-    }
-
-    /// Override the number of CPUs reported by this executor in tests.
-    /// Panics if not called on a test executor.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_num_cpus(&self, count: usize) {
-        self.test_scheduler().set_num_cpus(count);
     }
 
     /// Whether we're on the main thread.
@@ -318,6 +231,12 @@ impl BackgroundExecutor {
 impl AsRef<gpui_scheduler::LocalExecutor> for ForegroundExecutor {
     fn as_ref(&self) -> &gpui_scheduler::LocalExecutor {
         &self.inner
+    }
+}
+
+impl From<gpui_scheduler::LocalExecutor> for ForegroundExecutor {
+    fn from(inner: gpui_scheduler::LocalExecutor) -> Self {
+        Self { inner }
     }
 }
 
@@ -357,13 +276,7 @@ impl ForegroundExecutor {
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         let scheduler = Arc::new(PlatformScheduler::new(dispatcher));
         let session_id = scheduler.next_session_id();
-        Self::for_session(scheduler, session_id)
-    }
-
-    pub(crate) fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
-        Self {
-            inner: SchedulerLocalExecutor::for_session(scheduler, session_id),
-        }
+        SchedulerLocalExecutor::for_session(scheduler, session_id).into()
     }
 
     /// Enqueues the given Task to run on the main thread.
@@ -425,28 +338,6 @@ impl ForegroundExecutor {
         self.scheduler().idle_time_remaining()
     }
 
-    /// Used by the test harness to run an async test in a synchronous fashion.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    #[track_caller]
-    pub fn block_test<R>(&self, future: impl Future<Output = R>) -> R {
-        use std::cell::Cell;
-
-        let scheduler = self.scheduler();
-
-        let output = Cell::new(None);
-        let future = async {
-            output.set(Some(future.await));
-        };
-        let mut future = std::pin::pin!(future);
-
-        // In async GPUI tests, we must allow foreground tasks scheduled by the test itself
-        // (which are associated with the test session) to make progress while we block.
-        // Otherwise, awaiting futures that depend on same-session foreground work can deadlock.
-        scheduler.block(None, future.as_mut(), None);
-
-        output.take().expect("block_test future did not complete")
-    }
-
     /// Block the current thread until the given future resolves.
     /// Consider using `block_with_timeout` instead.
     #[cfg(not(target_family = "wasm"))]
@@ -476,7 +367,7 @@ mod test {
     use super::*;
     #[cfg(not(target_family = "wasm"))]
     use crate::TestAppContext;
-    use crate::{TestDispatcher, platform::TestPlatform};
+    use crate::{TestBackgroundExecutorExt as _, TestDispatcher, platform::TestPlatform};
     use std::{cell::RefCell, rc::Rc};
 
     static_assertions::assert_not_impl_any!(ForegroundExecutor: Send, Sync);

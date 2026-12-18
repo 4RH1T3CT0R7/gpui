@@ -57,6 +57,11 @@ in the element tree without relying on a key binding or pointer coordinates.
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
 
+Use `cx.simulate_mouse_move` on `VisualTestContext` to deliver pending layout
+changes before hit testing and restore a cursor hidden while typing. Inside a
+window update, `window.dispatch_mouse_move(position, cx)` runs the handlers
+directly without delivering frames or changing platform cursor visibility.
+
 ## Run queued work {#run-queued-work}
 
 In `test_async_operations`, awaiting `load` sets the count to `100`. The
@@ -73,7 +78,8 @@ scheduler can't drive, such as real network I/O. Prefer replacing external
 systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
 task's creation site.
 
-For a test that intentionally waits on work GPUI doesn't control, call
+Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for test
+executor methods. For a test that waits on work GPUI doesn't control, call
 `cx.executor().allow_parking()`. In `test_allow_parking`, this lets the test
 wait for a value sent from an OS thread.
 
@@ -85,9 +91,10 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-> **Note:** `VisualTestContext::run_until_parked()` can advance to the next GPUI
-> timer after runnable work is exhausted. Use `TestAppContext` to separate
-> running ready work from advancing time when checking a timer boundary.
+Both `TestAppContext::run_until_parked()` and
+`VisualTestContext::run_until_parked()` deliver one scheduled frame per window
+without advancing virtual time. Use `cx.executor().run_until_parked()` to drain
+ready tasks without delivering a display tick.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 

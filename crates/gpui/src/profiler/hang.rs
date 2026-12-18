@@ -661,6 +661,7 @@ impl HangIncident {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;

@@ -28,7 +28,8 @@ use crate::{
     AnyWindowHandle, App, AppContext, AsyncApp, BackgroundExecutor, Bounds, ClipboardItem, Context,
     Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
-    Render, Size, Task, TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
+    Render, Size, Task, TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window,
+    WindowHandle, WindowOptions,
     app::test_context::{StandaloneApp, start_test_app, test_window_options},
     platform::TestPlatform,
 };
@@ -401,13 +402,11 @@ impl<V: 'static + Render> TestAppWindow<V> {
         });
     }
 
-    /// Simulate an input event.
+    /// Deliver a pending frame before platform input so hit testing uses the
+    /// latest layout. Drain ready work and a display tick after dispatch.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         self.platform
-            .window(self.handle.into())
-            .expect("window not found")
-            .simulate_input(event.to_platform_input());
-        self.platform.run_until_parked();
+            .simulate_event(self.handle.into(), event.to_platform_input());
     }
 
     /// Simulate resizing the window.
@@ -523,6 +522,47 @@ mod tests {
 
         window.simulate_resize(size);
         window.update(|_, window, _| assert_eq!(window.viewport_size(), size));
+    }
+
+    #[test]
+    fn simulated_input_hits_the_pending_frame() {
+        struct Button {
+            visible: bool,
+            pressed: bool,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().when(self.visible, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|button, _, _, _| {
+                            button.pressed = true;
+                        }),
+                    )
+                })
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| Button {
+            visible: false,
+            pressed: false,
+        });
+        app.app.update(|cx| {
+            window
+                .handle()
+                .update(cx, |button, _, cx| {
+                    button.visible = true;
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        window.simulate_mouse_down(
+            crate::point(crate::px(10.), crate::px(10.)),
+            MouseButton::Left,
+        );
+        window.read(|button, _| assert!(button.pressed));
     }
 
     #[test]

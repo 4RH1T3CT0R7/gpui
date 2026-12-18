@@ -149,7 +149,7 @@ impl TestHarness {
         };
         self.teardown.extend(quote! {
             #cx.run_until_parked();
-            #cx.executor().forbid_parking();
+            ::gpui::TestBackgroundExecutorExt::forbid_parking(&#cx.executor());
             #cx.quit();
             #cx.run_until_parked();
             drop(#cx);
@@ -181,7 +181,9 @@ impl TestHarness {
             }
         });
         let call = match asyncness {
-            Some(_) => quote!(foreground_executor.block_test(#call)),
+            Some(_) => {
+                quote!(::gpui::TestForegroundExecutorExt::block_test(&foreground_executor, #call))
+            }
             None => call,
         };
         let call = borrowed_apps

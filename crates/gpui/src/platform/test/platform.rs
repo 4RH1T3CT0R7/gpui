@@ -6,7 +6,9 @@ use crate::{
     platform::test::{TestDisplay, TestWindow, request_quit, window::TestWindowState},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
+use crate::{
+    DisplayId, NoopTextSystem, PathPromptOptions, PlatformInput, TestBackgroundExecutorExt as _,
+};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
@@ -92,6 +94,11 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn mouse_moved(&self) {
+        self.cursor_visible.set(true);
+    }
+
     #[cfg(test)]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         *self.active_cursor.lock()
@@ -394,6 +401,17 @@ impl TestPlatform {
             }
         }
         dispatched
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_event(&self, handle: AnyWindowHandle, event: PlatformInput) {
+        self.window(handle)
+            .expect("window not found")
+            .simulate_scheduled_frame();
+        if let Some(mut window) = self.window(handle) {
+            window.simulate_input(event);
+        }
+        self.run_until_parked();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -808,11 +826,6 @@ impl Platform for TestPlatform {
 
     fn hide_cursor_until_mouse_moves(&self) {
         self.cursor_visible.set(false);
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn simulated_mouse_move(&self) {
-        self.cursor_visible.set(true);
     }
 
     fn is_cursor_visible(&self) -> bool {
