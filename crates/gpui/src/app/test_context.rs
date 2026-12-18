@@ -1163,9 +1163,23 @@ mod tests {
         let executor = dispatcher.foreground_executor();
         let platform = crate::platform::TestPlatform::new(executor);
         let handle = crate::Application::with_platform(platform).run_embedded(|cx| {
-            cx.set_global(Launched);
+            cx.defer(|cx| cx.set_global(Launched));
         });
         handle.read(|cx| assert!(cx.has_global::<Launched>()));
+    }
+
+    #[gpui::test]
+    fn display_change_flushes_effects(cx: &mut TestAppContext) {
+        let flushed = Rc::new(Cell::new(false));
+        let _subscription = cx.read(|cx| {
+            let flushed = flushed.clone();
+            cx.observe_displays(move |_, cx| {
+                let flushed = flushed.clone();
+                cx.defer(move |_| flushed.set(true));
+            })
+        });
+        cx.simulate_display_added(crate::DisplayId::new(2), None);
+        assert!(flushed.get());
     }
 
     #[gpui::test]
@@ -1308,7 +1322,7 @@ mod tests {
             phases.borrow().last(),
             Some(&AppLifecyclePhase::Disconnected)
         );
-        cx.update(|cx| assert!(cx.has_global::<LifecycleObserved>()));
+        cx.read(|cx| assert!(cx.has_global::<LifecycleObserved>()));
         drop(subscription);
         callback(AppLifecyclePhase::Foreground);
         assert_eq!(phases.borrow().len(), 5);
@@ -1464,7 +1478,7 @@ mod tests {
                 actions: Vec::new(),
             });
             cx.on_system_notification_response(|response, cx| {
-                cx.dismiss_system_notification(&response.tag).detach();
+                cx.defer(move |cx| cx.dismiss_system_notification(&response.tag).detach());
             });
         });
 

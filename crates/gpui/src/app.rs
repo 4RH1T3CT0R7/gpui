@@ -1,7 +1,7 @@
 use gpui_scheduler::Instant;
 use std::{
     any::{Any, TypeId, type_name},
-    cell::{Cell, Ref, RefCell, RefMut},
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
@@ -15,7 +15,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use derive_more::{Deref, DerefMut};
 use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
 use itertools::Itertools;
 #[cfg(any(test, gpui_leak_detection))]
@@ -77,6 +76,7 @@ mod actions;
 mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
+mod cell;
 mod context;
 mod drag;
 mod entity_map;
@@ -93,126 +93,7 @@ mod visual_test_context;
 /// [Context::on_app_quit] before fully quitting.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
-/// Strongly consider removing after stabilization.
-pub(crate) struct AppCell {
-    app: RefCell<App>,
-    borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
-}
-
-struct AppBorrowError {
-    attempted: &'static std::panic::Location<'static>,
-    kind: &'static str,
-    origin: Option<(&'static std::panic::Location<'static>, &'static str)>,
-}
-
-impl std::fmt::Display for AppBorrowError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            attempted,
-            kind,
-            origin,
-        } = self;
-        write!(
-            formatter,
-            "RefCell already borrowed: attempted {kind} App borrow at {attempted}; "
-        )?;
-        match origin {
-            Some((origin, existing_kind)) => write!(
-                formatter,
-                "existing {existing_kind} borrow group began at {origin}"
-            ),
-            None => write!(formatter, "origin unavailable"),
-        }
-    }
-}
-
-impl std::fmt::Debug for AppBorrowError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, formatter)
-    }
-}
-
-impl std::error::Error for AppBorrowError {}
-
-impl AppCell {
-    #[track_caller]
-    pub(crate) fn borrow(&self) -> AppRef<'_> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
-        // Keep the first origin across overlapping shared borrows. The old
-        // origin may remain after release; the next group replaces it.
-        let starts_borrow_group = self.app.try_borrow_mut().is_ok();
-        let attempted = std::panic::Location::caller();
-        let borrow = self
-            .app
-            .try_borrow()
-            .map_err(|_error| AppBorrowError {
-                attempted,
-                kind: "shared",
-                origin: self.borrow_origin.get(),
-            })
-            .unwrap();
-        if starts_borrow_group {
-            self.borrow_origin
-                .set(Some((std::panic::Location::caller(), "shared")));
-        }
-        AppRef(borrow)
-    }
-
-    #[track_caller]
-    pub(crate) fn borrow_mut(&self) -> AppRefMut<'_> {
-        self.try_borrow_mut().unwrap()
-    }
-
-    #[track_caller]
-    pub(crate) fn try_borrow_mut(&self) -> Result<AppRefMut<'_>> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
-        let borrow = match self.app.try_borrow_mut() {
-            Ok(borrow) => borrow,
-            Err(_error) => {
-                return Err(AppBorrowError {
-                    attempted: std::panic::Location::caller(),
-                    kind: "mutable",
-                    origin: self.borrow_origin.get(),
-                }
-                .into());
-            }
-        };
-        self.borrow_origin
-            .set(Some((std::panic::Location::caller(), "mutable")));
-        Ok(AppRefMut(borrow))
-    }
-}
-
-#[derive(Deref, DerefMut)]
-pub(crate) struct AppRef<'a>(Ref<'a, App>);
-
-impl Drop for AppRef<'_> {
-    fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("dropped borrow from {thread_id:?}");
-        }
-    }
-}
-
-#[derive(Deref, DerefMut)]
-pub(crate) struct AppRefMut<'a>(RefMut<'a, App>);
-
-impl Drop for AppRefMut<'_> {
-    fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("dropped {thread_id:?}");
-        }
-    }
-}
+pub(crate) use cell::AppCell;
 
 /// A reference to a GPUI application, typically constructed in the `main` function of your app.
 /// You won't interact with this type much outside of initial configuration and startup.
@@ -230,27 +111,29 @@ pub struct ApplicationHandle {
 
 impl ApplicationHandle {
     /// Reads the application without beginning an update or flushing effects.
+    #[track_caller]
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        f(&self.cell.borrow())
+        self.cell.read(f)
     }
 
     /// Updates the application and flushes synchronous effects before returning.
     /// Panics if the application is already borrowed.
+    #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.cell.borrow_mut().update(f)
+        self.cell.update(f)
     }
 
     /// Opens a window immediately between turns of the embedded event loop.
     /// The builder can borrow from the caller. During an update, use
     /// [`App::open_window`] to queue a request instead.
+    #[track_caller]
     pub fn open_window<V: Render + 'static>(
         &self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Result<WindowHandle<V>> {
         self.cell
-            .try_borrow_mut()?
-            .open_window_sync(options, build_root_view)
+            .try_update(|cx| cx.open_window_sync(options, build_root_view))?
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
@@ -293,7 +176,7 @@ impl Application {
     /// the features this disables.
     pub fn new_inaccessible(platform: Rc<dyn Platform>) -> Self {
         let this = Self::with_platform(platform);
-        this.0.borrow_mut().accessibility_force_disabled = true;
+        this.configure(|cx| cx.accessibility_force_disabled = true);
         this
     }
 
@@ -304,44 +187,40 @@ impl Application {
 
     /// Assigns an already shared source of assets for the application.
     pub fn with_shared_assets(self, asset_source: Arc<dyn AssetSource>) -> Self {
-        self.0.borrow_mut().set_asset_source(asset_source);
+        self.configure(|cx| cx.set_asset_source(asset_source));
         self
     }
 
     /// Configures arguments to pass when restarting the application.
     pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
-        self.0.borrow_mut().restart_arguments = arguments;
+        self.configure(|cx| cx.restart_arguments = arguments);
         self
     }
 
     /// Replaces the raster decoder for resources and in-memory images.
     pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
-        self.0.borrow_mut().image_decoder = decoder;
+        self.configure(|cx| cx.image_decoder = decoder);
         self
     }
 
     /// Prefers these clipboard image representations without rejecting other formats.
     /// Pass `decoder.formats()` to prefer the decoder's formats, or choose independently.
     pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
-        self.0
-            .borrow()
-            .platform
+        self.platform()
             .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
         self
     }
 
     /// Sets the HTTP client for the application.
     pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
-        let mut context_lock = self.0.borrow_mut();
-        context_lock.http_client = http_client;
-        drop(context_lock);
+        self.configure(|cx| cx.http_client = http_client);
         self
     }
 
     /// Configures when the application should automatically quit.
     /// By default, [`QuitMode::Default`] is used.
     pub fn with_quit_mode(self, mode: QuitMode) -> Self {
-        self.0.borrow_mut().quit_mode = mode;
+        self.configure(|cx| cx.quit_mode = mode);
         self
     }
 
@@ -352,7 +231,7 @@ impl Application {
     /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
-        self.0.borrow().platform.set_initial_windowing(request);
+        self.platform().set_initial_windowing(request);
         self
     }
 
@@ -365,19 +244,12 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
-        let this = self.0.clone();
-        let platform = self.0.borrow().platform.clone();
-        platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
-        }));
+        let handle = self.run_embedded(on_finish_launching);
 
         #[cfg(target_family = "wasm")]
-        std::mem::forget(self);
+        std::mem::forget(handle);
+        #[cfg(not(target_family = "wasm"))]
+        drop(handle);
     }
 
     /// Start the application for an embedder that drives the run loop itself.
@@ -394,16 +266,20 @@ impl Application {
         F: 'static + FnOnce(&mut App),
     {
         let this = self.0.clone();
-        let platform = self.0.borrow().platform.clone();
-        platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+        self.platform().run(Box::new(move || {
+            this.update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
         ApplicationHandle { cell: self.0 }
+    }
+
+    fn platform(&self) -> Rc<dyn Platform> {
+        self.0.read(|cx| cx.platform.clone())
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -412,43 +288,38 @@ impl Application {
     where
         F: 'static + FnMut(Vec<String>),
     {
-        self.0.borrow().platform.on_open_urls(Box::new(callback));
+        self.platform().on_open_urls(Box::new(callback));
         self
     }
 
     /// Invokes a handler when an already-running application is launched.
     /// On macOS, this can occur when the application icon is double-clicked or the app is launched via the dock.
-    pub fn on_reopen<F>(&self, mut callback: F) -> &Self
+    pub fn on_reopen<F>(&self, callback: F) -> &Self
     where
         F: 'static + FnMut(&mut App),
     {
-        let this = Rc::downgrade(&self.0);
-        self.0.borrow_mut().platform.on_reopen(Box::new(move || {
-            if let Some(app) = this.upgrade() {
-                callback(&mut app.borrow_mut());
-            }
-        }));
+        self.platform().on_reopen(self.0.callback(callback));
         self
     }
 
     /// Returns a handle to the [`BackgroundExecutor`] associated with this app, which can be used to spawn futures in the background.
     pub fn background_executor(&self) -> BackgroundExecutor {
-        self.0.borrow().background_executor.clone()
+        self.0.read(|cx| cx.background_executor.clone())
     }
 
     /// Returns a handle to the [`ForegroundExecutor`] associated with this app, which can be used to spawn futures in the foreground.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.0.borrow().foreground_executor.clone()
+        self.0.read(|cx| cx.foreground_executor.clone())
     }
 
     /// Returns a reference to the [`TextSystem`] associated with this app.
     pub fn text_system(&self) -> Arc<TextSystem> {
-        self.0.borrow().text_system.clone()
+        self.0.read(|cx| cx.text_system.clone())
     }
 
     /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        self.0.borrow().path_for_auxiliary_executable(name)
+        self.0.read(|cx| cx.path_for_auxiliary_executable(name))
     }
 }
 
@@ -1138,9 +1009,8 @@ impl App {
         #[cfg(any(test, gpui_leak_detection))]
         let _ref_counts = entities.ref_counts_drop_handle();
 
-        let app = Rc::new_cyclic(|this| AppCell {
-            borrow_origin: Cell::new(None),
-            app: RefCell::new(App {
+        let app = Rc::new_cyclic(|this| {
+            AppCell::new(App {
                 this: this.clone(),
                 platform: platform.clone(),
                 text_system: text_system.clone(),
@@ -1223,91 +1093,54 @@ impl App {
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
-            }),
+            })
         });
 
-        init_app_menus(platform.as_ref(), &app.borrow());
+        init_app_menus(platform.as_ref(), &app);
         #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
-        SystemWindowTabController::init(&mut app.borrow_mut());
+        app.update(SystemWindowTabController::init);
         #[cfg(feature = "profiler")]
-        crate::profiler::journal::observe_power(&app.borrow());
+        app.read(crate::profiler::journal::observe_power);
 
-        platform.on_keyboard_layout_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.keyboard_layout.mapper();
-                    cx.keyboard_layout_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_keyboard_layout_change(app.callback(|cx| {
+            cx.keyboard_layout = cx.platform.keyboard_layout();
+            cx.keyboard_mapper = cx.keyboard_layout.mapper();
+            cx.keyboard_layout_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_text_scale_factor_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.text_scale_factor_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_text_scale_factor_change(app.callback(|cx| {
+            cx.text_scale_factor_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_thermal_state_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.thermal_state_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_thermal_state_change(app.callback(|cx| {
+            cx.thermal_state_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_displays_changed(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    app.borrow_mut().displays_changed();
-                }
-            }
+        platform.on_displays_changed(app.callback(App::displays_changed));
+
+        platform.on_system_sleep(app.callback(|cx| {
+            cx.system_sleep_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_system_sleep(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_sleep_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
-        }));
-
-        platform.on_system_wake(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_wake_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_system_wake(app.callback(|cx| {
+            cx.system_wake_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
         platform.on_app_lifecycle(Box::new({
             let app = Rc::downgrade(&app);
             move |phase| {
                 if let Some(app) = app.upgrade() {
-                    app.borrow_mut().update(|cx| {
+                    app.update(|cx| {
                         cx.app_lifecycle_observers
                             .clone()
                             .retain(|callback| callback(phase, cx));
@@ -1316,47 +1149,19 @@ impl App {
             }
         }));
 
-        platform.on_memory_warning(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    app.borrow_mut().update(|cx| {
-                        cx.memory_warning_observers
-                            .clone()
-                            .retain(|callback| callback(cx));
-                    });
-                }
-            }
+        platform.on_memory_warning(app.callback(|cx| {
+            cx.memory_warning_observers
+                .clone()
+                .retain(|callback| callback(cx));
         }));
 
-        platform.on_power_mode_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let power_mode = app.borrow().platform.power_mode();
-                    app.borrow_mut().power_mode = power_mode;
-                }
-            }
+        platform.on_power_mode_change(app.callback(|cx| {
+            cx.power_mode = cx.platform.power_mode();
         }));
 
         platform.on_quit(Box::new({
             let cx = Rc::downgrade(&app);
-            move || {
-                let Some(cx) = cx.upgrade() else {
-                    return true;
-                };
-                match cx.try_borrow_mut() {
-                    Ok(mut cx) => {
-                        cx.shutdown();
-                        true
-                    }
-                    Err(_) => {
-                        // Quit was requested while the AppCell was borrowed, so we can't shut down synchronously.
-                        // The platform decides how to proceed.
-                        false
-                    }
-                }
-            }
+            move || cx.upgrade().is_none_or(|app| app.try_shutdown())
         }));
 
         app
@@ -2283,7 +2088,7 @@ impl App {
         self.platform
             .on_system_notification_response(Box::new(move |response| {
                 if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
+                    app.update(|cx| callback(response, cx));
                 }
             }));
     }
@@ -4009,52 +3814,64 @@ mod test {
     }
 
     #[gpui::test]
+    fn async_subscribe_flushes_effects(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<()> for Source {}
+
+        let source = cx.new(|_| Source);
+        let _subscription = cx.to_async().subscribe(&source, |_, _, _| {});
+        cx.read(|cx| assert!(cx.pending_effects.is_empty()));
+    }
+
+    #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let app = cx.application_handle().cell.clone();
+        let app = cx.application_handle();
         let first_line = line!() + 1;
-        let first = app.borrow();
-        let second = app.borrow();
-        drop(first);
-        assert!(app.try_borrow_mut().is_err());
-        let attempted_line = line!() + 1;
-        let panic = catch_unwind(AssertUnwindSafe(|| drop(app.borrow_mut())));
-        let message = *panic
-            .expect_err("conflicting borrow")
-            .downcast::<String>()
-            .unwrap();
-        assert!(message.contains(&format!(
-            "mutable App borrow at {}:{attempted_line}:",
-            file!()
-        )));
-        assert!(message.contains(&format!(
-            "shared borrow group began at {}:{first_line}:",
-            file!()
-        )));
-        drop(second);
+        app.read(|_| {
+            app.read(|_| {
+                assert!(app.cell.try_update(|_| ()).is_err());
+                let attempted_line = line!() + 1;
+                let panic = catch_unwind(AssertUnwindSafe(|| app.update(|_| ())));
+                let message = *panic
+                    .expect_err("conflicting borrow")
+                    .downcast::<String>()
+                    .unwrap();
+                assert!(message.contains(&format!(
+                    "mutable App borrow at {}:{attempted_line}:",
+                    file!()
+                )));
+                assert!(message.contains(&format!(
+                    "shared borrow group began at {}:{first_line}:",
+                    file!()
+                )));
+            });
+        });
 
-        let origin_line = line!() + 2;
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _borrow = app.try_borrow_mut().expect("initial borrow");
-            drop(app.borrow());
-        }));
-        let message = *panic
-            .expect_err("conflicting borrow")
-            .downcast::<String>()
-            .unwrap();
-        assert!(message.contains("attempted shared App borrow"));
-        assert!(message.contains(&format!(
-            "mutable borrow group began at {}:{origin_line}:",
-            file!()
-        )));
+        let origin_line = line!() + 1;
+        app.update(|_| {
+            assert!(app.cell.try_read(|_| ()).is_err());
+            let panic = catch_unwind(AssertUnwindSafe(|| app.read(|_| ())));
+            let message = *panic
+                .expect_err("conflicting borrow")
+                .downcast::<String>()
+                .unwrap();
+            assert!(message.contains("attempted shared App borrow"));
+            assert!(message.contains(&format!(
+                "mutable borrow group began at {}:{origin_line}:",
+                file!()
+            )));
+        });
 
         let next_line = line!() + 1;
-        let _borrow = app.borrow();
-        assert_eq!(
-            app.borrow_origin.get().expect("new origin").0.line(),
-            next_line
-        );
+        app.read(|_| {
+            let error = app.cell.try_update(|_| ()).unwrap_err();
+            assert!(error.to_string().contains(&format!(
+                "shared borrow group began at {}:{next_line}:",
+                file!()
+            )));
+        });
     }
 
     struct RenderCounter(Rc<Cell<usize>>);
