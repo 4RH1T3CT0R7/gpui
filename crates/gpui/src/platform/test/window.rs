@@ -22,12 +22,12 @@ pub(crate) struct TestWindowState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
-    pub(crate) title: Option<String>,
+    title: Option<String>,
     #[cfg(target_os = "macos")]
     pub(crate) edited: bool,
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
-    pub(crate) document_path: Option<std::path::PathBuf>,
-    pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
+    document_path: Option<std::path::PathBuf>,
+    previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
@@ -116,6 +116,21 @@ impl TestWindow {
             Some(renderer) => renderer.take_gpu_stats(),
             None => Err(crate::GpuStatsUnsupported.into()),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn title(&self) -> Option<String> {
+        self.0.lock().title.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn document_path(&self) -> Option<PathBuf> {
+        self.0.lock().document_path.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn previewed_file(&self) -> Option<(PathBuf, Vec<crate::KeybindingKeystroke>)> {
+        self.0.lock().previewed_file.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]

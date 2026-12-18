@@ -1,11 +1,12 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, Application, AssetSource, AsyncApp,
-    AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem,
-    Decorations, DisplayId, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Action, AnyView, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
+    AsyncApp, AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock,
+    ClipboardItem, Decorations, DisplayId, Element, Empty, EntityId, EventEmitter,
+    ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
+    PlatformTextSystem, Point, Render, Result, SharedString, Size, SystemNotification,
+    SystemNotificationResponse, Task, TestDispatcher, TextSystem, VisualContext, Window,
+    WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -18,14 +19,35 @@ use std::{
 pub(super) fn start_test_app(
     platform: Rc<dyn Platform>,
     assets: Arc<dyn AssetSource>,
-) -> (Rc<AppCell>, Arc<TextSystem>) {
+) -> (ApplicationHandle, Arc<TextSystem>) {
     let application = Application::with_platform(platform)
         .with_shared_assets(assets)
         .with_http_client(http_client::FakeHttpClient::with_404_response())
         .with_quit_mode(crate::QuitMode::Explicit);
     let text_system = application.text_system();
     let handle = application.run_embedded(|_| {});
-    (handle.app, text_system)
+    (handle, text_system)
+}
+
+fn quit_test_app(app: &ApplicationHandle) {
+    let executor = app.read(|cx| {
+        cx.quit();
+        cx.background_executor().clone()
+    });
+    executor.run_until_parked();
+}
+
+/// Standalone harnesses have no test macro to drive teardown. Keep the app
+/// running until the last cloned context or window releases its owner.
+#[derive(derive_more::Deref)]
+pub(super) struct StandaloneApp(pub(super) ApplicationHandle);
+
+impl Drop for StandaloneApp {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            quit_test_app(&self.0);
+        }
+    }
 }
 
 /// Simulated windows start inactive, but successive test frames need not be
@@ -38,8 +60,9 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
-/// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
-/// an implementation of `Context` with additional methods that are useful in tests.
+/// A context for driving an embedded application with a deterministic scheduler.
+/// `#[gpui::test]` handles teardown. When constructing one manually, call
+/// [`Self::quit`] after the test to run cleanup and shutdown callbacks.
 #[derive(Clone)]
 pub struct TestAppContext {
     #[doc(hidden)]
@@ -52,109 +75,19 @@ pub struct TestAppContext {
     text_system: Arc<TextSystem>,
     fn_name: Option<&'static str>,
     on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
-    #[doc(hidden)]
-    pub app: Rc<AppCell>,
+    app: ApplicationHandle,
 }
 
-impl AppContext for TestAppContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with a test app context. Try calling update() first")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut lock = self.app.borrow_mut();
-        lock.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        app.read_global(callback)
+impl crate::EmbeddedApp for TestAppContext {
+    fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
     }
 }
 
 impl TestAppContext {
     /// Sets the raster decoder for subsequent loads without evicting cached images.
     pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
-        self.app.borrow_mut().set_image_decoder(decoder);
-    }
-
-    /// Sets the filesystem for subsequent asset loads. Does not evict cached assets.
-    #[cfg(test)]
-    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::file_system::FileSystem>) {
-        self.app.borrow_mut().file_system = file_system;
+        self.update(|cx| cx.set_image_decoder(decoder));
     }
 
     /// Sets the runtime identity used by this test's application.
@@ -203,12 +136,12 @@ impl TestAppContext {
 
     /// Disables accessibility for subsequently created test windows.
     pub fn disable_accessibility(&mut self) {
-        self.update(|cx| cx.accessibility_force_disabled = true);
+        self.update(App::disable_accessibility);
     }
 
     /// Skip all drawing operations for the duration of this test.
     pub fn skip_drawing(&mut self) {
-        self.app.borrow_mut().skip_drawing = true;
+        self.update(App::skip_drawing);
     }
 
     /// Create a single TestAppContext, for non-multi-client tests
@@ -250,9 +183,10 @@ impl TestAppContext {
     /// Runs test cleanup callbacks, then shuts down the app. Both `#[gpui::test]`
     /// and `#[gpui::property_test]` call this during teardown.
     pub fn quit(&self) {
-        self.on_quit.borrow_mut().drain(..).for_each(|f| f());
-        self.test_platform.quit();
-        self.run_until_parked();
+        for cleanup in self.on_quit.take() {
+            cleanup();
+        }
+        quit_test_app(&self.app);
     }
 
     /// Register cleanup to run when the test ends.
@@ -260,10 +194,9 @@ impl TestAppContext {
         self.on_quit.borrow_mut().push(Box::new(f));
     }
 
-    /// Schedules all windows to be redrawn on the next effect cycle.
+    /// Schedules all windows to be redrawn.
     pub fn refresh(&mut self) -> Result<()> {
-        let mut app = self.app.borrow_mut();
-        app.refresh_windows();
+        self.update(App::refresh_windows);
         Ok(())
     }
 
@@ -279,31 +212,27 @@ impl TestAppContext {
 
     /// Gives you an `&mut App` for the duration of the closure
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut cx = self.app.borrow_mut();
-        cx.update(f)
+        self.app.update(f)
     }
 
     /// Gives you an `&App` for the duration of the closure
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let cx = self.app.borrow();
-        f(&cx)
+        self.app.read(f)
     }
 
-    /// Adds a new window. The Window will always be backed by a `TestWindow` which
-    /// can be retrieved with `self.test_window(handle)`
+    /// Opens a window sized to the simulated display.
     pub fn add_window<F, V>(&mut self, build_window: F) -> WindowHandle<V>
     where
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
-        let mut cx = self.app.borrow_mut();
-
         // Some tests rely on the window size matching the bounds of the test display
-        let bounds = Bounds::maximized(None, &cx);
-        cx.open_window_sync(test_window_options(bounds), |window, cx| {
-            cx.new(|cx| build_window(window, cx))
-        })
-        .unwrap()
+        let bounds = self.read(|cx| Bounds::maximized(None, cx));
+        self.app
+            .open_window(test_window_options(bounds), |window, cx| {
+                cx.new(|cx| build_window(window, cx))
+            })
+            .unwrap()
     }
 
     /// Opens a new window with a specific size.
@@ -319,15 +248,15 @@ impl TestAppContext {
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
-            test_window_options(Bounds {
-                origin: Point::default(),
-                size: window_size,
-            }),
-            |window, cx| cx.new(|cx| build_window(window, cx)),
-        )
-        .unwrap()
+        self.app
+            .open_window(
+                test_window_options(Bounds {
+                    origin: Point::default(),
+                    size: window_size,
+                }),
+                |window, cx| cx.new(|cx| build_window(window, cx)),
+            )
+            .unwrap()
     }
 
     /// Adds a new window with no content.
@@ -532,7 +461,7 @@ impl TestAppContext {
 
     /// Returns all windows open in the test.
     pub fn windows(&self) -> Vec<AnyWindowHandle> {
-        self.app.borrow().windows()
+        self.read(App::windows)
     }
 
     /// Run the given task on the main thread.
@@ -558,43 +487,34 @@ impl TestAppContext {
 
     /// true if the given global is defined
     pub fn has_global<G: Global>(&self) -> bool {
-        let app = self.app.borrow();
-        app.has_global::<G>()
+        self.read(App::has_global::<G>)
     }
 
     /// runs the given closure with a reference to the global
     /// panics if `has_global` would return false.
     pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
-        let app = self.app.borrow();
-        read(app.global(), &app)
+        self.app.read_global(read)
     }
 
     /// runs the given closure with a reference to the global (if set)
     pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
-        let lock = self.app.borrow();
-        Some(read(lock.try_global()?, &lock))
+        self.read(|cx| Some(read(cx.try_global()?, cx)))
     }
 
     /// sets the global in this context.
     pub fn set_global<G: Global>(&mut self, global: G) {
-        let mut lock = self.app.borrow_mut();
-        lock.update(|cx| cx.set_global(global))
+        self.update(|cx| cx.set_global(global))
     }
 
     /// updates the global in this context. (panics if `has_global` would return false)
     pub fn update_global<G: Global, R>(&mut self, update: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        let mut lock = self.app.borrow_mut();
-        lock.update(|cx| cx.update_global(update))
+        self.update(|cx| cx.update_global(update))
     }
 
     /// Returns an `AsyncApp` which can be used to run tasks that expect to be on a background
     /// thread on the current thread in tests.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: Rc::downgrade(&self.app),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.app.to_async()
     }
 
     /// Drain ready tasks, deliver one scheduled frame per window, then drain
@@ -737,7 +657,7 @@ impl TestAppContext {
     /// Set a name for this App.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_name(&mut self, name: &'static str) {
-        self.update(|cx| cx.name = Some(name))
+        self.update(|cx| cx.set_name(name))
     }
 }
 
@@ -776,8 +696,10 @@ impl<V: 'static> Entity<V> {
         use postage::prelude::{Sink as _, Stream as _};
 
         let (mut tx, mut rx) = postage::mpsc::channel(1);
-        let subscription = cx.app.borrow_mut().observe(self, move |_, _| {
-            tx.try_send(()).ok();
+        let subscription = cx.update(|cx| {
+            cx.observe(self, move |_, _| {
+                tx.try_send(()).ok();
+            })
         });
 
         cx.executor().advance_clock(advance_clock_by);
@@ -806,39 +728,34 @@ impl<V> Entity<V> {
 
         let (tx, mut rx) = postage::mpsc::channel(1024);
 
-        let mut cx = cx.app.borrow_mut();
-        let subscriptions = (
-            cx.observe(self, {
-                let mut tx = tx.clone();
-                move |_, _| {
-                    tx.blocking_send(()).ok();
-                }
-            }),
-            cx.subscribe(self, {
-                let mut tx = tx;
-                move |_, _: &Evt, _| {
-                    tx.blocking_send(()).ok();
-                }
-            }),
-        );
+        let subscriptions = cx.update(|cx| {
+            (
+                cx.observe(self, {
+                    let mut tx = tx.clone();
+                    move |_, _| {
+                        tx.blocking_send(()).ok();
+                    }
+                }),
+                cx.subscribe(self, {
+                    let mut tx = tx;
+                    move |_, _: &Evt, _| {
+                        tx.blocking_send(()).ok();
+                    }
+                }),
+            )
+        });
 
-        let cx = cx.this.upgrade().unwrap();
+        let app = cx.app.clone();
         let handle = self.downgrade();
 
         async move {
             loop {
+                if handle
+                    .upgrade()
+                    .expect("view dropped with pending condition")
+                    .read_with(&app, &mut predicate)
                 {
-                    let cx = cx.borrow();
-                    let cx = &*cx;
-                    if predicate(
-                        handle
-                            .upgrade()
-                            .expect("view dropped with pending condition")
-                            .read(cx),
-                        cx,
-                    ) {
-                        break;
-                    }
+                    break;
                 }
 
                 rx.recv()
@@ -897,17 +814,12 @@ impl VisualTestContext {
 
     /// Read the title off the window (set by `Window#set_window_title`)
     pub fn window_title(&mut self) -> Option<String> {
-        self.cx.test_window(self.window).0.lock().title.clone()
+        self.cx.test_window(self.window).title()
     }
 
     /// Read the document path off the window (set by `Window#set_document_path`)
     pub fn document_path(&mut self) -> Option<std::path::PathBuf> {
-        self.cx
-            .test_window(self.window)
-            .0
-            .lock()
-            .document_path
-            .clone()
+        self.cx.test_window(self.window).document_path()
     }
 
     /// Read the last previewed file and its dismiss keystrokes off the window
@@ -915,12 +827,7 @@ impl VisualTestContext {
     pub fn previewed_file(
         &mut self,
     ) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
-        self.cx
-            .test_window(self.window)
-            .0
-            .lock()
-            .previewed_file
-            .clone()
+        self.cx.test_window(self.window).previewed_file()
     }
 
     /// Simulate a sequence of keystrokes `cx.simulate_keystrokes("cmd-p escape")`
@@ -1033,7 +940,7 @@ impl VisualTestContext {
     /// Returns `None` in builds without `debug_assertions`, which don't record
     /// selectors; see [`crate::InteractiveElement::debug_selector`].
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
-        self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+        self.update(|window, _| window.debug_bounds(selector))
     }
 
     /// Simulates a screen reader connecting to this window.
@@ -1213,8 +1120,6 @@ impl VisualContext for VisualTestContext {
     ) -> R {
         let view = view.clone();
         self.cx
-            .app
-            .borrow_mut()
             .with_window(view.entity_id(), |window, app| {
                 view.update(app, |v, cx| update(v, window, cx))
             })
@@ -1349,7 +1254,45 @@ mod tests {
         let handle = crate::Application::with_platform(platform).run_embedded(|cx| {
             cx.set_global(Launched);
         });
-        handle.update(|cx| assert!(cx.has_global::<Launched>()));
+        handle.read(|cx| assert!(cx.has_global::<Launched>()));
+    }
+
+    #[gpui::test]
+    fn embedded_updates_flush_effects_and_reject_nested_windows(cx: &mut TestAppContext) {
+        let app = cx.app.clone();
+        let flushed = Rc::new(Cell::new(false));
+        app.update(|cx| {
+            let completed = flushed.clone();
+            cx.defer(move |_| completed.set(true));
+            assert!(!flushed.get());
+            assert!(
+                app.open_window(Default::default(), |_, _| -> crate::Entity<crate::Empty> {
+                    panic!("nested window creation should not run the builder")
+                })
+                .is_err()
+            );
+        });
+        assert!(flushed.get());
+        assert!(cx.windows().is_empty());
+    }
+
+    #[test]
+    fn standalone_test_app_quits_after_its_last_window_handle_drops() {
+        let mut app = crate::TestApp::new();
+        let window = app.open_window(|_, _| crate::Empty);
+        let completed = Rc::new(Cell::new(false));
+        app.read(|cx| {
+            let completed = completed.clone();
+            cx.on_app_quit(move |_| {
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+        });
+        drop(app);
+        assert!(!completed.get());
+        drop(window);
+        assert!(completed.get());
     }
 
     #[gpui::test]

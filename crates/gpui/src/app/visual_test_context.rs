@@ -1,9 +1,10 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor,
-    Bounds, ClipboardItem, Context, Entity, EntityId, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
+    Action, AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource,
+    BackgroundExecutor, BorrowAppContext, Bounds, ClipboardItem, Entity, ForegroundExecutor,
+    Global, InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem,
+    VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
+    app::test_context::{StandaloneApp, start_test_app},
 };
 use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -19,8 +20,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
-    /// The underlying app cell
-    pub app: Rc<AppCell>,
+    app: Rc<StandaloneApp>,
     /// The background executor for running async tasks
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread
@@ -72,7 +72,7 @@ impl VisualTestAppContext {
         let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
-            app,
+            app: Rc::new(StandaloneApp(app)),
             background_executor,
             foreground_executor,
             dispatcher,
@@ -102,8 +102,7 @@ impl VisualTestAppContext {
             size,
         };
 
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
+        self.app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -153,14 +152,12 @@ impl VisualTestAppContext {
 
     /// Updates the app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut app = self.app.borrow_mut();
-        f(&mut app)
+        self.app.update(f)
     }
 
     /// Reads from the app state.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        f(&app)
+        self.app.read(f)
     }
 
     /// Updates a window.
@@ -168,8 +165,7 @@ impl VisualTestAppContext {
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
     {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
+        AppContext::update_window(self, window, f)
     }
 
     /// Spawns a task on the foreground executor.
@@ -183,38 +179,29 @@ impl VisualTestAppContext {
 
     /// Checks if a global of type G exists.
     pub fn has_global<G: Global>(&self) -> bool {
-        let app = self.app.borrow();
-        app.has_global::<G>()
+        self.read(App::has_global::<G>)
     }
 
     /// Reads a global value.
     pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        let app = self.app.borrow();
-        f(app.global::<G>(), &app)
+        self.app.read_global(f)
     }
 
     /// Sets a global value.
     pub fn set_global<G: Global>(&mut self, global: G) {
-        let mut app = self.app.borrow_mut();
-        app.set_global(global);
+        self.update(|cx| cx.set_global(global));
     }
 
     /// Updates a global value.
     pub fn update_global<G: Global, R>(&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        let mut lock = self.app.borrow_mut();
-        lock.update(|cx| {
-            let mut global = cx.lease_global::<G>();
-            let result = f(&mut global, cx);
-            cx.end_global_lease(global);
-            result
-        })
+        self.update(|cx| cx.update_global(f))
     }
 
     /// Simulates a sequence of keystrokes on the given window.
     ///
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
-        let os = self.app.borrow().platform_info().os;
+        let os = self.read(|cx| cx.platform_info().os);
         for keystroke_text in keystrokes.split_whitespace() {
             let keystroke = Keystroke::parse_with_os(keystroke_text, os)
                 .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
@@ -350,11 +337,8 @@ impl VisualTestAppContext {
     ) -> Result<()> {
         let start = web_time::Instant::now();
         loop {
-            {
-                let app = self.app.borrow();
-                if predicate(entity.read(&app)) {
-                    return Ok(());
-                }
+            if self.read(|cx| predicate(entity.read(cx))) {
+                return Ok(());
             }
 
             if start.elapsed() > timeout {
@@ -374,12 +358,7 @@ impl VisualTestAppContext {
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
-        self.update_window(window, |_, window, cx| {
-            if window.invalidator.is_dirty() {
-                window.draw(cx).clear(cx);
-            }
-            window.render_to_image()
-        })?
+        self.update_window(window, |_, window, cx| window.capture_screenshot(cx))?
     }
 
     /// Waits for animations to complete by waiting a couple of frames.
@@ -391,91 +370,8 @@ impl VisualTestAppContext {
     }
 }
 
-impl AppContext for VisualTestAppContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> crate::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with a visual test app context. Try calling update() first")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut lock = self.app.borrow_mut();
-        lock.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        callback(app.global::<G>(), &app)
+impl crate::EmbeddedApp for VisualTestAppContext {
+    fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
     }
 }

@@ -371,7 +371,7 @@ mod remote {
             }
         }
 
-        cx.set_file_system(Arc::new(NoReads));
+        cx.update(|cx| cx.set_file_system(Arc::new(NoReads)));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
             cx.set_http_client(client_with_response(200, None, || {

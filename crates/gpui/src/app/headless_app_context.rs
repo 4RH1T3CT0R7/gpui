@@ -9,18 +9,17 @@
 //! and screenshot capture via [`HeadlessAppContext::capture_screenshot`].
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowHandle, WindowOptions,
+    AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, BackgroundExecutor,
+    Bounds, Entity, ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem,
+    Render, Size, TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
     app::{
-        GpuiBorrow,
-        test_context::{start_test_app, test_window_options},
+        EmbeddedApp,
+        test_context::{StandaloneApp, start_test_app, test_window_options},
     },
     platform::TestPlatform,
 };
 use anyhow::Result;
-use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
 ///
@@ -39,8 +38,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// );
 /// ```
 pub struct HeadlessAppContext {
-    /// The underlying app cell.
-    pub app: Rc<AppCell>,
+    app: Rc<StandaloneApp>,
     /// The background executor for running async tasks.
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread.
@@ -91,7 +89,7 @@ impl HeadlessAppContext {
         let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
-            app,
+            app: Rc::new(StandaloneApp(app)),
             background_executor,
             foreground_executor,
             dispatcher,
@@ -113,8 +111,7 @@ impl HeadlessAppContext {
             size,
         };
 
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
+        self.app.open_window(
             WindowOptions {
                 focus: false,
                 show: false,
@@ -158,8 +155,7 @@ impl HeadlessAppContext {
 
     /// Updates app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut app = self.app.borrow_mut();
-        f(&mut app)
+        self.app.update(f)
     }
 
     /// Updates a window. Call [`Self::run_until_parked`] to deliver a scheduled frame.
@@ -168,8 +164,7 @@ impl HeadlessAppContext {
         window: AnyWindowHandle,
         f: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
     ) -> Result<R> {
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, f)
+        AppContext::update_window(self, window, f)
     }
 
     /// Captures a screenshot from a window.
@@ -180,8 +175,7 @@ impl HeadlessAppContext {
         if let Some(window) = self.platform.window(window) {
             window.simulate_scheduled_frame();
         }
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, |_, window, _| window.render_to_image())?
+        self.update_window(window, |_, window, _| window.render_to_image())?
     }
 
     /// Returns the text system.
@@ -200,100 +194,8 @@ impl HeadlessAppContext {
     }
 }
 
-impl Drop for HeadlessAppContext {
-    fn drop(&mut self) {
-        // Shut down the app so windows are closed and entity handles are
-        // released before the LeakDetector runs.
-        self.app.borrow().quit();
-        self.run_until_parked();
-    }
-}
-
-impl AppContext for HeadlessAppContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with HeadlessAppContext. Call update() instead.")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut lock = self.app.borrow_mut();
-        lock.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        app.read_global(callback)
+impl EmbeddedApp for HeadlessAppContext {
+    fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
     }
 }

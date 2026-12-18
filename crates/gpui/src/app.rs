@@ -95,8 +95,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
 /// Strongly consider removing after stabilization.
-#[doc(hidden)]
-pub struct AppCell {
+pub(crate) struct AppCell {
     app: RefCell<App>,
     borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
 }
@@ -137,9 +136,8 @@ impl std::fmt::Debug for AppBorrowError {
 impl std::error::Error for AppBorrowError {}
 
 impl AppCell {
-    #[doc(hidden)]
     #[track_caller]
-    pub fn borrow(&self) -> AppRef<'_> {
+    pub(crate) fn borrow(&self) -> AppRef<'_> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
@@ -164,15 +162,13 @@ impl AppCell {
         AppRef(borrow)
     }
 
-    #[doc(hidden)]
     #[track_caller]
-    pub fn borrow_mut(&self) -> AppRefMut<'_> {
+    pub(crate) fn borrow_mut(&self) -> AppRefMut<'_> {
         self.try_borrow_mut().unwrap()
     }
 
-    #[doc(hidden)]
     #[track_caller]
-    pub fn try_borrow_mut(&self) -> Result<AppRefMut<'_>> {
+    pub(crate) fn try_borrow_mut(&self) -> Result<AppRefMut<'_>> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
@@ -194,9 +190,8 @@ impl AppCell {
     }
 }
 
-#[doc(hidden)]
 #[derive(Deref, DerefMut)]
-pub struct AppRef<'a>(Ref<'a, App>);
+pub(crate) struct AppRef<'a>(Ref<'a, App>);
 
 impl Drop for AppRef<'_> {
     fn drop(&mut self) {
@@ -207,9 +202,8 @@ impl Drop for AppRef<'_> {
     }
 }
 
-#[doc(hidden)]
 #[derive(Deref, DerefMut)]
-pub struct AppRefMut<'a>(RefMut<'a, App>);
+pub(crate) struct AppRefMut<'a>(RefMut<'a, App>);
 
 impl Drop for AppRefMut<'_> {
     fn drop(&mut self) {
@@ -226,26 +220,136 @@ pub struct Application(Rc<AppCell>);
 
 /// A strong handle to an [`Application`] started with [`Application::run_embedded`].
 ///
-/// Dropping this handle releases the app, so an embedder must hold it for as long as the
-/// app should run. While held, it is the embedder's entry point back into GPUI each time
-/// the external run loop gives it control.
+/// Keep a handle while driving the external event loop. Request shutdown with
+/// [`App::quit`] and let the platform process it before dropping the last handle.
+/// Dropping a handle only releases its reference; it does not drive the event loop.
+#[derive(Clone)]
 pub struct ApplicationHandle {
-    app: Rc<AppCell>,
+    cell: Rc<AppCell>,
 }
 
 impl ApplicationHandle {
-    /// Invoke `f` with the app context. Must not be called re-entrantly from code that
-    /// is already inside an update; the app state is a `RefCell` and will panic on a
-    /// double borrow.
+    /// Reads the application without beginning an update or flushing effects.
+    pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
+        f(&self.cell.borrow())
+    }
+
+    /// Updates the application and flushes synchronous effects before returning.
+    /// Panics if the application is already borrowed.
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let cx = &mut *self.app.borrow_mut();
-        f(cx)
+        self.cell.borrow_mut().update(f)
+    }
+
+    /// Opens a window immediately between turns of the embedded event loop.
+    /// The builder can borrow from the caller. During an update, use
+    /// [`App::open_window`] to queue a request instead.
+    pub fn open_window<V: Render + 'static>(
+        &self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> Result<WindowHandle<V>> {
+        self.cell
+            .try_borrow_mut()?
+            .open_window_sync(options, build_root_view)
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
     /// app alive remains this handle's job.
     pub fn to_async(&self) -> AsyncApp {
-        self.update(|cx| cx.to_async())
+        self.read(App::to_async)
+    }
+}
+
+/// Implement this on an event-loop host to delegate [`AppContext`] operations
+/// to the application it drives. [`Entity::as_mut`] panics on embedded contexts;
+/// use [`Entity::update`] or borrow inside [`ApplicationHandle::update`] instead.
+pub trait EmbeddedApp {
+    /// The application driven by this host.
+    fn application_handle(&self) -> &ApplicationHandle;
+}
+
+impl EmbeddedApp for ApplicationHandle {
+    fn application_handle(&self) -> &ApplicationHandle {
+        self
+    }
+}
+
+impl<C: EmbeddedApp> AppContext for C {
+    fn new<T: 'static>(&mut self, build: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
+        self.application_handle().update(|cx| cx.new(build))
+    }
+
+    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
+        self.application_handle().update(App::reserve_entity)
+    }
+
+    fn insert_entity<T: 'static>(
+        &mut self,
+        reservation: Reservation<T>,
+        build: impl FnOnce(&mut Context<T>) -> T,
+    ) -> Entity<T> {
+        self.application_handle()
+            .update(|cx| cx.insert_entity(reservation, build))
+    }
+
+    fn update_entity<T: 'static, R>(
+        &mut self,
+        handle: &Entity<T>,
+        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
+    ) -> R {
+        self.application_handle()
+            .update(|cx| cx.update_entity(handle, update))
+    }
+
+    fn as_mut<'a, T: 'static>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T> {
+        panic!("Cannot use as_mut with an embedded app context. Try calling update() first")
+    }
+
+    fn read_entity<T: 'static, R>(
+        &self,
+        handle: &Entity<T>,
+        read: impl FnOnce(&T, &App) -> R,
+    ) -> R {
+        self.application_handle()
+            .read(|cx| cx.read_entity(handle, read))
+    }
+
+    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
+    where
+        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
+    {
+        self.application_handle()
+            .update(|cx| cx.update_window(window, update))
+    }
+
+    fn with_window<R>(
+        &mut self,
+        entity_id: EntityId,
+        update: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        self.application_handle()
+            .update(|cx| cx.with_window(entity_id, update))
+    }
+
+    fn read_window<T: 'static, R>(
+        &self,
+        window: &WindowHandle<T>,
+        read: impl FnOnce(Entity<T>, &App) -> R,
+    ) -> Result<R> {
+        self.application_handle()
+            .read(|cx| cx.read_window(window, read))
+    }
+
+    fn background_spawn<R: Send + 'static>(
+        &self,
+        future: impl Future<Output = R> + Send + 'static,
+    ) -> Task<R> {
+        self.application_handle()
+            .read(|cx| cx.background_spawn(future))
+    }
+
+    fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
+        self.application_handle().read(|cx| cx.read_global(read))
     }
 }
 
@@ -281,12 +385,9 @@ impl Application {
         self.with_shared_assets(Arc::new(asset_source))
     }
 
-    fn with_shared_assets(self, asset_source: Arc<dyn AssetSource>) -> Self {
-        let mut context_lock = self.0.borrow_mut();
-        context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer =
-            SvgRenderer::new(asset_source, context_lock.text_system.clone());
-        drop(context_lock);
+    /// Assigns an already shared source of assets for the application.
+    pub fn with_shared_assets(self, asset_source: Arc<dyn AssetSource>) -> Self {
+        self.0.borrow_mut().set_asset_source(asset_source);
         self
     }
 
@@ -385,7 +486,7 @@ impl Application {
             crate::hot_reload::init(cx);
             on_finish_launching(cx);
         }));
-        ApplicationHandle { app: self.0 }
+        ApplicationHandle { cell: self.0 }
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -1095,7 +1196,7 @@ pub(crate) struct WindowUpdateEntry {
 }
 
 impl App {
-    pub(crate) fn new_app(
+    fn new_app(
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
         http_client: Arc<dyn HttpClient>,
@@ -1714,6 +1815,16 @@ impl App {
             .collect()
     }
 
+    #[cfg(feature = "bench-support")]
+    fn window_needs_present(&self, handle: AnyWindowHandle) -> bool {
+        let window = self
+            .windows
+            .get(handle.window_id())
+            .and_then(Option::as_deref)
+            .expect("renderer session window must remain open");
+        window.invalidator.is_dirty() || window.needs_present.get()
+    }
+
     /// Returns the window handles ordered by their appearance on screen, front to back.
     ///
     /// The first window in the returned list is the active/topmost window of the application.
@@ -1770,12 +1881,7 @@ impl App {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
-            cx.update(|cx| {
-                if cx.quitting {
-                    anyhow::bail!("app is quitting");
-                }
-                cx.open_window_sync(options, build_root_view)
-            })
+            cx.update(|cx| cx.open_window_sync(options, build_root_view))
         })
     }
 
@@ -1784,6 +1890,9 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
+        if self.quitting {
+            anyhow::bail!("app is quitting");
+        }
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
@@ -2356,6 +2465,11 @@ impl App {
         &self.file_system
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn FileSystem>) {
+        self.file_system = file_system;
+    }
+
     /// The raster decoder used for this application's image assets.
     pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
         &self.image_decoder
@@ -2367,6 +2481,24 @@ impl App {
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
         self.image_decoder = decoder;
+    }
+
+    /// Disables accessibility for subsequently created test windows.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disable_accessibility(&mut self) {
+        self.accessibility_force_disabled = true;
+    }
+
+    /// Skips element drawing for the rest of the test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn skip_drawing(&mut self) {
+        self.skip_drawing = true;
+    }
+
+    /// Names this application for test diagnostics.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_name(&mut self, name: &'static str) {
+        self.name = Some(name);
     }
 
     /// Returns the HTTP client for the application.
@@ -2751,6 +2883,11 @@ impl App {
     /// Accessor for the application's asset source, which is provided when constructing the `App`.
     pub fn asset_source(&self) -> &Arc<dyn AssetSource> {
         &self.asset_source
+    }
+
+    fn set_asset_source(&mut self, source: Arc<dyn AssetSource>) {
+        self.svg_renderer = SvgRenderer::new(source.clone(), self.text_system.clone());
+        self.asset_source = source;
     }
 
     /// Accessor for the text system.
@@ -3815,8 +3952,8 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window, WindowOptions,
+        AppContext, Context, EmbeddedApp, Empty, FallbackFontClass, IntoElement, MissingGlyph,
+        Render, TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4012,7 +4149,7 @@ mod test {
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let app = cx.app.clone();
+        let app = cx.application_handle().cell.clone();
         let first_line = line!() + 1;
         let first = app.borrow();
         let second = app.borrow();
@@ -4220,8 +4357,8 @@ mod test {
         let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
-        let _application =
-            super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
+        let _application = super::Application(cx.application_handle().cell.clone())
+            .with_restart_arguments(arguments.clone());
         let restart = cx.expect_restart();
 
         cx.update(|cx| {
@@ -4236,7 +4373,7 @@ mod test {
 
     #[gpui::test]
     async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
-        let _application = super::Application(cx.app.clone())
+        let _application = super::Application(cx.application_handle().cell.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")]);
         let arguments = vec![OsString::from("myapp://open-after-restart")];
         let restart = cx.expect_restart();

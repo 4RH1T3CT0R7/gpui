@@ -120,6 +120,7 @@ pub use action::{
 #[doc(hidden)]
 pub use action::{MacroActionBuilder, MacroActionData};
 pub use anyhow::Result;
+pub(crate) use app::AppCell;
 #[cfg(any(test, feature = "test-support", gpui_leak_detection))]
 pub use app::LeakDetectorSnapshot;
 #[doc(hidden)]
@@ -131,11 +132,10 @@ pub use app::SystemWindowTabController;
 pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
-    AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
-    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT, WeakEntity,
+    AsyncWindowContext, Context, CursorHideMode, EmbeddedApp, Entity, EntityId,
+    ExternalDragPayloadSource, GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode,
+    SHUTDOWN_TIMEOUT, WeakEntity,
 };
-#[doc(hidden)]
-pub use app::{AppCell, AppRef, AppRefMut};
 #[cfg(feature = "bench-support")]
 pub use app::{
     BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,

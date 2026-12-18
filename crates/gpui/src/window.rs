@@ -3190,6 +3190,15 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// Redraws pending changes before capturing the scene of an offscreen window.
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+        self.render_to_image()
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]
@@ -8242,8 +8251,15 @@ impl Window {
         }
     }
 
+    /// Returns the last painted bounds of an element with this debug selector.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn draw_element_for_test<E: Element>(
+    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.rendered_frame.debug_bounds.get(selector).copied()
+    }
+
+    /// Paints an isolated element into the window for input and layout tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn draw_element_for_test<E: Element>(
         &mut self,
         origin: Point<Pixels>,
         space: Size<AvailableSpace>,
@@ -8861,8 +8877,8 @@ mod tests {
     use crate::executor::TaskExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
+        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, EmbeddedApp as _, Empty,
+        Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
@@ -8979,13 +8995,12 @@ mod tests {
     fn test_native_close_defers_app_access(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.test_window(window.into());
-        {
-            let app = cx.app.borrow_mut();
+        cx.update(|app| {
             platform_window.simulate_close();
             assert!(app.windows.contains_key(window.window_id()));
-        }
+        });
         cx.run_until_parked();
-        assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
+        assert!(!cx.windows().contains(&window.into()));
     }
 
     #[cfg(feature = "profiler")]
@@ -9061,9 +9076,8 @@ mod tests {
         for (initially_dirty, schedule_callback) in [(true, false), (false, true)] {
             // Keep the throttle closed without depending on short wall-clock deadlines.
             let window = cx
-                .app
-                .borrow_mut()
-                .open_window_sync(
+                .application_handle()
+                .open_window(
                     WindowOptions {
                         inactive_frame_interval: Some(Duration::from_secs(3600)),
                         ..Default::default()
@@ -9174,9 +9188,8 @@ mod tests {
             ..Default::default()
         };
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
+            .application_handle()
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
             .expect("open inactive test window");
         let platform_window = cx.test_window(window.into());
         let window_id = window.window_id();
@@ -9255,9 +9268,8 @@ mod tests {
         }
 
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(
+            .application_handle()
+            .open_window(
                 WindowOptions {
                     // Keep the throttle closed without depending on short
                     // wall-clock deadlines.
@@ -9617,16 +9629,15 @@ mod tests {
 
         // Opening a window targeting a specific display binds it to that display.
         let second_window = cx
-            .update(|cx| {
-                cx.open_window_sync(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(target)),
-                        display_id: Some(second_id),
-                        ..Default::default()
-                    },
-                    |_, cx| cx.new(|_| Empty),
-                )
-            })
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(target)),
+                    display_id: Some(second_id),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
             .unwrap();
         let opened_display = second_window
             .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
@@ -10310,16 +10321,16 @@ mod tests {
     #[gpui::test]
     fn test_pending_next_frame_callbacks_are_not_stranded(cx: &mut TestAppContext) {
         let interval = Duration::from_secs(60);
-        let window = cx.update(|cx| {
-            cx.open_window_sync(
+        let window = cx
+            .application_handle()
+            .open_window(
                 WindowOptions {
                     inactive_frame_interval: Some(interval),
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| EmptyView),
             )
-            .unwrap()
-        });
+            .unwrap();
         let test_window = cx.test_window(window.into());
         cx.run_until_parked();
 

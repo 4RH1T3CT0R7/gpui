@@ -25,27 +25,24 @@
 //! ```
 
 use crate::{
-    AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
-    Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowHandle, WindowOptions,
-    app::test_context::{start_test_app, test_window_options},
+    AnyWindowHandle, App, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext, Bounds,
+    ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
+    Render, Size, Task, TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
+    app::test_context::{StandaloneApp, start_test_app, test_window_options},
     platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A test application context with a clean API.
 ///
-/// Unlike `TestAppContext`, `TestApp` automatically flushes effects after
-/// each update and provides simpler window management.
+/// Unlike `TestAppContext`, `TestApp` automatically drains ready tasks and
+/// delivers a display tick after each update.
 pub struct TestApp {
-    app: Rc<AppCell>,
+    app: Rc<StandaloneApp>,
     platform: Rc<TestPlatform>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
-    #[allow(dead_code)]
-    dispatcher: TestDispatcher,
     text_system: Arc<TextSystem>,
 }
 
@@ -88,11 +85,10 @@ impl TestApp {
         let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
-            app,
+            app: Rc::new(StandaloneApp(app)),
             platform,
             background_executor,
             foreground_executor,
-            dispatcher,
             text_system,
         }
     }
@@ -100,18 +96,14 @@ impl TestApp {
     /// Run a closure with mutable access to the App context.
     /// Automatically runs until parked after the closure completes.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let result = {
-            let mut app = self.app.borrow_mut();
-            app.update(f)
-        };
+        let result = self.app.update(f);
         self.run_until_parked();
         result
     }
 
     /// Run a closure with read-only access to the App context.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        f(&app)
+        self.app.read(f)
     }
 
     /// Create a new entity in the app.
@@ -155,10 +147,11 @@ impl TestApp {
         options: WindowOptions,
         build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> TestAppWindow<V> {
-        let handle = self.update(|cx| {
-            cx.open_window_sync(options, |window, cx| cx.new(|cx| build_view(window, cx)))
-                .unwrap()
-        });
+        let handle = self
+            .app
+            .open_window(options, |window, cx| cx.new(|cx| build_view(window, cx)))
+            .unwrap();
+        self.run_until_parked();
 
         TestAppWindow {
             handle,
@@ -196,11 +189,7 @@ impl TestApp {
 
     /// Get an async handle to the app.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: Rc::downgrade(&self.app),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.app.to_async()
     }
 
     /// Get the background executor.
@@ -298,7 +287,7 @@ impl Default for TestApp {
 /// A test window with inspection and simulation capabilities.
 pub struct TestAppWindow<V> {
     handle: WindowHandle<V>,
-    app: Rc<AppCell>,
+    app: Rc<StandaloneApp>,
     platform: Rc<TestPlatform>,
 }
 
@@ -310,66 +299,44 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Get the root view entity.
     pub fn root(&self) -> Entity<V> {
-        let mut app = self.app.borrow_mut();
-        let any_handle: AnyWindowHandle = self.handle.into();
-        app.update_window(any_handle, |root_view, _, _| {
-            root_view.downcast::<V>().expect("root view type mismatch")
-        })
-        .expect("window not found")
+        self.app
+            .read(|cx| self.handle.entity(cx))
+            .expect("window or root view not found")
     }
 
     /// Update the root view.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R) -> R {
-        let result = {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |root_view, window, cx| {
-                let view = root_view.downcast::<V>().expect("root view type mismatch");
-                view.update(cx, |view, cx| f(view, window, cx))
-            })
-            .expect("window not found")
-        };
+        let result = self
+            .app
+            .update(|cx| self.handle.update(cx, f))
+            .expect("window not found");
         self.platform.run_until_parked();
         result
     }
 
     /// Read the root view.
     pub fn read<R>(&self, f: impl FnOnce(&V, &App) -> R) -> R {
-        let app = self.app.borrow();
-        let view = self
-            .app
-            .borrow()
-            .windows
-            .get(self.handle.window_id())
-            .and_then(|w| w.as_ref())
-            .and_then(|w| w.root.clone())
-            .and_then(|r| r.downcast::<V>().ok())
-            .expect("window or root view not found");
-        f(view.read(&app), &app)
+        self.app
+            .read(|cx| self.handle.read_with(cx, f))
+            .expect("window or root view not found")
     }
 
     /// Get the window title.
     pub fn title(&self) -> Option<String> {
-        let app = self.app.borrow();
-        app.read_window(&self.handle, |_, _cx| {
-            // TODO: expose title through Window API
-            None
-        })
-        .unwrap()
+        self.platform.window(self.handle.into())?.title()
     }
 
     /// Simulate a keystroke.
     pub fn simulate_keystroke(&mut self, keystroke: &str) {
-        let os = self.app.borrow().platform_info().os;
+        let os = self.app.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(keystroke, os).unwrap();
-        {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |_, window, cx| {
-                window.dispatch_keystroke(keystroke, cx);
+        self.app
+            .update(|app| {
+                app.update_window(self.handle.into(), |_, window, cx| {
+                    window.dispatch_keystroke(keystroke, cx);
+                })
             })
             .unwrap();
-        }
         self.platform.run_until_parked();
     }
 
@@ -531,9 +498,6 @@ mod tests {
         window.read(|counter, _| {
             assert_eq!(counter.count, 1);
         });
-
-        drop(window);
-        app.update(|cx| cx.shutdown());
     }
 
     #[test]
@@ -549,8 +513,6 @@ mod tests {
         assert!(app.platform.window(handle).is_none());
         assert_eq!(app.platform.active_window(), None);
         drop(inspection);
-        drop(window);
-        app.update(|cx| cx.shutdown());
     }
 
     #[test]
@@ -561,9 +523,6 @@ mod tests {
 
         window.simulate_resize(size);
         window.update(|_, window, _| assert_eq!(window.viewport_size(), size));
-
-        drop(window);
-        app.update(|cx| cx.shutdown());
     }
 
     #[test]
@@ -574,8 +533,6 @@ mod tests {
         assert!(!app.platform.is_cursor_visible());
         window.simulate_mouse_move(crate::point(crate::px(10.), crate::px(10.)));
         assert!(app.platform.is_cursor_visible());
-        drop(window);
-        app.update(|cx| cx.shutdown());
     }
 
     #[test]
@@ -593,9 +550,6 @@ mod tests {
             assert_eq!(window.scale_factor(), 1.0);
             assert_eq!(window.viewport_size(), viewport_size);
         });
-
-        drop(window);
-        app.update(|cx| cx.shutdown());
     }
 
     #[test]
