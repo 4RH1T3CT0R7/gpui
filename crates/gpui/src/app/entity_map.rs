@@ -583,10 +583,18 @@ impl<T: 'static> Entity<T> {
         cx.update_entity(self, update)
     }
 
-    /// Updates the entity referenced by this handle with the given function.
+    /// Borrows the entity mutably until the guard is dropped, then notifies observers.
+    /// Requires direct access to an [`App`]. For scoped contexts such as
+    /// [`crate::AsyncApp`], use [`Self::update`] or borrow inside [`AppContext::update_app`].
+    ///
+    /// ```compile_fail,E0277
+    /// fn borrow<T: 'static>(entity: &gpui::Entity<T>, cx: &mut gpui::AsyncApp) {
+    ///     let _guard = entity.as_mut(cx);
+    /// }
+    /// ```
     #[inline]
-    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
-        cx.as_mut(self)
+    pub fn as_mut<'a, C: std::borrow::BorrowMut<App>>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
+        GpuiBorrow::new(self, cx.borrow_mut())
     }
 
     /// Updates the entity referenced by this handle with the given function.

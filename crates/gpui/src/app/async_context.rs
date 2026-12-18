@@ -1,8 +1,8 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, BorrowAppContext,
-    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, GpuiBorrow,
-    PromptButton, PromptLevel, Render, Reservation, Result, Subscription, Task, VisualContext,
-    Window, WindowHandle,
+    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, PromptButton,
+    PromptLevel, Render, Reservation, Result, Subscription, Task, VisualContext, Window,
+    WindowHandle,
 };
 use anyhow::{Context as _, bail};
 use derive_more::{Deref, DerefMut};
@@ -34,54 +34,12 @@ impl AsyncApp {
 }
 
 impl AppContext for AsyncApp {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let app = self.app();
-        let mut app = app.borrow_mut();
-        app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        read(&self.app().borrow())
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        let app = self.app();
-        let mut app = app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let app = self.app();
-        let mut app = app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    #[inline(always)]
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let app = self.app();
-        let mut app = app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _handle: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot as_mut with an async context. Try calling update() first")
-    }
-
-    #[inline(always)]
-    fn read_entity<T, R>(&self, handle: &Entity<T>, callback: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app();
-        let lock = app.borrow();
-        lock.read_entity(handle, callback)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 
     #[inline(always)]
@@ -133,15 +91,6 @@ impl AppContext for AsyncApp {
         R: Send + 'static,
     {
         self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app();
-        let mut lock = app.borrow_mut();
-        lock.update(|this| this.read_global(callback))
     }
 }
 
@@ -224,9 +173,7 @@ impl AsyncApp {
 
     /// Determine whether global state of the specified type has been assigned.
     pub fn has_global<G: Global>(&self) -> bool {
-        let app = self.app();
-        let app = app.borrow_mut();
-        app.has_global::<G>()
+        self.read_app(App::has_global::<G>)
     }
 
     /// Reads the global state of the specified type, passing it to the given callback.
@@ -234,21 +181,19 @@ impl AsyncApp {
     /// Panics if no global state of the specified type has been assigned.
     #[inline(always)]
     pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
-        let app = self.app();
-        let app = app.borrow_mut();
-        read(app.global(), &app)
+        AppContext::read_global(self, read)
     }
 
     /// Reads the global state of the specified type, passing it to the given callback.
     ///
     /// Similar to [`AsyncApp::read_global`], but returns an error instead of panicking
     pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
-        let app = self.app();
-        let app = app.borrow_mut();
-        if app.quitting {
-            return None;
-        }
-        Some(read(app.try_global()?, &app))
+        self.read_app(|app| {
+            if app.quitting {
+                return None;
+            }
+            Some(read(app.try_global()?, app))
+        })
     }
 
     /// Reads the global state of the specified type, passing it to the given callback.
@@ -391,6 +336,14 @@ impl AsyncWindowContext {
 }
 
 impl AppContext for AsyncWindowContext {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.app.read_app(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.app.update(update)
+    }
+
     fn new<T>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T>
     where
         T: 'static,
@@ -412,10 +365,6 @@ impl AppContext for AsyncWindowContext {
         }
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        self.app.reserve_entity()
-    }
-
     fn insert_entity<T: 'static>(
         &mut self,
         reservation: Reservation<T>,
@@ -434,30 +383,6 @@ impl AppContext for AsyncWindowContext {
                 self.app.insert_entity(reservation, build_entity)
             }
         }
-    }
-
-    #[inline(always)]
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut() from an async context, call `update`")
-    }
-
-    #[inline(always)]
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.app.read_entity(handle, read)
     }
 
     #[inline(always)]
@@ -494,13 +419,6 @@ impl AppContext for AsyncWindowContext {
         R: Send + 'static,
     {
         self.app.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.app.read_global(callback)
     }
 }
 

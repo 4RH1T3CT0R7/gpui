@@ -1,6 +1,5 @@
 use std::{
     cell::{OnceCell, RefCell},
-    future::Future,
     rc::Rc,
     sync::{
         Arc,
@@ -14,12 +13,11 @@ pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
-    BackgroundExecutor, Bounds, Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor,
-    Global, GpuStats, GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, ThreadedDispatcher, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions,
-    app::GpuiBorrow,
+    AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
+    BackgroundExecutor, Bounds, Context, Empty, Entity, Focusable, ForegroundExecutor, GpuStats,
+    GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
+    Reservation, Size, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds,
+    WindowOptions,
     platform::TestPlatform,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -1148,9 +1146,13 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     }
 }
 
-impl crate::EmbeddedApp for BenchAppContext<'_, '_> {
-    fn application_handle(&self) -> &ApplicationHandle {
-        &self.app
+impl AppContext for BenchAppContext<'_, '_> {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -1209,14 +1211,18 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
 }
 
 impl AppContext for BenchWindowContext<'_, '_> {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.cx.update(update)
+    }
+
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
         self.window
             .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
             .expect("benchmark window was unexpectedly closed")
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        self.cx.reserve_entity()
     }
 
     fn insert_entity<T: 'static>(
@@ -1229,68 +1235,6 @@ impl AppContext for BenchWindowContext<'_, '_> {
                 cx.insert_entity(reservation, build_entity)
             })
             .expect("benchmark window was unexpectedly closed")
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.cx.update_entity(handle, update)
-    }
-
-    fn as_mut<'b, T>(&'b mut self, handle: &Entity<T>) -> GpuiBorrow<'b, T>
-    where
-        T: 'static,
-    {
-        self.cx.as_mut(handle)
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.cx.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.cx.update_window(window, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.cx.with_window(entity_id, update)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        self.cx.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.cx.background_spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.cx.read_global(callback)
     }
 }
 

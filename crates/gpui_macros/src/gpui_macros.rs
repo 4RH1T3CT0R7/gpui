@@ -76,8 +76,8 @@ pub fn derive_render(input: TokenStream) -> TokenStream {
     derive_render::derive_render(input)
 }
 
-/// #[derive(AppContext)] is used to create a context out of anything that holds a `&mut App`
-/// Note that a `#[app]` attribute is required to identify the variable holding the &mut App.
+/// Derives `AppContext`, `Borrow<App>` and `BorrowMut<App>` for a context
+/// holding a `&mut App`. Mark the field with `#[app]`.
 ///
 /// Failure to add the attribute causes a compile error:
 ///

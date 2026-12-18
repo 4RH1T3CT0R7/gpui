@@ -8877,8 +8877,8 @@ mod tests {
     use crate::executor::TaskExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, EmbeddedApp as _, Empty,
-        Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
+        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
+        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,

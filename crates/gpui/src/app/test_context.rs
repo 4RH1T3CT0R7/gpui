@@ -1,12 +1,11 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
+    Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     AsyncApp, AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock,
-    ClipboardItem, Decorations, DisplayId, Element, Empty, EntityId, EventEmitter,
-    ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Result, SharedString, Size, SystemNotification,
-    SystemNotificationResponse, Task, TestDispatcher, TextSystem, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    ClipboardItem, Decorations, DisplayId, Element, Empty, EventEmitter, ForegroundExecutor,
+    Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
+    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
+    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -78,13 +77,22 @@ pub struct TestAppContext {
     app: ApplicationHandle,
 }
 
-impl crate::EmbeddedApp for TestAppContext {
-    fn application_handle(&self) -> &ApplicationHandle {
-        &self.app
+impl AppContext for TestAppContext {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
 impl TestAppContext {
+    /// The embedded application driven by this context.
+    pub fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
+    }
+
     /// Sets the raster decoder for subsequent loads without evicting cached images.
     pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
         self.update(|cx| cx.set_image_decoder(decoder));
@@ -1006,14 +1014,18 @@ impl VisualTestContext {
 }
 
 impl AppContext for VisualTestContext {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.cx.update(update)
+    }
+
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
         self.window
             .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
             .expect("window was unexpectedly closed")
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        self.cx.reserve_entity()
     }
 
     fn insert_entity<T: 'static>(
@@ -1026,71 +1038,6 @@ impl AppContext for VisualTestContext {
                 cx.insert_entity(reservation, build_entity)
             })
             .expect("window was unexpectedly closed")
-    }
-
-    fn update_entity<T, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R
-    where
-        T: 'static,
-    {
-        self.cx.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        self.cx.as_mut(handle)
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.cx.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.cx.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.cx.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        self.cx.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.cx.background_spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.cx.read_global(callback)
     }
 }
 
@@ -1255,6 +1202,27 @@ mod tests {
             cx.set_global(Launched);
         });
         handle.read(|cx| assert!(cx.has_global::<Launched>()));
+    }
+
+    #[gpui::test]
+    fn scoped_access_batches_effects_and_allows_nested_reads(cx: &mut TestAppContext) {
+        use crate::AppContext as _;
+
+        struct Count(usize);
+        impl crate::Global for Count {}
+
+        let flushed = Rc::new(Cell::new(false));
+        let mut app = cx.to_async();
+        app.update_app(|cx| {
+            cx.set_global(Count(1));
+            let completed = flushed.clone();
+            cx.update_app(|cx| cx.defer(move |_| completed.set(true)));
+            assert!(!flushed.get());
+        });
+        assert!(flushed.get());
+        cx.read_app(|_| {
+            assert_eq!(app.read_global::<Count, _>(|count, _| count.0), 1);
+        });
     }
 
     #[gpui::test]

@@ -132,9 +132,8 @@ pub use app::SystemWindowTabController;
 pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
-    AsyncWindowContext, Context, CursorHideMode, EmbeddedApp, Entity, EntityId,
-    ExternalDragPayloadSource, GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode,
-    SHUTDOWN_TIMEOUT, WeakEntity,
+    AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
+    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT, WeakEntity,
 };
 #[cfg(feature = "bench-support")]
 pub use app::{
@@ -369,19 +368,30 @@ mod seal {
     pub trait Sealed {}
 }
 
-/// The context trait, allows the different contexts in GPUI to be used
-/// interchangeably for certain operations.
+/// Scoped access to an application. Implement [`Self::read_app`] and
+/// [`Self::update_app`] to use the standard entity, window and global operations.
+/// Window-bound contexts can override creation to associate entities with their window.
 pub trait AppContext {
+    /// Reads the application without starting an update or flushing effects.
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R;
+
+    /// Runs an update. Synchronous effects flush when the outermost update ends.
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R;
+
     /// Create a new entity in the app context.
     #[expect(
         clippy::wrong_self_convention,
         reason = "`App::new` is an ubiquitous function for creating entities"
     )]
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T>;
+    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
+        self.update_app(|cx| cx.build_entity(build_entity))
+    }
 
-    /// Reserve a slot for a entity to be inserted later.
+    /// Reserve a slot for an entity to be inserted later.
     /// The returned [Reservation] allows you to obtain the [EntityId] for the future entity.
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T>;
+    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
+        self.update_app(App::reserve_entity_slot)
+    }
 
     /// Insert a new entity in the app context based on a [Reservation] previously obtained from [`reserve_entity`].
     ///
@@ -390,9 +400,11 @@ pub trait AppContext {
         &mut self,
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T>;
+    ) -> Entity<T> {
+        self.update_app(|cx| cx.insert_reserved_entity(reservation, build_entity))
+    }
 
-    /// Update a entity in the app context.
+    /// Update an entity in the app context.
     #[track_caller]
     fn update_entity<T, R>(
         &mut self,
@@ -400,23 +412,27 @@ pub trait AppContext {
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.update_app(|cx| cx.update_leased_entity(handle, update))
+    }
 
-    /// Update a entity in the app context.
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static;
-
-    /// Read a entity from the app context.
+    /// Read an entity from the app context.
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.read_app(|cx| read(handle.read(cx), cx))
+    }
 
     /// Update a window for the given handle.
     #[track_caller]
     fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
     where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T;
+        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
+    {
+        self.update_app(|cx| cx.update_window_id(window.window_id(), f))
+    }
 
     /// Run `f` against the entity's *current* window — the most recently
     /// rendered window that referenced the entity. Returns `None` if the
@@ -426,7 +442,9 @@ pub trait AppContext {
         &mut self,
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R>;
+    ) -> Option<R> {
+        self.update_app(|cx| cx.with_window(entity_id, f))
+    }
 
     /// Read a window off of the application context.
     fn read_window<T, R>(
@@ -435,17 +453,26 @@ pub trait AppContext {
         read: impl FnOnce(Entity<T>, &App) -> R,
     ) -> Result<R>
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.read_app(|cx| Ok(read(cx.window_root(window)?, cx)))
+    }
 
     /// Spawn a future on a background thread
     fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
     where
-        R: Send + 'static;
+        R: Send + 'static,
+    {
+        self.read_app(|cx| cx.background_executor().spawn(future))
+    }
 
     /// Read a global from this app context
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
-        G: Global;
+        G: Global,
+    {
+        self.read_app(|cx| callback(cx.global(), cx))
+    }
 }
 
 /// Returned by [Context::reserve_entity] to later be passed to [Context::insert_entity].

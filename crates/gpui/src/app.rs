@@ -260,96 +260,13 @@ impl ApplicationHandle {
     }
 }
 
-/// Implement this on an event-loop host to delegate [`AppContext`] operations
-/// to the application it drives. [`Entity::as_mut`] panics on embedded contexts;
-/// use [`Entity::update`] or borrow inside [`ApplicationHandle::update`] instead.
-pub trait EmbeddedApp {
-    /// The application driven by this host.
-    fn application_handle(&self) -> &ApplicationHandle;
-}
-
-impl EmbeddedApp for ApplicationHandle {
-    fn application_handle(&self) -> &ApplicationHandle {
-        self
-    }
-}
-
-impl<C: EmbeddedApp> AppContext for C {
-    fn new<T: 'static>(&mut self, build: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.application_handle().update(|cx| cx.new(build))
+impl AppContext for ApplicationHandle {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        self.application_handle().update(App::reserve_entity)
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.application_handle()
-            .update(|cx| cx.insert_entity(reservation, build))
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.application_handle()
-            .update(|cx| cx.update_entity(handle, update))
-    }
-
-    fn as_mut<'a, T: 'static>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T> {
-        panic!("Cannot use as_mut with an embedded app context. Try calling update() first")
-    }
-
-    fn read_entity<T: 'static, R>(
-        &self,
-        handle: &Entity<T>,
-        read: impl FnOnce(&T, &App) -> R,
-    ) -> R {
-        self.application_handle()
-            .read(|cx| cx.read_entity(handle, read))
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.application_handle()
-            .update(|cx| cx.update_window(window, update))
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.application_handle()
-            .update(|cx| cx.with_window(entity_id, update))
-    }
-
-    fn read_window<T: 'static, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R> {
-        self.application_handle()
-            .read(|cx| cx.read_window(window, read))
-    }
-
-    fn background_spawn<R: Send + 'static>(
-        &self,
-        future: impl Future<Output = R> + Send + 'static,
-    ) -> Task<R> {
-        self.application_handle()
-            .read(|cx| cx.background_spawn(future))
-    }
-
-    fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
-        self.application_handle().read(|cx| cx.read_global(read))
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -3610,11 +3527,9 @@ impl App {
         entity_type: &str,
         update: &mut dyn FnMut(&mut dyn Any, &mut App),
     ) {
-        self.update(|cx| {
-            let mut lease = cx.entities.lease_erased(handle, entity_type);
-            update(lease.entity.as_deref_mut().unwrap(), cx);
-            cx.entities.end_lease_erased(handle.entity_id, lease);
-        });
+        let mut lease = self.entities.lease_erased(handle, entity_type);
+        update(lease.entity.as_deref_mut().unwrap(), self);
+        self.entities.end_lease_erased(handle.entity_id, lease);
     }
 
     #[inline(never)]
@@ -3625,49 +3540,42 @@ impl App {
         };
         self.to_async()
     }
-}
 
-impl AppContext for App {
-    /// Builds an entity that is owned by the application.
-    ///
-    /// The given function will be invoked with a [`Context`] and must return an object representing the entity. An
-    /// [`Entity`] handle will be returned, which can be used to access the entity in a context.
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update(|cx| {
-            let slot = cx.entities.reserve();
-            let handle = slot.clone();
-            let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
+    pub(super) fn build_entity<T: 'static>(
+        &mut self,
+        build_entity: impl FnOnce(&mut Context<T>) -> T,
+    ) -> Entity<T> {
+        let slot = self.entities.reserve();
+        let handle = slot.clone();
+        let entity = build_entity(&mut Context::new_context(self, slot.downgrade()));
 
-            cx.push_effect(Effect::EntityCreated {
-                entity: handle.into_any(),
-                tid: TypeId::of::<T>(),
-                window: cx.window_update_stack.last().map(|state| state.window_id),
-            });
+        self.push_effect(Effect::EntityCreated {
+            entity: handle.into_any(),
+            tid: TypeId::of::<T>(),
+            window: self.window_update_stack.last().map(|state| state.window_id),
+        });
 
-            cx.entities.insert(slot, entity)
-        })
+        self.entities.insert(slot, entity)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
+    pub(super) fn reserve_entity_slot<T: 'static>(&mut self) -> Reservation<T> {
         Reservation(self.entities.reserve())
     }
 
-    fn insert_entity<T: 'static>(
+    pub(super) fn insert_reserved_entity<T: 'static>(
         &mut self,
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.update(|cx| {
-            let slot = reservation.0;
-            let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
-            cx.entities.insert(slot, entity)
-        })
+        let slot = reservation.0;
+        let entity = build_entity(&mut Context::new_context(self, slot.downgrade()));
+        self.entities.insert(slot, entity)
     }
 
     /// Updates the entity referenced by the given handle. The function is passed a mutable reference to the
     /// entity along with a `Context` for the entity.
     #[inline(always)]
-    fn update_entity<T: 'static, R>(
+    pub(super) fn update_leased_entity<T: 'static, R>(
         &mut self,
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
@@ -3684,45 +3592,7 @@ impl AppContext for App {
         result.unwrap()
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        GpuiBorrow::new(handle.clone(), self)
-    }
-
-    #[inline(always)]
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let entity = self.entities.read(handle);
-        read(entity, self)
-    }
-
-    fn update_window<T, F>(&mut self, handle: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.update_window_id(handle.id, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        App::with_window(self, entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
+    pub(super) fn window_root<T: 'static>(&self, window: &WindowHandle<T>) -> Result<Entity<T>> {
         let window = self
             .windows
             .get(window.id)
@@ -3731,26 +3601,19 @@ impl AppContext for App {
             .expect("attempted to read a window that is already on the stack");
 
         let root_view = window.root.clone().unwrap();
-        let view = root_view
+        root_view
             .downcast::<T>()
-            .map_err(|_| anyhow!("root view's type has changed"))?;
+            .map_err(|_| anyhow!("root view's type has changed"))
+    }
+}
 
-        Ok(read(view, self))
+impl AppContext for App {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        read(self)
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let g = self.global::<G>();
-        callback(g, self)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -3900,9 +3763,9 @@ pub struct GpuiBorrow<'a, T> {
 }
 
 impl<'a, T: 'static> GpuiBorrow<'a, T> {
-    fn new(inner: Entity<T>, app: &'a mut App) -> Self {
+    fn new(inner: &Entity<T>, app: &'a mut App) -> Self {
         app.start_update();
-        let lease = app.entities.lease(&inner);
+        let lease = app.entities.lease(inner);
         Self {
             guard: DropGuard::new((lease, app), |(lease, app)| {
                 app.notify(lease.id);
@@ -3952,8 +3815,8 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, EmbeddedApp, Empty, FallbackFontClass, IntoElement, MissingGlyph,
-        Render, TestAppContext, Window, WindowOptions,
+        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
+        TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};

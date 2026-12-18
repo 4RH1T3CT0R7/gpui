@@ -1,9 +1,9 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource,
-    BackgroundExecutor, BorrowAppContext, Bounds, ClipboardItem, Entity, ForegroundExecutor,
-    Global, InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem,
-    VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
+    Action, AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor,
+    BorrowAppContext, Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, InputEvent,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
+    Window, WindowBounds, WindowHandle, WindowOptions,
     app::test_context::{StandaloneApp, start_test_app},
 };
 use anyhow::anyhow;
@@ -370,8 +370,12 @@ impl VisualTestAppContext {
     }
 }
 
-impl crate::EmbeddedApp for VisualTestAppContext {
-    fn application_handle(&self) -> &ApplicationHandle {
-        &self.app
+impl AppContext for VisualTestAppContext {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }

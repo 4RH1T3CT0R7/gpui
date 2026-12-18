@@ -9,13 +9,10 @@
 //! and screenshot capture via [`HeadlessAppContext::capture_screenshot`].
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, BackgroundExecutor,
-    Bounds, Entity, ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem,
-    Render, Size, TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
-    app::{
-        EmbeddedApp,
-        test_context::{StandaloneApp, start_test_app, test_window_options},
-    },
+    AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor, Bounds, Entity,
+    ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size,
+    TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
+    app::test_context::{StandaloneApp, start_test_app, test_window_options},
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -194,8 +191,12 @@ impl HeadlessAppContext {
     }
 }
 
-impl EmbeddedApp for HeadlessAppContext {
-    fn application_handle(&self) -> &ApplicationHandle {
-        &self.app
+impl AppContext for HeadlessAppContext {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.app.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.app.update(update)
     }
 }
