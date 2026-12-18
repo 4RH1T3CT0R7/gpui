@@ -240,14 +240,14 @@ impl TestApp {
         self.platform.read_from_clipboard()
     }
 
-    /// Get URLs that have been opened via `cx.open_url()`.
+    /// Returns the last URL opened via `cx.open_url()`.
     pub fn opened_url(&self) -> Option<String> {
-        self.platform.opened_url.borrow().clone()
+        self.platform.opened_url()
     }
 
     /// Get the path that was opened via `cx.open_with_system()`.
     pub fn opened_path(&self) -> Option<std::path::PathBuf> {
-        self.platform.opened_path.borrow().clone()
+        self.platform.opened_path()
     }
 
     /// Check if a file path prompt is pending.

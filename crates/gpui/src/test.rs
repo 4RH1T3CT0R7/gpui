@@ -24,8 +24,10 @@
 //!   assert!(true)
 //! }
 //! ```
+mod entity;
 mod executor;
 
+pub use entity::TestEntityExt;
 pub use executor::TestBackgroundExecutorExt;
 #[cfg(not(target_family = "wasm"))]
 pub use executor::TestForegroundExecutorExt;

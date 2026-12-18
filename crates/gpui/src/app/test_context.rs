@@ -101,7 +101,7 @@ impl TestAppContext {
 
     /// Sets the runtime identity used by this test's application.
     pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
-        self.test_platform.platform_info.set(platform_info);
+        self.test_platform.set_platform_info(platform_info);
     }
 
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
@@ -345,14 +345,14 @@ impl TestAppContext {
         self.test_platform.pending_prompt()
     }
 
-    /// All the urls that have been opened with cx.open_url() during this test.
+    /// Returns the last URL opened via `cx.open_url()`.
     pub fn opened_url(&self) -> Option<String> {
-        self.test_platform.opened_url.borrow().clone()
+        self.test_platform.opened_url()
     }
 
     /// The path that was opened with cx.open_with_system() during this test.
     pub fn opened_path(&self) -> Option<PathBuf> {
-        self.test_platform.opened_path.borrow().clone()
+        self.test_platform.opened_path()
     }
 
     /// Returns the application identity configured during this test.
@@ -660,112 +660,6 @@ impl TestAppContext {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_name(&mut self, name: &'static str) {
         self.update(|cx| cx.set_name(name))
-    }
-}
-
-impl<T: 'static> Entity<T> {
-    /// Block until the next event is emitted by the entity, then return it.
-    pub fn next_event<Event>(&self, cx: &mut TestAppContext) -> impl Future<Output = Event>
-    where
-        Event: Send + Clone + 'static,
-        T: EventEmitter<Event>,
-    {
-        let (tx, rx) = oneshot::channel();
-        let mut tx = Some(tx);
-        let subscription = self.update(cx, |_, cx| {
-            cx.subscribe(self, move |_, _, event, _| {
-                if let Some(tx) = tx.take() {
-                    _ = tx.send(event.clone());
-                }
-            })
-        });
-
-        async move {
-            let event = rx.await.expect("no event emitted");
-            drop(subscription);
-            event
-        }
-    }
-}
-
-impl<V: 'static> Entity<V> {
-    /// Returns a future that resolves when the view is next updated.
-    pub fn next_notification(
-        &self,
-        advance_clock_by: Duration,
-        cx: &TestAppContext,
-    ) -> impl Future<Output = ()> {
-        use postage::prelude::{Sink as _, Stream as _};
-
-        let (mut tx, mut rx) = postage::mpsc::channel(1);
-        let subscription = cx.update(|cx| {
-            cx.observe(self, move |_, _| {
-                tx.try_send(()).ok();
-            })
-        });
-
-        cx.executor().advance_clock(advance_clock_by);
-
-        async move {
-            rx.recv()
-                .await
-                .expect("entity dropped while test was waiting for its next notification");
-            drop(subscription);
-        }
-    }
-}
-
-impl<V> Entity<V> {
-    /// Returns a future that resolves when the condition becomes true.
-    pub fn condition<Evt>(
-        &self,
-        cx: &TestAppContext,
-        mut predicate: impl FnMut(&V, &App) -> bool,
-    ) -> impl Future<Output = ()>
-    where
-        Evt: 'static,
-        V: EventEmitter<Evt>,
-    {
-        use postage::prelude::{Sink as _, Stream as _};
-
-        let (tx, mut rx) = postage::mpsc::channel(1024);
-
-        let subscriptions = cx.update(|cx| {
-            (
-                cx.observe(self, {
-                    let mut tx = tx.clone();
-                    move |_, _| {
-                        tx.blocking_send(()).ok();
-                    }
-                }),
-                cx.subscribe(self, {
-                    let mut tx = tx;
-                    move |_, _: &Evt, _| {
-                        tx.blocking_send(()).ok();
-                    }
-                }),
-            )
-        });
-
-        let app = cx.app.clone();
-        let handle = self.downgrade();
-
-        async move {
-            loop {
-                if handle
-                    .upgrade()
-                    .expect("view dropped with pending condition")
-                    .read_with(&app, &mut predicate)
-                {
-                    break;
-                }
-
-                rx.recv()
-                    .await
-                    .expect("view dropped with pending condition");
-            }
-            drop(subscriptions);
-        }
     }
 }
 

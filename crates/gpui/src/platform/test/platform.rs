@@ -30,7 +30,7 @@ use std::{
 
 /// In-memory windowing backend used by GPUI's test and benchmark contexts.
 pub(crate) struct TestPlatform {
-    pub(crate) platform_info: Cell<crate::PlatformInfo>,
+    platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: Rc<Cell<Option<Box<dyn FnMut() -> bool>>>>,
     pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
@@ -50,8 +50,8 @@ pub(crate) struct TestPlatform {
     current_find_pasteboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) prompts: RefCell<TestPrompts>,
-    pub(crate) opened_url: RefCell<Option<String>>,
-    pub(crate) opened_path: RefCell<Option<PathBuf>>,
+    opened_url: RefCell<Option<String>>,
+    opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
     expect_restart: RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
@@ -94,6 +94,21 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_platform_info(&self, info: crate::PlatformInfo) {
+        self.platform_info.set(info);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn opened_url(&self) -> Option<String> {
+        self.opened_url.borrow().clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn opened_path(&self) -> Option<PathBuf> {
+        self.opened_path.borrow().clone()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn mouse_moved(&self) {
         self.cursor_visible.set(true);
