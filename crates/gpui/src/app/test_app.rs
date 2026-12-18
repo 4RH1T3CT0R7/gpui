@@ -29,7 +29,8 @@ use crate::{
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
     PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowHandle, WindowOptions, app::GpuiMode, platform::TestPlatform,
+    WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
+    platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -79,17 +80,11 @@ impl TestApp {
         let dispatcher = TestDispatcher::new(seed);
         let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
-        let platform = match platform_text_system.clone() {
+        let platform = match platform_text_system {
             Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
             None => TestPlatform::new(foreground_executor.clone()),
         };
-        let http_client = http_client::FakeHttpClient::with_404_response();
-        let text_system = Arc::new(TextSystem::new(
-            platform_text_system.unwrap_or_else(|| platform.text_system.clone()),
-        ));
-
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
             app,

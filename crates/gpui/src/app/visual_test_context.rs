@@ -3,7 +3,7 @@ use crate::{
     Bounds, ClipboardItem, Context, Entity, EntityId, ForegroundExecutor, Global, InputEvent,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    Window, WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
 };
 use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -69,12 +69,7 @@ impl VisualTestAppContext {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
-        let http_client = http_client::FakeHttpClient::with_404_response();
-
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
             app,

@@ -13,7 +13,10 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
     WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode, test_context::test_window},
+    app::{
+        GpuiBorrow,
+        test_context::{start_test_app, test_window},
+    },
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -80,14 +83,11 @@ impl HeadlessAppContext {
             Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
-            platform_text_system.clone(),
+            platform_text_system,
             Some(renderer_factory),
         );
 
-        let text_system = Arc::new(TextSystem::new(platform_text_system));
-        let http_client = http_client::FakeHttpClient::with_404_response();
-        let app = App::new_app(platform, asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let (app, text_system) = start_test_app(platform, asset_source);
 
         Self {
             app,
@@ -197,7 +197,8 @@ impl Drop for HeadlessAppContext {
     fn drop(&mut self) {
         // Shut down the app so windows are closed and entity handles are
         // released before the LeakDetector runs.
-        self.app.borrow_mut().shutdown();
+        self.app.borrow().quit();
+        self.run_until_parked();
     }
 }
 

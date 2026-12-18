@@ -3,7 +3,7 @@ use crate::{
     ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
     PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
     SystemNotificationResponse, Task, WindowAppearance, WindowParams,
-    platform::test::{TestDisplay, TestWindow},
+    platform::test::{TestDisplay, TestWindow, request_quit},
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
@@ -29,6 +29,7 @@ use std::{
 pub(crate) struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
+    quit_callback: Rc<Cell<Option<Box<dyn FnMut() -> bool>>>>,
 
     pub(crate) active_window: RefCell<Option<TestWindow>>,
     pub(crate) menu_command_state:
@@ -203,6 +204,7 @@ impl TestPlatform {
                 },
             }),
             foreground_executor,
+            quit_callback: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
@@ -474,11 +476,13 @@ impl Platform for TestPlatform {
         }
     }
 
-    fn run(&self, _on_finish_launching: Box<dyn FnOnce()>) {
-        unimplemented!()
+    fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        on_finish_launching();
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        request_quit(&self.foreground_executor, &self.quit_callback);
+    }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
         if let Some(tx) = self.expect_restart.take() {
@@ -650,7 +654,9 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.quit_callback.set(Some(callback));
+    }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
         unimplemented!()

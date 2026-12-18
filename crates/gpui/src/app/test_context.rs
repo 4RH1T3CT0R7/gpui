@@ -1,11 +1,11 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, Application, AssetSource, AsyncApp,
+    AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem,
+    Decorations, DisplayId, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
+    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
+    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
+    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
 };
@@ -15,6 +15,19 @@ use futures::{Stream, StreamExt, channel::oneshot};
 use std::{
     cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
 };
+
+pub(super) fn start_test_app(
+    platform: Rc<dyn Platform>,
+    assets: Arc<dyn AssetSource>,
+) -> (Rc<AppCell>, Arc<TextSystem>) {
+    let application = Application::with_platform(platform)
+        .with_shared_assets(assets)
+        .with_http_client(http_client::FakeHttpClient::with_404_response())
+        .with_quit_mode(crate::QuitMode::Explicit);
+    let text_system = application.text_system();
+    let handle = application.run_embedded(|cx| cx.mode = GpuiMode::test());
+    (handle.app, text_system)
+}
 
 pub(crate) fn test_window(app: &AppCell, window: AnyWindowHandle) -> TestWindow {
     app.borrow_mut()
@@ -178,12 +191,7 @@ impl TestAppContext {
     ) -> Self {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
-        let asset_source = Arc::new(());
-        let http_client = http_client::FakeHttpClient::with_404_response();
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let (app, text_system) = start_test_app(platform.clone(), Arc::new(()));
 
         Self {
             app,
@@ -247,7 +255,8 @@ impl TestAppContext {
     /// and `#[gpui::property_test]` call this during teardown.
     pub fn quit(&self) {
         self.on_quit.borrow_mut().drain(..).for_each(|f| f());
-        self.app.borrow_mut().shutdown();
+        self.test_platform.quit();
+        self.run_until_parked();
     }
 
     /// Register cleanup to run when the test ends.
@@ -1378,6 +1387,41 @@ mod tests {
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
+    }
+
+    #[test]
+    fn test_platform_launches_an_embedded_application() {
+        struct Launched;
+        impl crate::Global for Launched {}
+
+        let dispatcher = crate::TestDispatcher::new(0);
+        let executor = dispatcher.foreground_executor();
+        let platform = crate::platform::TestPlatform::new(executor);
+        let handle = crate::Application::with_platform(platform).run_embedded(|cx| {
+            cx.set_global(Launched);
+        });
+        handle.update(|cx| assert!(cx.has_global::<Launched>()));
+    }
+
+    #[gpui::test]
+    fn test_context_shares_the_application_text_system(cx: &mut TestAppContext) {
+        cx.read(|app| assert!(std::sync::Arc::ptr_eq(cx.text_system(), app.text_system())));
+    }
+
+    #[gpui::test]
+    fn quitting_during_an_update_runs_shutdown_afterwards(cx: &mut TestAppContext) {
+        let completed = Rc::new(Cell::new(false));
+        cx.update(|app| {
+            let completed = completed.clone();
+            app.on_app_quit(move |_| {
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+            app.quit();
+        });
+        cx.run_until_parked();
+        assert!(completed.get());
     }
 
     #[gpui::test]
