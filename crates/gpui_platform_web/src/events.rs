@@ -757,7 +757,7 @@ impl WebWindowInner {
                         );
                     } else {
                         this.with_callback(
-                            |callbacks| &mut callbacks.html_blur,
+                            |callbacks| &mut callbacks.native_blur,
                             |callback| callback(),
                         );
                         if let Some(document) = this.browser_window.document()

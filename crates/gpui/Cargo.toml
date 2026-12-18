@@ -150,7 +150,6 @@ dioxus-devtools-types = { version = "=0.7.10", optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-web-sys = { workspace = true, features = ["HtmlElement"] }
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
 jiff = { workspace = true, features = ["js"] }
@@ -200,6 +199,7 @@ objc2.workspace = true
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
+web-sys.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = [

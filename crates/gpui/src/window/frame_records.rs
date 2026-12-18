@@ -1191,16 +1191,8 @@ impl FrameRecords {
         found
     }
 
-    // The browser already delivers wheel events over exposed HTML directly
-    // to the DOM. A wheel event that reached GPUI through a blocking overlay
-    // must still be able to scroll its ancestors.
-    const NATIVE_VIEW_HITBOX: crate::HitboxBehavior = cfg_select! {
-        target_family = "wasm" => crate::HitboxBehavior::BlockMouseExceptScroll,
-        _ => crate::HitboxBehavior::BlockMouse,
-    };
-
     /// Only the first visible occurrence of each native view blocks input.
-    pub(crate) fn prepare_native_view_hitboxes(&mut self) {
+    pub(crate) fn prepare_native_view_hitboxes(&mut self, behavior: crate::HitboxBehavior) {
         if self.native_view_hitboxes.is_empty() {
             return;
         }
@@ -1221,7 +1213,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 hitbox.behavior = if seen.insert(native_id) {
-                    Self::NATIVE_VIEW_HITBOX
+                    behavior
                 } else {
                     crate::HitboxBehavior::Normal
                 };
@@ -1231,7 +1223,11 @@ impl FrameRecords {
 
     /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
     /// Returns whether any hitbox behavior changed.
-    pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &FxHashSet<HitboxId>) -> bool {
+    pub(crate) fn reconcile_native_view_hitboxes(
+        &mut self,
+        kept: &FxHashSet<HitboxId>,
+        native_behavior: crate::HitboxBehavior,
+    ) -> bool {
         if self.native_view_hitboxes.is_empty() {
             return false;
         }
@@ -1250,7 +1246,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 let behavior = if kept.contains(&hitbox.id) {
-                    Self::NATIVE_VIEW_HITBOX
+                    native_behavior
                 } else {
                     crate::HitboxBehavior::Normal
                 };

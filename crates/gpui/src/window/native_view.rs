@@ -5,32 +5,25 @@ use crate::{
     IntoElement, LayoutId, NativeViewId, PaintNativeView, ParentElement, Pixels, Point, Style,
     Styled, Window, div,
 };
-#[cfg(not(target_family = "wasm"))]
-use anyhow::Context as _;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
+    ffi::c_void,
+    ptr::NonNull,
     rc::{Rc, Weak},
 };
-#[cfg(not(target_family = "wasm"))]
-use std::{ffi::c_void, ptr::NonNull};
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
-///
-/// [`NativeView::new`] takes an `NSView` pointer on macOS and an `HtmlElement`
-/// on the web. Both receive input by default.
 ///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
 /// cover it like they would cover any other element. The view is treated as
 /// opaque, and is not affected by element opacity or transformations.
 ///
-/// On the web the browser targets the embedded element directly. A GPUI
-/// overlay must block mouse input to intercept it. Unlike macOS, GPUI cannot
-/// conditionally intercept a press after the browser has picked its target.
-/// Only reserved key bindings run before the browser handles keyboard input.
+/// Use [`occlude`](InteractiveElement::occlude) to intercept input over the
+/// view. Some platforms pick the target before dispatching a mouse press.
 ///
 /// On macOS mouse input over the view goes to the view, and to nothing behind it,
 /// wherever the view would be hovered as an element: wherever no element
@@ -85,7 +78,7 @@ impl NativeView {
     ///
     /// # Errors
     ///
-    /// Only macOS supports embedding a native view pointer.
+    /// Fails if the platform cannot attach the view.
     ///
     /// # Safety
     ///
@@ -98,40 +91,11 @@ impl NativeView {
     /// view's frame, whether it is hidden, and its order among the window's other
     /// views, so the caller must leave those alone and must not move the view to
     /// another superview.
-    #[cfg(not(target_family = "wasm"))]
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
         let id = window.next_native_view_id;
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
-        Ok(Self::attached(id, attachment, window, cx))
-    }
-
-    /// Shows a detached HTML element beneath the GPUI canvas.
-    ///
-    /// Size the element to fill its host with CSS (`width:100%; height:100%`).
-    /// GPUI owns its placement until the last handle is dropped.
-    /// The browser targets the element directly, including its descendants.
-    /// Use `occlude()` on GPUI controls above it to keep those regions in GPUI.
-    /// Only reserved key bindings run before the browser handles keyboard input.
-    /// Make the element focusable to focus it via its GPUI focus handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the element already has a parent or cannot be mounted.
-    #[cfg(target_family = "wasm")]
-    pub fn new(element: web_sys::HtmlElement, window: &mut Window, cx: &mut App) -> Result<Self> {
-        let id = window.next_native_view_id;
-        let attachment = window.platform_window.attach_html_element(id, element)?;
-        Ok(Self::attached(id, attachment, window, cx))
-    }
-
-    fn attached(
-        id: NativeViewId,
-        attachment: Box<dyn Any>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
         window.next_native_view_id = id.next();
         let state = Rc::new(NativeViewState {
             id,
@@ -142,7 +106,7 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Self(state)
+        Ok(Self(state))
     }
 }
 
@@ -281,9 +245,8 @@ impl Element for NativeViewElement {
 }
 
 impl Window {
-    #[cfg(target_family = "wasm")]
-    pub(super) fn collect_html_hitboxes(&mut self) {
-        use crate::HtmlHitbox;
+    pub(super) fn collect_native_view_hitboxes(&mut self) {
+        use crate::NativeViewHitbox;
         use std::ops::ControlFlow;
 
         let mut pending: smallvec::SmallVec<[_; 4]> = self
@@ -298,25 +261,25 @@ impl Window {
                 )
             })
             .collect();
-        let mut geometry = std::mem::take(&mut self.rendered_frame.scene.html_hitboxes);
+        let mut geometry = std::mem::take(&mut self.rendered_frame.scene.native_view_hitboxes);
         self.rendered_frame.records.hitboxes_rev(|hitbox| {
             if hitbox.behavior == HitboxBehavior::Normal {
                 return ControlFlow::Continue(());
             }
             if let Some(index) = pending.iter().position(|(id, _)| *id == hitbox.id) {
-                geometry.push(HtmlHitbox::View(pending.swap_remove(index).1));
+                geometry.push(NativeViewHitbox::View(pending.swap_remove(index).1));
                 if pending.is_empty() {
                     return ControlFlow::Break(());
                 }
             } else {
                 let bounds = self.snap_bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
                 if !bounds.is_empty() && pending.iter().any(|(_, view)| view.intersects(&bounds)) {
-                    geometry.push(HtmlHitbox::Blocker(bounds));
+                    geometry.push(NativeViewHitbox::Blocker(bounds));
                 }
             }
             ControlFlow::Continue(())
         });
-        self.rendered_frame.scene.html_hitboxes = geometry;
+        self.rendered_frame.scene.native_view_hitboxes = geometry;
     }
 
     /// Tells the platform which native view, if any, the focused handle belongs to.
@@ -1175,14 +1138,8 @@ mod tests {
     }
 
     fn new_native_view(window: &mut Window, cx: &mut App) -> NativeView {
-        let id = window.next_native_view_id;
         // SAFETY: The test platform never reads the view it is given.
-        let attachment = unsafe {
-            window
-                .platform_window
-                .attach_native_view(id, std::ptr::NonNull::dangling())
-        }
-        .expect("the test platform attaches native views");
-        NativeView::attached(id, attachment, window, cx)
+        unsafe { NativeView::new(NonNull::dangling(), window, cx) }
+            .expect("the test platform attaches native views")
     }
 }

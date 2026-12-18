@@ -22,7 +22,7 @@ mod native_views;
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
     pub(crate) native_focus: Option<Box<dyn FnMut(gpui::NativeViewId)>>,
-    pub(crate) html_blur: Option<Box<dyn FnMut()>>,
+    pub(crate) native_blur: Option<Box<dyn FnMut()>>,
     pub(crate) native_key: Option<Box<dyn FnMut(gpui::KeyDownEvent) -> bool>>,
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
@@ -1008,20 +1008,38 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
-    fn attach_html_element(
+    unsafe fn attach_native_view(
         &self,
         id: gpui::NativeViewId,
-        element: web_sys::HtmlElement,
-    ) -> anyhow::Result<Box<dyn std::any::Any>> {
-        self.inner.native_views.attach(id, element)
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: The caller supplies a live HtmlElement for this call.
+        let element = unsafe { view.cast::<web_sys::HtmlElement>().as_ref() };
+        self.inner
+            .native_views
+            .attach(id, element.clone())
+            .map_err(|error| {
+                log::error!("Failed to attach HTML element: {error:#}");
+            })
+            .ok()
+    }
+
+    fn needs_native_view_hitboxes(&self) -> bool {
+        true
+    }
+
+    fn native_view_hitbox_behavior(&self) -> gpui::HitboxBehavior {
+        // The browser handles scrolling over exposed elements. Wheel events
+        // that reach GPUI through an overlay can scroll its ancestors.
+        gpui::HitboxBehavior::BlockMouseExceptScroll
     }
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
         self.inner.callbacks.borrow_mut().native_focus = Some(callback);
     }
 
-    fn on_html_blur(&self, callback: Box<dyn FnMut()>) {
-        self.inner.callbacks.borrow_mut().html_blur = Some(callback);
+    fn on_native_view_blurred(&self, callback: Box<dyn FnMut()>) {
+        self.inner.callbacks.borrow_mut().native_blur = Some(callback);
     }
 
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
@@ -1056,7 +1074,7 @@ impl PlatformWindow for WebWindow {
         let has_views = self.inner.native_views.place(&scene.native_views);
         self.inner
             .native_views
-            .update_pointer_layer(&scene.html_hitboxes, &self.inner.canvas);
+            .update_pointer_layer(&scene.native_view_hitboxes, &self.inner.canvas);
         let mut state = self.inner.state.borrow_mut();
         state.renderer.update_transparency(has_views);
         state.renderer.draw(scene);

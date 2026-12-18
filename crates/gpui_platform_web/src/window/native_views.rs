@@ -1,4 +1,4 @@
-use gpui::{Bounds, HtmlHitbox, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
+use gpui::{Bounds, NativeViewHitbox, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
@@ -8,7 +8,7 @@ use web_sys::{Document, HtmlCanvasElement, HtmlElement};
 pub(crate) struct NativeViews {
     pub(crate) container: HtmlElement,
     pub(crate) pointer_layer: HtmlElement,
-    hitboxes: RefCell<Vec<HtmlHitbox>>,
+    hitboxes: RefCell<Vec<NativeViewHitbox>>,
     resized: Cell<bool>,
     path: RefCell<String>,
     css_scale: Cell<(f32, f32)>,
@@ -68,10 +68,6 @@ impl NativeViews {
         id: NativeViewId,
         element: HtmlElement,
     ) -> anyhow::Result<Box<dyn std::any::Any>> {
-        anyhow::ensure!(
-            element.parent_node().is_none(),
-            "HTML element already has a parent"
-        );
         let document = self
             .container
             .owner_document()
@@ -151,7 +147,11 @@ impl NativeViews {
         !views.is_empty()
     }
 
-    pub(super) fn update_pointer_layer(&self, hitboxes: &[HtmlHitbox], canvas: &HtmlCanvasElement) {
+    pub(super) fn update_pointer_layer(
+        &self,
+        hitboxes: &[NativeViewHitbox],
+        canvas: &HtmlCanvasElement,
+    ) {
         let mut previous = self.hitboxes.borrow_mut();
         if !self.resized.replace(false) && previous.as_slice() == hitboxes {
             return;
@@ -159,12 +159,12 @@ impl NativeViews {
         hitboxes.clone_into(&mut previous);
         let mut holes = Vec::new();
         for (index, hitbox) in hitboxes.iter().enumerate() {
-            let HtmlHitbox::View(bounds) = hitbox else {
+            let NativeViewHitbox::View(bounds) = hitbox else {
                 continue;
             };
             let mut regions = vec![*bounds];
             for blocker in &hitboxes[..index] {
-                let (HtmlHitbox::View(rect) | HtmlHitbox::Blocker(rect)) = blocker;
+                let (NativeViewHitbox::View(rect) | NativeViewHitbox::Blocker(rect)) = blocker;
                 subtract(&mut regions, *rect);
                 if regions.is_empty() {
                     break;

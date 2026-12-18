@@ -76,7 +76,7 @@ fn main() {
                 "box-sizing:border-box;width:100%;height:100%;padding:20px 110px 20px 20px;\
                  overflow:auto;background:white;color:#10151e;font:18px system-ui;white-space:pre-wrap",
             );
-            let view = NativeView::new(field.clone(), window, cx)
+            let view = gpui_platform_web::native_view(field.clone(), window, cx)
                 .expect("mount HTML field");
             view.reserve_action::<Clear>();
             cx.new(|_| Form { view, field })

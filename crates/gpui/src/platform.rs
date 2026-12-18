@@ -1277,7 +1277,7 @@ pub enum DrawOutcome {
 }
 
 #[expect(missing_docs)]
-pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle + std::any::Any {
     /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
     /// cover on each platform.
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1415,14 +1415,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
-    /// Attaches an HTML element under the web canvas.
-    #[cfg(target_family = "wasm")]
-    fn attach_html_element(
-        &self,
-        _id: crate::NativeViewId,
-        _element: web_sys::HtmlElement,
-    ) -> anyhow::Result<Box<dyn std::any::Any>> {
-        anyhow::bail!("this window cannot show HTML elements")
+    /// Whether the platform needs native view input regions before events arrive.
+    fn needs_native_view_hitboxes(&self) -> bool {
+        false
+    }
+    /// How a visible native view blocks input to elements behind it.
+    fn native_view_hitbox_behavior(&self) -> crate::HitboxBehavior {
+        crate::HitboxBehavior::BlockMouse
     }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
@@ -1437,9 +1436,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback invoked when the user moves keyboard input to
     /// a native view through the platform, such as by clicking in it.
     fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
-    /// Called when browser focus leaves the embedded HTML subtree.
-    #[cfg(target_family = "wasm")]
-    fn on_html_blur(&self, _callback: Box<dyn FnMut()>) {}
+    /// Called when keyboard focus leaves the window's native views.
+    fn on_native_view_blurred(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback offered each key press before the native view
     /// that has keyboard input, which returns whether it used the key.
     ///

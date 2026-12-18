@@ -104,7 +104,8 @@ fn main() {
                 .expect("load example font");
             cx.open_window(Default::default(), |window, cx| {
                 let video = create_video();
-                let view = NativeView::new(video.clone().into(), window, cx).expect("mount video");
+                let view = gpui_platform_web::native_view(video.clone().into(), window, cx)
+                    .expect("mount video");
                 cx.new(|_| Movie { video, view })
             })
             .detach_and_log_err(cx);
