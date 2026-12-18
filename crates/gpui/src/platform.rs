@@ -204,7 +204,9 @@ impl Default for ActivationPolicy {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::{TestPlatform, TestWindow};
+pub(crate) use test::TestPlatform;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use test::TestWindow;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test::dispatcher::TestDispatcher;
@@ -620,6 +622,11 @@ pub trait Platform: 'static {
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
     fn hide_cursor_until_mouse_moves(&self);
+
+    /// Updates platform cursor state for mouse motion injected without an OS event.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    fn simulated_mouse_move(&self) {}
 
     /// Returns whether the mouse cursor is currently visible.
     fn is_cursor_visible(&self) -> bool;
@@ -1644,11 +1651,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    #[cfg(target_os = "windows")]
+    /// Registers the hit test used by platforms with client-drawn window controls.
     fn on_hit_test_window_control(
         &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    );
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
+    }
 
     // endregion: Windows
 
@@ -1678,11 +1686,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // endregion: Wayland
 
     // region: Testing
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&mut self) -> Option<&mut TestWindow> {
-        None
-    }
 
     /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want

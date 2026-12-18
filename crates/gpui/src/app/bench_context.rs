@@ -32,7 +32,7 @@ use crate::{
 /// Construct one with [`bench_platform`].
 #[derive(Clone)]
 pub struct BenchPlatform {
-    platform: Rc<dyn Platform>,
+    platform: Rc<TestPlatform>,
     dispatcher: Arc<ThreadedDispatcher>,
 }
 
@@ -521,12 +521,12 @@ impl TracedEvents {
 struct MeasuredTaskInput<Input> {
     input: Input,
     trace_scope: Option<TraceScope>,
-    app: Option<Rc<AppCell>>,
+    platform: Option<Rc<TestPlatform>>,
 }
 
 struct MeasuredTaskOutput<Output> {
     trace_scope: Option<TraceScope>,
-    app: Option<Rc<AppCell>>,
+    platform: Option<Rc<TestPlatform>>,
     report: BenchReport,
     _output: Output,
 }
@@ -543,8 +543,8 @@ impl<Output> Drop for MeasuredTaskOutput<Output> {
             .record_foreground_events(events.foreground_events());
         // Drain GPU stats before `_output` and `MeasuredTaskInput` drop so
         // benchmarks whose teardown closes a window still record its GPU work.
-        if let Some(app) = self.app.take() {
-            for stats in take_gpu_stats(&app) {
+        if let Some(platform) = self.platform.take() {
+            for stats in take_gpu_stats(&platform) {
                 self.report.record_gpu_stats(stats);
             }
         }
@@ -554,15 +554,10 @@ impl<Output> Drop for MeasuredTaskOutput<Output> {
 /// Waits for GPU work submitted by every open window and returns each
 /// window's GPU statistics for frames submitted since the last call. Windows
 /// whose renderer can't measure GPU work are skipped.
-fn take_gpu_stats(app: &AppCell) -> Vec<GpuStats> {
-    let windows: Vec<_> = app
-        .borrow_mut()
-        .windows
-        .values_mut()
-        .filter_map(|window| window.as_deref_mut()?.platform_window.as_test().cloned())
-        .collect();
-    windows
-        .iter()
+fn take_gpu_stats(platform: &TestPlatform) -> Vec<GpuStats> {
+    platform
+        .windows()
+        .into_iter()
         .filter_map(|window| match window.take_gpu_stats() {
             Ok(stats) => Some(stats),
             Err(error) if error.is::<GpuStatsUnsupported>() => None,
@@ -602,6 +597,7 @@ where
 #[derive(Clone)]
 pub struct BenchAppContext<'a, 'measurement> {
     app: Rc<AppCell>,
+    platform: Rc<TestPlatform>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     dispatcher: Arc<ThreadedDispatcher>,
@@ -648,10 +644,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         // configurable test double through `test-support`.
         let http_client: Arc<dyn http_client::HttpClient> =
             Arc::new(http_client::BlockedHttpClient::new());
-        let app = App::new_app(platform, asset_source, http_client);
+        let app = App::new_app(platform.clone(), asset_source, http_client);
 
         Self {
             app,
+            platform,
             background_executor,
             foreground_executor,
             dispatcher,
@@ -853,7 +850,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                     trace_scope: Some(TraceScope::start(
                         setup_context.foreground_journal_collector(),
                     )),
-                    app: Some(setup_context.app.clone()),
+                    platform: Some(setup_context.platform.clone()),
                 }
             },
             |measured_input| {
@@ -871,7 +868,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 drop(completion);
                 MeasuredTaskOutput {
                     trace_scope: measured_input.trace_scope.take(),
-                    app: measured_input.app.take(),
+                    platform: measured_input.platform.take(),
                     report: report.clone(),
                     _output: output,
                 }
@@ -994,7 +991,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                     trace_scope: Some(TraceScope::start(
                         setup_context.foreground_journal_collector(),
                     )),
-                    app: Some(setup_context.app.clone()),
+                    platform: Some(setup_context.platform.clone()),
                 }
             },
             |measured_input| {
@@ -1058,7 +1055,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 }
                 MeasuredTaskOutput {
                     trace_scope: measured_input.trace_scope.take(),
-                    app: measured_input.app.take(),
+                    platform: measured_input.platform.take(),
                     report: report.clone(),
                     _output: (),
                 }
@@ -1070,7 +1067,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     }
 
     fn take_gpu_stats(&self) -> Vec<GpuStats> {
-        take_gpu_stats(&self.app)
+        take_gpu_stats(&self.platform)
     }
 
     fn record_gpu_stats(&self) {
@@ -1080,38 +1077,13 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     }
 
     fn dispatch_pending_frames(&self, mut should_continue: impl FnMut() -> bool) -> bool {
-        let pending: Vec<_> = {
-            let mut app = self.app.borrow_mut();
-            app.windows
-                .values_mut()
-                .filter_map(|window| {
-                    let window = window.as_deref_mut()?;
-                    let handle = window.window_handle();
-                    let platform_window = window
-                        .platform_window
-                        .as_test()
-                        .expect("benchmark platform window");
-                    platform_window
-                        .frame_scheduled()
-                        .then(|| (handle, platform_window.clone()))
-                })
-                .collect()
-        };
-
         let mut dispatched = false;
-        for (handle, window) in pending {
+        for id in self.platform.pending_frames() {
             if !should_continue() {
                 break;
             }
             // An earlier callback may have closed another window in the batch.
-            let is_open = self
-                .app
-                .borrow()
-                .windows
-                .get(handle.window_id())
-                .and_then(Option::as_deref)
-                .is_some();
-            if is_open {
+            if let Some(window) = self.platform.window_by_id(id) {
                 dispatched |= window.simulate_scheduled_frame();
             }
         }
@@ -1328,18 +1300,11 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
     ///
     /// Must not be called from inside [`Self::update`]: the callback updates the window.
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
-        let mut platform_window = {
-            let mut app = self.cx.app.borrow_mut();
-            app.windows
-                .get_mut(self.window.window_id())
-                .and_then(|window| window.as_deref_mut())
-                .expect("benchmark window was unexpectedly closed")
-                .platform_window
-                .as_test()
-                .expect("benchmark platform window")
-                .clone()
-        };
-        platform_window.simulate_resize(size);
+        self.cx
+            .platform
+            .window(self.window)
+            .expect("benchmark window was unexpectedly closed")
+            .simulate_resize(size);
     }
 
     /// Measures unpaced window-level updates and rendering, for operations such as

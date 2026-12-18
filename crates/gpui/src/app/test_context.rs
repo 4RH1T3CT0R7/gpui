@@ -29,19 +29,6 @@ pub(super) fn start_test_app(
     (handle.app, text_system)
 }
 
-pub(crate) fn test_window(app: &AppCell, window: AnyWindowHandle) -> TestWindow {
-    app.borrow_mut()
-        .windows
-        .get_mut(window.id)
-        .expect("window not found")
-        .as_deref_mut()
-        .expect("window is being updated")
-        .platform_window
-        .as_test()
-        .expect("window is not a TestWindow")
-        .clone()
-}
-
 /// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
 /// an implementation of `Context` with additional methods that are useful in tests.
 #[derive(Clone)]
@@ -691,7 +678,7 @@ impl TestAppContext {
 
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
-        test_window(&self.app, window)
+        self.test_platform.window(window).expect("window not found")
     }
 
     /// Returns a stream of notifications whenever the Entity is updated.
@@ -1106,30 +1093,7 @@ impl VisualTestContext {
     /// Simulates the user closing the window.
     /// Returns true if the window was closed.
     pub fn simulate_close(&mut self) -> bool {
-        let handler = self
-            .cx
-            .update_window(self.window, |_, window, _| {
-                window
-                    .platform_window
-                    .as_test()
-                    .unwrap()
-                    .0
-                    .lock()
-                    .should_close_handler
-                    .take()
-            })
-            .unwrap();
-        if let Some(mut handler) = handler {
-            let should_close = handler();
-            self.cx
-                .update_window(self.window, |_, window, _| {
-                    window.platform_window.on_should_close(handler);
-                })
-                .unwrap();
-            should_close
-        } else {
-            false
-        }
+        self.test_window(self.window).simulate_should_close()
     }
 
     /// Get an &mut VisualTestContext (which is mostly what you need to pass to other methods).

@@ -13,10 +13,7 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
     WindowBounds, WindowHandle, WindowOptions,
-    app::{
-        GpuiBorrow,
-        test_context::{start_test_app, test_window},
-    },
+    app::{GpuiBorrow, test_context::start_test_app},
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -46,6 +43,7 @@ pub struct HeadlessAppContext {
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
     dispatcher: TestDispatcher,
+    platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
 }
 
@@ -87,13 +85,14 @@ impl HeadlessAppContext {
             Some(renderer_factory),
         );
 
-        let (app, text_system) = start_test_app(platform, asset_source);
+        let (app, text_system) = start_test_app(platform.clone(), asset_source);
 
         Self {
             app,
             background_executor,
             foreground_executor,
             dispatcher,
+            platform,
             text_system,
         }
     }
@@ -134,7 +133,10 @@ impl HeadlessAppContext {
         window: AnyWindowHandle,
         scale_factor: f32,
     ) {
-        test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+        self.platform
+            .window(window)
+            .expect("window not found")
+            .simulate_scale_factor_change(scale_factor);
     }
 
     /// Advances the simulated clock.
