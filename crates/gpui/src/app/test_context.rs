@@ -5,7 +5,7 @@ use crate::{
     Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
     SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -794,7 +794,7 @@ impl VisualTestContext {
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
             .update_window(self.window, |_, window, cx| f(window, cx))
-            .unwrap()
+            .expect("window was unexpectedly closed")
     }
 
     /// Creates a new VisualTestContext. You would typically shadow the passed in
@@ -1023,9 +1023,7 @@ impl AppContext for VisualTestContext {
     }
 
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
-            .expect("window was unexpectedly closed")
+        self.update(|_, cx| cx.new(build_entity))
     }
 
     fn insert_entity<T: 'static>(
@@ -1033,31 +1031,19 @@ impl AppContext for VisualTestContext {
         reservation: crate::Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| {
-                cx.insert_entity(reservation, build_entity)
-            })
-            .expect("window was unexpectedly closed")
+        self.update(|_, cx| cx.insert_entity(reservation, build_entity))
     }
 }
 
-impl VisualContext for VisualTestContext {
+impl WindowContext for VisualTestContext {
     type Result<T> = T;
 
-    /// Get the underlying window handle underlying this context.
     fn window_handle(&self) -> AnyWindowHandle {
         self.window
     }
 
-    fn new_window_entity<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                cx.new(|cx| build_entity(window, cx))
-            })
-            .expect("window was unexpectedly closed")
+    fn update_context_window<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.update(update)
     }
 
     fn update_window_entity<V: 'static, R>(
@@ -1071,28 +1057,6 @@ impl VisualContext for VisualTestContext {
                 view.update(app, |v, cx| update(v, window, cx))
             })
             .expect("entity has no current window; use `update` instead of `update_in`")
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Entity<V>
-    where
-        V: 'static + Render,
-    {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                window.replace_root(cx, build_view)
-            })
-            .expect("window was unexpectedly closed")
-    }
-
-    fn focus<V: crate::Focusable>(&mut self, view: &Entity<V>) {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                view.read(cx).focus_handle(cx).focus(window, cx)
-            })
-            .expect("window was unexpectedly closed")
     }
 }
 

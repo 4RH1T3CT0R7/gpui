@@ -1,8 +1,7 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, BorrowAppContext,
-    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, PromptButton,
-    PromptLevel, Render, Reservation, Result, Subscription, Task, VisualContext, Window,
-    WindowHandle,
+    Entity, EntityId, EventEmitter, ForegroundExecutor, Global, PromptButton, PromptLevel, Render,
+    Reservation, Result, Subscription, Task, Window, WindowContext, WindowHandle,
 };
 use anyhow::{Context as _, bail};
 use derive_more::{Deref, DerefMut};
@@ -422,20 +421,18 @@ impl AppContext for AsyncWindowContext {
     }
 }
 
-impl VisualContext for AsyncWindowContext {
+impl WindowContext for AsyncWindowContext {
     type Result<T> = Result<T>;
 
     fn window_handle(&self) -> AnyWindowHandle {
         self.window
     }
 
-    fn new_window_entity<T: 'static>(
+    fn update_context_window<R>(
         &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Result<Entity<T>> {
-        self.app.update_window(self.window, |_, window, cx| {
-            cx.new(|cx| build_entity(window, cx))
-        })
+        update: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Result<R> {
+        self.update(update)
     }
 
     fn update_window_entity<T: 'static, R>(
@@ -449,26 +446,5 @@ impl VisualContext for AsyncWindowContext {
                 view.update(app, |entity, cx| update(entity, window, cx))
             })
             .context("entity has no current window")
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Result<Entity<V>>
-    where
-        V: 'static + Render,
-    {
-        self.app.update_window(self.window, |_, window, cx| {
-            window.replace_root(cx, build_view)
-        })
-    }
-
-    fn focus<V>(&mut self, view: &Entity<V>) -> Result<()>
-    where
-        V: Focusable,
-    {
-        self.app.update_window(self.window, |_, window, cx| {
-            view.read(cx).focus_handle(cx).focus(window, cx);
-        })
     }
 }

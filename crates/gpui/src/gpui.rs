@@ -70,6 +70,7 @@ mod transformation;
 mod util;
 mod view;
 mod window;
+mod window_context;
 
 #[cfg(feature = "profiler")]
 mod debug_overlay;
@@ -197,7 +198,8 @@ pub use gestures::{
 };
 pub use global::{Global, ReadGlobal, UpdateGlobal};
 pub use gpui_macros::{
-    AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
+    AppContext, IntoElement, Render, VisualContext, WindowContext, bench, property_test,
+    register_action, test,
 };
 pub use gpui_shared_string::SharedString;
 pub use gpui_util::arc_cow::ArcCow;
@@ -486,41 +488,11 @@ impl<T: 'static> Reservation<T> {
     }
 }
 
-/// This trait is used for the different visual contexts in GPUI that
-/// require a window to be present.
-pub trait VisualContext: AppContext {
-    /// The result type for window operations.
-    type Result<T>;
+pub use window_context::WindowContext;
 
-    /// Returns the handle of the window associated with this context.
-    fn window_handle(&self) -> AnyWindowHandle;
-
-    /// Update a view with the given callback
-    fn update_window_entity<T: 'static, R>(
-        &mut self,
-        entity: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
-    ) -> Self::Result<R>;
-
-    /// Create a new entity, with access to `Window`.
-    fn new_window_entity<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Self::Result<Entity<T>>;
-
-    /// Replace the root view of a window with a new view.
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Self::Result<Entity<V>>
-    where
-        V: 'static + Render;
-
-    /// Focus a entity in the window, if it implements the [`Focusable`] trait.
-    fn focus<V>(&mut self, entity: &Entity<V>) -> Self::Result<()>
-    where
-        V: Focusable;
-}
+/// Deprecated: use [`WindowContext`] instead.
+#[deprecated(since = "0.4.0", note = "use `WindowContext` instead")]
+pub use window_context::WindowContext as VisualContext;
 
 /// A trait for tying together the types of a GPUI entity and the events it can
 /// emit.

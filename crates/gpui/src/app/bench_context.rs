@@ -14,9 +14,9 @@ use hdrhistogram::Histogram;
 
 use crate::{
     AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
-    BackgroundExecutor, Bounds, Context, Empty, Entity, Focusable, ForegroundExecutor, GpuStats,
+    BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
     GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
-    Reservation, Size, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds,
+    Reservation, Size, Task, ThreadedDispatcher, Window, WindowBounds, WindowContext,
     WindowOptions,
     platform::TestPlatform,
     profiler::{
@@ -1185,8 +1185,7 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
 
     /// Updates the benchmark window.
     pub fn update<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> R {
-        self.cx
-            .update_window(self.window, |_, window, cx| update(window, cx))
+        self.update_context_window(update)
             .expect("benchmark window was unexpectedly closed")
     }
 
@@ -1220,9 +1219,7 @@ impl AppContext for BenchWindowContext<'_, '_> {
     }
 
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
-            .expect("benchmark window was unexpectedly closed")
+        self.update(|_, cx| cx.new(build_entity))
     }
 
     fn insert_entity<T: 'static>(
@@ -1230,15 +1227,11 @@ impl AppContext for BenchWindowContext<'_, '_> {
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| {
-                cx.insert_entity(reservation, build_entity)
-            })
-            .expect("benchmark window was unexpectedly closed")
+        self.update(|_, cx| cx.insert_entity(reservation, build_entity))
     }
 }
 
-impl VisualContext for BenchWindowContext<'_, '_> {
+impl WindowContext for BenchWindowContext<'_, '_> {
     type Result<T> = Result<T>;
 
     fn window_handle(&self) -> AnyWindowHandle {
@@ -1260,34 +1253,12 @@ impl VisualContext for BenchWindowContext<'_, '_> {
             })
     }
 
-    fn new_window_entity<T: 'static>(
+    fn update_context_window<R>(
         &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Result<Entity<T>> {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            cx.new(|cx| build_entity(window, cx))
-        })
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Result<Entity<V>>
-    where
-        V: 'static + Render,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            window.replace_root(cx, build_view)
-        })
-    }
-
-    fn focus<V>(&mut self, entity: &Entity<V>) -> Result<()>
-    where
-        V: Focusable,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            entity.read(cx).focus_handle(cx).focus(window, cx)
-        })
+        update: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Result<R> {
+        self.window
+            .update(&mut self.cx, |_, window, cx| update(window, cx))
     }
 }
 

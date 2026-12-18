@@ -830,7 +830,7 @@ mod tests {
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
         Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
-        TestAppContext, UTF16Selection, Unbind, VisualContext, VisualTestContext, Window,
+        TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, WindowContext,
         action::ActionRegistry,
     };
 
