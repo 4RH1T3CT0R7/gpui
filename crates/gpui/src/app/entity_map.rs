@@ -60,25 +60,44 @@ pub(crate) struct EntityMap {
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
-/// The entities accessed during the current draw. An access is recorded only
-/// in the innermost open scope, or in `frame` outside any scope, and a scope's
-/// accesses are added to the one around it when it ends. Each scope therefore
-/// collects exactly what was accessed inside it, without copying what the
-/// draw accessed before it began, and `frame` ends up with every access.
-struct AccessedEntities {
-    /// Every entity accessed during the draw: the window subscribes to
-    /// exactly this set when the draw ends. Accesses outside any scope land
-    /// here directly, and a scope's accesses reach it when the outermost open
-    /// scope ends. It is the innermost set only while no scope is open, and
-    /// unlike a scope it is never ended.
+/// Tracks entities accessed during the current window draw.
+///
+/// Outside a draw (`active == false`), reads and leases skip tracking.
+/// During a draw, accesses outside any scope land in `frame`; accesses inside a
+/// view or deferred-draw scope append to `scope_scratch` unless they match that
+/// scope's `ignored_view` (mounted views are already tracked via `DispatchTree`).
+#[derive(Default)]
+pub(crate) struct AccessedEntities {
+    active: bool,
+    /// Entities accessed outside any scope during the draw (e.g. root view
+    /// renders and post-draw focus listeners), plus the scratch buffer filled
+    /// at end-of-frame with live views and sparse external reads.
     frame: FxHashSet<EntityId>,
-    /// The scopes currently recording, innermost last.
-    scopes: Vec<FxHashSet<EntityId>>,
+    /// Flat scratch buffer backing all currently-open view/deferred scopes.
+    scope_scratch: Vec<EntityId>,
+    /// Open scopes, innermost last.
+    scopes: Vec<AccessScope>,
+}
+
+#[derive(Clone, Copy)]
+struct AccessScope {
+    scratch_start: usize,
+    ignored_view: Option<EntityId>,
 }
 
 impl AccessedEntities {
-    fn innermost(&mut self) -> &mut FxHashSet<EntityId> {
-        self.scopes.last_mut().unwrap_or(&mut self.frame)
+    #[inline]
+    fn record(&mut self, entity_id: EntityId) {
+        if !self.active {
+            return;
+        }
+        if let Some(scope) = self.scopes.last() {
+            if scope.ignored_view != Some(entity_id) {
+                self.scope_scratch.push(entity_id);
+            }
+        } else {
+            self.frame.insert(entity_id);
+        }
     }
 }
 
@@ -98,10 +117,7 @@ impl EntityMap {
     pub(super) fn new() -> Self {
         Self {
             entities: SecondaryMap::new(),
-            accessed_entities: RefCell::new(AccessedEntities {
-                frame: FxHashSet::default(),
-                scopes: Vec::new(),
-            }),
+            accessed_entities: RefCell::new(AccessedEntities::default()),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -151,10 +167,7 @@ impl EntityMap {
     where
         T: 'static,
     {
-        self.accessed_entities
-            .get_mut()
-            .innermost()
-            .insert(slot.entity_id);
+        self.accessed_entities.get_mut().record(slot.entity_id);
 
         let handle = slot.0;
         self.entities.insert(handle.entity_id, Box::new(entity));
@@ -205,46 +218,84 @@ impl EntityMap {
         );
     }
 
-    /// Records entities accessed by a reused draw. Entities released since it
-    /// recorded them are skipped, because the window would otherwise subscribe
-    /// to them again after `App` has cleaned up their subscriptions, and
-    /// nothing would clean those up.
-    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+    /// Adds live entities from `entities` into `target`, skipping any that have
+    /// already been released so the window never re-subscribes to dropped entities.
+    pub(super) fn extend_live_into(
+        &self,
+        target: &mut FxHashSet<EntityId>,
+        entities: impl IntoIterator<Item = EntityId>,
+    ) {
         let ref_counts = self.ref_counts.read();
-        self.accessed_entities.get_mut().innermost().extend(
+        target.extend(
             entities
                 .into_iter()
                 .filter(|entity_id| ref_counts.counts.contains_key(*entity_id)),
         );
     }
 
-    /// Clears the accessed entities and ends any scope left open.
-    pub(super) fn clear_accessed(&mut self) {
-        let accessed_entities = self.accessed_entities.get_mut();
-        accessed_entities.scopes.clear();
-        accessed_entities.frame.clear();
+    pub(super) fn begin_accessed_frame(&mut self) -> Option<AccessedEntities> {
+        let accessed = self.accessed_entities.get_mut();
+        if accessed.active {
+            Some(mem::replace(
+                accessed,
+                AccessedEntities {
+                    active: true,
+                    ..AccessedEntities::default()
+                },
+            ))
+        } else {
+            accessed.active = true;
+            accessed.frame.clear();
+            accessed.scope_scratch.clear();
+            accessed.scopes.clear();
+            None
+        }
     }
 
-    pub(super) fn push_access_scope(&mut self) {
-        self.accessed_entities
-            .get_mut()
-            .scopes
-            .push(FxHashSet::default());
+    pub(super) fn end_accessed_frame(&mut self, previous: Option<AccessedEntities>) {
+        if let Some(mut previous) = previous {
+            if !previous.frame.is_empty() {
+                let ref_counts = self.ref_counts.read();
+                previous
+                    .frame
+                    .retain(|entity_id| ref_counts.counts.contains_key(*entity_id));
+            }
+            *self.accessed_entities.get_mut() = previous;
+        } else {
+            let accessed = self.accessed_entities.get_mut();
+            debug_assert!(accessed.scopes.is_empty(), "access scope left open");
+            accessed.active = false;
+            accessed.frame.clear();
+            accessed.scope_scratch.clear();
+        }
     }
 
-    /// Ends the innermost scope, adds its accessed entities to the scope
-    /// around it, and returns them.
-    pub(super) fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
-        let accessed_entities = self.accessed_entities.get_mut();
-        let Some(scope) = accessed_entities.scopes.pop() else {
+    #[inline]
+    pub(super) fn push_access_scope(&mut self, ignored_view: Option<EntityId>) {
+        let accessed = self.accessed_entities.get_mut();
+        let scratch_start = accessed.scope_scratch.len();
+        accessed.scopes.push(AccessScope {
+            scratch_start,
+            ignored_view,
+        });
+    }
+
+    /// Ends the innermost scope and passes any external entity reads recorded
+    /// directly inside it (not nested child scopes) to `on_entities`.
+    #[inline]
+    pub(super) fn pop_access_scope(&mut self, on_entities: impl FnOnce(&[EntityId])) {
+        let accessed = self.accessed_entities.get_mut();
+        let Some(scope) = accessed.scopes.pop() else {
             debug_assert!(false, "popped an access scope that wasn't pushed");
-            return FxHashSet::default();
+            return;
         };
-        accessed_entities.innermost().extend(scope.iter().copied());
-        scope
+        if accessed.scope_scratch.len() > scope.scratch_start {
+            on_entities(&accessed.scope_scratch[scope.scratch_start..]);
+            accessed.scope_scratch.truncate(scope.scratch_start);
+        }
     }
 
-    /// Takes every entity accessed during the draw, to be handed back with
+    /// Takes every unscoped entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
     pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
@@ -272,9 +323,8 @@ impl EntityMap {
                     0,
                     "dropped an entity that was referenced"
                 );
-                accessed_entities.frame.remove(&entity_id);
-                for scope in &mut accessed_entities.scopes {
-                    scope.remove(&entity_id);
+                if accessed_entities.active {
+                    accessed_entities.frame.remove(&entity_id);
                 }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
@@ -285,19 +335,15 @@ impl EntityMap {
 
     #[inline(never)]
     fn read_inner(&self, entity_id: EntityId) -> Option<&dyn Any> {
-        self.accessed_entities
-            .borrow_mut()
-            .innermost()
-            .insert(entity_id);
+        let mut accessed = self.accessed_entities.borrow_mut();
+        accessed.record(entity_id);
+        drop(accessed);
         self.entities.get(entity_id).map(Box::as_ref)
     }
 
     #[inline(never)]
     fn lease_inner(&mut self, entity_id: EntityId) -> Option<Box<dyn Any>> {
-        self.accessed_entities
-            .get_mut()
-            .innermost()
-            .insert(entity_id);
+        self.accessed_entities.get_mut().record(entity_id);
         self.entities.remove(entity_id)
     }
 
@@ -1300,26 +1346,59 @@ mod test {
         let first = entity_map.insert(slot, TestEntity { i: 1 });
         let slot = entity_map.reserve::<TestEntity>();
         let second = entity_map.insert(slot, TestEntity { i: 2 });
-        entity_map.clear_accessed();
+        let slot = entity_map.reserve::<TestEntity>();
+        let third = entity_map.insert(slot, TestEntity { i: 3 });
+
+        // Reads outside an active draw frame are not recorded.
+        entity_map.read(&first);
+        assert!(entity_map.take_accessed().is_empty());
+
+        let prev = entity_map.begin_accessed_frame();
+        assert!(prev.is_none());
 
         entity_map.read(&first);
-        entity_map.push_access_scope();
+        // Outer scope ignores `first`, records external read `third`.
+        entity_map.push_access_scope(Some(first.entity_id()));
         entity_map.read(&first);
-        entity_map.push_access_scope();
+        entity_map.read(&third);
+        // Inner scope ignores `second`, records `first`; does not bubble into outer.
+        entity_map.push_access_scope(Some(second.entity_id()));
         entity_map.read(&second);
-        let inner = entity_map.pop_access_scope();
-        let outer = entity_map.pop_access_scope();
+        entity_map.read(&first);
+        let mut inner = Vec::new();
+        entity_map.pop_access_scope(|ids| inner.extend_from_slice(ids));
+        let mut outer = Vec::new();
+        entity_map.pop_access_scope(|ids| outer.extend_from_slice(ids));
 
-        assert_eq!(inner, FxHashSet::from_iter([second.entity_id()]));
-        let both = FxHashSet::from_iter([first.entity_id(), second.entity_id()]);
-        assert_eq!(outer, both);
-        assert_eq!(entity_map.take_accessed(), both);
+        assert_eq!(inner, vec![first.entity_id()]);
+        assert_eq!(outer, vec![third.entity_id()]);
 
-        drop(second);
-        entity_map.take_dropped();
-        entity_map.extend_accessed(both);
+        // Nested frame isolates its own accesses and filters entities dropped
+        // during the nested frame when restoring the outer frame.
+        entity_map.read(&second);
+        let nested_prev = entity_map.begin_accessed_frame();
+        assert!(nested_prev.is_some());
+        entity_map.read(&third);
         assert_eq!(
             entity_map.take_accessed(),
+            FxHashSet::from_iter([third.entity_id()])
+        );
+        let second_id = second.entity_id();
+        drop(second);
+        entity_map.take_dropped();
+        entity_map.end_accessed_frame(nested_prev);
+
+        assert_eq!(
+            entity_map.take_accessed(),
+            FxHashSet::from_iter([first.entity_id()]),
+            "nested draw should preserve live outer accesses and drop released ones"
+        );
+        entity_map.end_accessed_frame(prev);
+
+        let mut live = FxHashSet::default();
+        entity_map.extend_live_into(&mut live, [first.entity_id(), second_id]);
+        assert_eq!(
+            live,
             FxHashSet::from_iter([first.entity_id()]),
             "a released entity shouldn't be recorded again"
         );

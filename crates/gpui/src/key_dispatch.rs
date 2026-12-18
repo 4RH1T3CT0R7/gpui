@@ -485,6 +485,10 @@ impl DispatchTree {
         }
     }
 
+    pub(crate) fn view_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.view_node_ids.keys().copied()
+    }
+
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
         self.active_node().key_listeners.push(listener);
     }
