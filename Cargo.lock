@@ -2469,6 +2469,7 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
+ "async-io",
  "dunce",
  "embed-resource",
  "futures",

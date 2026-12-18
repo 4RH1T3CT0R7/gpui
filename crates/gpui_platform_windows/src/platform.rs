@@ -68,6 +68,7 @@ pub struct WindowsPlatform {
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
+    memory_listener: RefCell<Option<Task<()>>>,
     disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -288,6 +289,7 @@ impl WindowsPlatform {
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
+            memory_listener: RefCell::new(None),
             disable_direct_composition,
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
@@ -724,6 +726,41 @@ impl Platform for WindowsPlatform {
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.inner.state.callbacks.reopen.set(Some(callback));
+    }
+
+    fn on_memory_warning(&self, mut callback: Box<dyn FnMut()>) {
+        use async_io::os::windows::Waitable;
+        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+        use windows::Win32::System::Memory::{
+            CreateMemoryResourceNotification, HighMemoryResourceNotification,
+            LowMemoryResourceNotification, MEMORY_RESOURCE_NOTIFICATION_TYPE,
+        };
+
+        fn notification(kind: MEMORY_RESOURCE_NOTIFICATION_TYPE) -> Result<Waitable<OwnedHandle>> {
+            // SAFETY: Each successful call returns a fresh waitable handle
+            // closed by OwnedHandle, including when registration fails.
+            let handle =
+                unsafe { OwnedHandle::from_raw_handle(CreateMemoryResourceNotification(kind)?.0) };
+            Ok(Waitable::new(handle)?)
+        }
+
+        let Some(low) = notification(LowMemoryResourceNotification).log_err() else {
+            return;
+        };
+        let Some(recovered) = notification(HighMemoryResourceNotification).log_err() else {
+            return;
+        };
+        let task = self.foreground_executor.spawn(async move {
+            while low.ready().await.log_err().is_some() {
+                callback();
+                // Low-memory handles stay signaled until pressure subsides.
+                // Wait for recovery before arming another warning.
+                if recovered.ready().await.log_err().is_none() {
+                    break;
+                }
+            }
+        });
+        self.memory_listener.replace(Some(task));
     }
 
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
