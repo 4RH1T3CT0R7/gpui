@@ -1,11 +1,11 @@
 use crate::{
     Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
-    AsyncApp, AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock,
-    ClipboardItem, Decorations, DisplayId, Element, Empty, EventEmitter, ForegroundExecutor,
-    Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
+    AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, ClipboardItem, Decorations,
+    DisplayId, Element, Empty, EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -1020,16 +1020,8 @@ impl AppContext for VisualTestContext {
         self.cx.update(update)
     }
 
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update(|_, cx| cx.new(build_entity))
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.update(|_, cx| cx.insert_entity(reservation, build_entity))
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update(|_, cx| create(cx))
     }
 }
 
@@ -1055,18 +1047,6 @@ impl WindowContext for VisualTestContext {
                 view.update(app, |v, cx| update(v, window, cx))
             })
             .expect("entity has no current window; use `update` instead of `update_in`")
-    }
-}
-
-impl AnyWindowHandle {
-    /// Creates the given view in this window.
-    pub fn build_entity<V: Render + 'static>(
-        &self,
-        cx: &mut TestAppContext,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Entity<V> {
-        self.update(cx, |_, window, cx| cx.new(|cx| build_view(window, cx)))
-            .unwrap()
     }
 }
 
@@ -1150,6 +1130,45 @@ mod tests {
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
+    }
+
+    #[test]
+    fn fallible_access_distinguishes_borrows_and_release() {
+        use crate::AppAccessError;
+
+        let dispatcher = crate::TestDispatcher::new(0);
+        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let handle = crate::Application::with_platform(platform).run_embedded(|_| {});
+        let weak = handle.to_async();
+        handle
+            .try_read(|_| {
+                weak.try_read(|_| ()).unwrap();
+                assert!(matches!(
+                    handle.try_update(|_| unreachable!()),
+                    Err(AppAccessError::Borrowed { .. })
+                ));
+            })
+            .unwrap();
+        let flushed = Rc::new(Cell::new(false));
+        weak.try_update(|cx| {
+            assert!(matches!(
+                weak.try_read(|_| unreachable!()),
+                Err(AppAccessError::Borrowed { .. })
+            ));
+            let flushed = flushed.clone();
+            cx.defer(move |_| flushed.set(true));
+        })
+        .unwrap();
+        assert!(flushed.get());
+        drop(handle);
+        assert!(matches!(
+            weak.try_read(|_| unreachable!()),
+            Err(AppAccessError::Released)
+        ));
+        assert!(matches!(
+            weak.try_update(|_| unreachable!()),
+            Err(AppAccessError::Released)
+        ));
     }
 
     #[test]
@@ -1278,9 +1297,24 @@ mod tests {
         let completed = Rc::new(Cell::new(false));
         cx.update(|app| {
             let completed = completed.clone();
-            app.on_app_quit(move |_| {
+            app.on_app_quit(move |_cx| {
                 let completed = completed.clone();
-                async move { completed.set(true) }
+                #[cfg(not(target_family = "wasm"))]
+                let app = _cx.to_async();
+                async move {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        assert!(matches!(
+                            app.try_read(|_| unreachable!()),
+                            Err(crate::AppAccessError::Quitting)
+                        ));
+                        assert!(matches!(
+                            app.try_update(|_| unreachable!()),
+                            Err(crate::AppAccessError::Quitting)
+                        ));
+                    }
+                    completed.set(true);
+                }
             })
             .detach();
             app.quit();

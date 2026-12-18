@@ -93,6 +93,7 @@ mod visual_test_context;
 /// [Context::on_app_quit] before fully quitting.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
+pub use cell::AppAccessError;
 pub(crate) use cell::AppCell;
 
 /// Configuration and platform resources for an application. [`Self::run`] or
@@ -127,11 +128,24 @@ impl ApplicationHandle {
         self.cell.read(f)
     }
 
+    /// Reads without flushing effects. Returns an error during shutdown or a conflicting update.
+    #[track_caller]
+    pub fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
+        self.cell.try_read(read)
+    }
+
     /// Updates the application and flushes synchronous effects before returning.
     /// Panics if the application is already borrowed.
     #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         self.cell.update(f)
+    }
+
+    /// Updates and flushes effects, or returns an error without running the closure
+    /// during shutdown or a conflicting borrow.
+    #[track_caller]
+    pub fn try_update<R>(&self, update: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
+        self.cell.try_update(update)
     }
 
     /// Opens a window immediately between turns of the embedded event loop.
@@ -988,7 +1002,7 @@ pub struct App {
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
-    quitting: bool,
+    quitting: Rc<Cell<bool>>,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1101,7 +1115,7 @@ impl App {
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode,
-                quitting: false,
+                quitting: Rc::new(Cell::new(false)),
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1270,7 +1284,7 @@ impl App {
         self.windows.clear();
         self.window_handles.clear();
         self.flush_effects();
-        self.quitting = true;
+        self.quitting.set(true);
 
         let futures = futures::future::join_all(futures);
         #[cfg(not(target_family = "wasm"))]
@@ -1284,7 +1298,7 @@ impl App {
         #[cfg(target_family = "wasm")]
         self.foreground_executor.spawn(futures).detach();
 
-        self.quitting = false;
+        self.quitting.set(false);
     }
 
     /// Get the id of the current keyboard layout
@@ -1625,7 +1639,7 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
-        if self.quitting {
+        if self.quitting.get() {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
@@ -1638,7 +1652,7 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
-        if self.quitting {
+        if self.quitting.get() {
             anyhow::bail!("app is quitting");
         }
         self.update(|cx| {
@@ -2454,22 +2468,29 @@ impl App {
         // Seed the entity's current window from its creation context so
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
-        if let Some(id) = window {
+        if let Some(id) = window.filter(|id| self.windows.contains_key(*id)) {
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {
-            if let Some(id) = window {
-                self.update_window_id(id, {
-                    let entity = entity.clone();
-                    |_, window, cx| (observer)(entity, &mut Some(window), cx)
-                })
-                .expect("All windows should be off the stack when flushing effects");
-            } else {
-                (observer)(entity.clone(), &mut None, self)
-            }
+            self.with_creation_window(window, |mut window, cx| {
+                observer(entity.clone(), &mut window, cx)
+            });
             true
         });
+    }
+
+    /// Creation can outlive its window, including between insertion and observer delivery.
+    fn with_creation_window<R>(
+        &mut self,
+        window: Option<WindowId>,
+        update: impl FnOnce(Option<&mut Window>, &mut App) -> R,
+    ) -> R {
+        let Some(id) = window.filter(|id| self.windows.contains_key(*id)) else {
+            return update(None, self);
+        };
+        self.update_window_id(id, |_, window, cx| update(Some(window), cx))
+            .expect("creation window is already being updated")
     }
 
     /// Run `f` against the entity's *current* window — the most recently
@@ -2535,7 +2556,7 @@ impl App {
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        if self.quitting {
+        if self.quitting.get() {
             panic!("Can't spawn on main thread after on_app_quit")
         };
         &self.foreground_executor
@@ -2610,7 +2631,7 @@ impl App {
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
         R: 'static,
     {
-        if self.quitting {
+        if self.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
 
@@ -3367,27 +3388,10 @@ impl App {
     #[inline(never)]
     #[track_caller]
     fn prepare_spawn(&self) -> AsyncApp {
-        if self.quitting {
+        if self.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
         self.to_async()
-    }
-
-    pub(super) fn build_entity<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let slot = self.entities.reserve();
-        let handle = slot.clone();
-        let entity = build_entity(&mut Context::new_context(self, slot.downgrade()));
-
-        self.push_effect(Effect::EntityCreated {
-            entity: handle.into_any(),
-            tid: TypeId::of::<T>(),
-            window: self.window_update_stack.last().map(|state| state.window_id),
-        });
-
-        self.entities.insert(slot, entity)
     }
 
     pub(super) fn reserve_entity_slot<T: 'static>(&mut self) -> Reservation<T> {
@@ -3400,7 +3404,15 @@ impl App {
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
         let slot = reservation.0;
+        let handle = slot.clone();
         let entity = build_entity(&mut Context::new_context(self, slot.downgrade()));
+
+        self.push_effect(Effect::EntityCreated {
+            entity: handle.into_any(),
+            tid: TypeId::of::<T>(),
+            window: self.window_update_stack.last().map(|state| state.window_id),
+        });
+
         self.entities.insert(slot, entity)
     }
 
@@ -3803,7 +3815,7 @@ mod test {
     #[gpui::test]
     async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
         let async_app = cx.update(|cx| cx.to_async());
-        cx.update(|cx| cx.quitting = true);
+        cx.update(|cx| cx.quitting.set(true));
         let app_request =
             cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
         let async_request =
@@ -3817,7 +3829,7 @@ mod test {
             "app is quitting"
         );
         assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting = false);
+        cx.update(|cx| cx.quitting.set(false));
     }
 
     #[gpui::test]
@@ -3827,7 +3839,7 @@ mod test {
             cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
         let async_request =
             async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-        cx.update(|cx| cx.quitting = true);
+        cx.update(|cx| cx.quitting.set(true));
         assert_eq!(
             app_request.await.unwrap_err().to_string(),
             "app is quitting"
@@ -3837,7 +3849,85 @@ mod test {
             "app is quitting"
         );
         assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting = false);
+        cx.update(|cx| cx.quitting.set(false));
+    }
+
+    #[gpui::test]
+    fn reserved_entities_use_the_insertion_window(cx: &mut TestAppContext) {
+        struct Created;
+        let reservation = cx.reserve_entity::<Created>();
+        let id = reservation.entity_id();
+        let observed = Rc::new(Cell::new(None));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.observe_new::<Created>(move |_, window, _| {
+                assert!(
+                    observed
+                        .replace(Some(window.unwrap().window_handle()))
+                        .is_none()
+                );
+            })
+        });
+        let window = cx.add_empty_window();
+        let mut asynchronous = window.update(|window, cx| window.to_async(cx));
+        let entity = asynchronous.insert_entity(reservation, |_| Created);
+        assert_eq!(entity.entity_id(), id);
+        assert_eq!(observed.get(), Some(asynchronous.window_handle()));
+        assert_eq!(
+            cx.with_window(id, |window, _| window.window_handle()),
+            Some(asynchronous.window_handle())
+        );
+    }
+
+    #[gpui::test]
+    fn entity_observer_handles_a_window_closed_before_flush(cx: &mut TestAppContext) {
+        struct Created;
+        let window = cx.add_window(|_, _| Empty);
+        let observed = Rc::new(Cell::new(false));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.observe_new::<Created>(move |_, window, _| {
+                assert!(window.is_none());
+                observed.set(true);
+            })
+        });
+        let reservation = cx.reserve_entity();
+        let entity = window
+            .update(cx, |_, window, cx| {
+                let entity = cx.insert_entity(reservation, |_| Created);
+                window.remove_window();
+                entity
+            })
+            .unwrap();
+        assert!(observed.get());
+        assert!(cx.with_window(entity.entity_id(), |_, _| ()).is_none());
+    }
+
+    #[gpui::test]
+    fn async_creation_only_falls_back_for_a_closed_window(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let mut asynchronous = window.update(|window, cx| window.to_async(cx));
+        let child = asynchronous.new(|cx| cx.new(|_| ()));
+        let child = child.read_with(&asynchronous, |child, _| child.clone());
+        assert_eq!(
+            asynchronous.with_window(child.entity_id(), |window, _| window.window_handle()),
+            Some(asynchronous.window_handle())
+        );
+        window.update(|window, _| window.remove_window());
+        let reservation = asynchronous.reserve_entity();
+        let entity = asynchronous.insert_entity(reservation, |_| 42);
+        assert_eq!(entity.read_with(&asynchronous, |value, _| *value), 42);
+        assert!(
+            asynchronous
+                .with_window(entity.entity_id(), |_, _| ())
+                .is_none()
+        );
+
+        cx.update(|cx| cx.quitting.set(true));
+        let attempted =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asynchronous.new(|_| ())));
+        cx.update(|cx| cx.quitting.set(false));
+        assert!(attempted.is_err());
     }
 
     #[gpui::test]

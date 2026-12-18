@@ -16,8 +16,7 @@ use crate::{
     AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
     GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
-    Reservation, Size, Task, ThreadedDispatcher, Window, WindowBounds, WindowContext,
-    WindowOptions,
+    Size, Task, ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
     platform::TestPlatform,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -1218,16 +1217,8 @@ impl AppContext for BenchWindowContext<'_, '_> {
         self.cx.update(update)
     }
 
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update(|_, cx| cx.new(build_entity))
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.update(|_, cx| cx.insert_entity(reservation, build_entity))
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update(|_, cx| create(cx))
     }
 }
 

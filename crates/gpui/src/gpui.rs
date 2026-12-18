@@ -132,9 +132,10 @@ pub use app::SystemWindowTabController;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use app::VisualTestAppContext;
 pub use app::{
-    AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
-    AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
-    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT, WeakEntity,
+    AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, AppAccessError, Application,
+    ApplicationHandle, AsyncApp, AsyncWindowContext, Context, CursorHideMode, Entity, EntityId,
+    ExternalDragPayloadSource, GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode,
+    SHUTDOWN_TIMEOUT, WeakEntity,
 };
 #[cfg(feature = "bench-support")]
 pub use app::{
@@ -372,7 +373,8 @@ mod seal {
 
 /// Scoped access to an application. Implement [`Self::read_app`] and
 /// [`Self::update_app`] to use the standard entity, window and global operations.
-/// Window-bound contexts can override creation to associate entities with their window.
+/// Window-bound contexts can override [`Self::update_for_entity_creation`] to associate
+/// newly created entities with their window.
 pub trait AppContext {
     /// Reads the application without starting an update or flushing effects.
     fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R;
@@ -380,13 +382,22 @@ pub trait AppContext {
     /// Runs an update. Synchronous effects flush when the outermost update ends.
     fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R;
 
+    /// Runs an update in the creation scope shared by [`Self::new`] and
+    /// [`Self::insert_entity`]. Window contexts also scope nested creations.
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update_app(create)
+    }
+
     /// Create a new entity in the app context.
     #[expect(
         clippy::wrong_self_convention,
         reason = "`App::new` is an ubiquitous function for creating entities"
     )]
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update_app(|cx| cx.build_entity(build_entity))
+        self.update_for_entity_creation(|cx| {
+            let reservation = cx.reserve_entity_slot();
+            cx.insert_reserved_entity(reservation, build_entity)
+        })
     }
 
     /// Reserve a slot for an entity to be inserted later.
@@ -403,7 +414,7 @@ pub trait AppContext {
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.update_app(|cx| cx.insert_reserved_entity(reservation, build_entity))
+        self.update_for_entity_creation(|cx| cx.insert_reserved_entity(reservation, build_entity))
     }
 
     /// Update an entity in the app context.
@@ -498,9 +509,10 @@ pub use window_context::WindowContext as VisualContext;
 /// emit.
 pub trait EventEmitter<E: Any>: 'static {}
 
-/// A helper trait for auto-implementing certain methods on contexts that
-/// can be used interchangeably.
-pub trait BorrowAppContext {
+/// Mutates globals while preserving the original context in the callback.
+/// Implemented for contexts with direct mutable access to [`App`]. Scoped
+/// contexts can use these methods inside [`AppContext::update_app`].
+pub trait GlobalContext {
     /// Set a global value on the context.
     fn set_global<T: Global>(&mut self, global: T);
     /// Updates the global state of the given type.
@@ -513,7 +525,10 @@ pub trait BorrowAppContext {
         G: Global + Default;
 }
 
-impl<C> BorrowAppContext for C
+#[deprecated(since = "0.4.0", note = "use `GlobalContext` instead")]
+pub use GlobalContext as BorrowAppContext;
+
+impl<C> GlobalContext for C
 where
     C: std::borrow::BorrowMut<App>,
 {

@@ -1,9 +1,9 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor,
-    BorrowAppContext, Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    Action, AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor, Bounds,
+    ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, Point,
+    Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform, Window,
+    WindowBounds, WindowHandle, WindowOptions,
     app::test_context::{StandaloneApp, start_test_app},
 };
 use anyhow::anyhow;

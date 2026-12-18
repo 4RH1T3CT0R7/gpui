@@ -25,8 +25,8 @@
 //! ```
 
 use crate::{
-    AnyWindowHandle, App, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext, Bounds,
-    ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke, MouseButton,
+    AnyWindowHandle, App, AppContext, AsyncApp, BackgroundExecutor, Bounds, ClipboardItem, Context,
+    Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
     Render, Size, Task, TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
     app::test_context::{StandaloneApp, start_test_app, test_window_options},
