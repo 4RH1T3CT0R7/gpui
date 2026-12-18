@@ -15,7 +15,7 @@ use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
@@ -419,6 +419,19 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// Reports the device selected for this renderer. Metal drivers ship with
+    /// the OS, so the system version and build identify the driver release.
+    pub fn gpu_specs(&self) -> gpui::GpuSpecs {
+        gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: self.device.name().to_string(),
+            driver_name: "Metal".into(),
+            driver_info: NSProcessInfo::processInfo()
+                .operatingSystemVersionString()
+                .to_string(),
+        }
     }
 
     pub fn presents_with_transaction(&self) -> bool {
@@ -1771,11 +1784,12 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 mod tests {
     use super::*;
     use gpui::Point;
-    use objc2_core_foundation::{CFDictionary, CFType};
+    use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelBufferMetalCompatibilityKey,
     };
 
     #[cfg(feature = "bench-support")]
@@ -1819,10 +1833,19 @@ mod tests {
 
     #[test]
     fn render_core_video_surface() {
-        let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
-        let attributes = CFDictionary::from_slices(
-            &[surface_properties_key],
-            &[&*CFDictionary::<CFType, CFType>::empty()],
+        // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
+        let keys = unsafe {
+            [
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferMetalCompatibilityKey,
+            ]
+        };
+        let attributes = CFDictionary::<_, CFType>::from_slices(
+            &keys,
+            &[
+                &CFDictionary::<CFType, CFType>::empty(),
+                CFBoolean::new(true),
+            ],
         );
         let mut image_buffer = ptr::null_mut();
         assert_eq!(
@@ -1918,7 +1941,12 @@ mod tests {
         drop(renderer);
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        assert_eq!(
+            command_buffer.status(),
+            MTLCommandBufferStatus::Completed,
+            "Metal failed to render after dropping the scene and renderer: {:?}",
+            command_buffer.error(),
+        );
         assert_eq!(
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image

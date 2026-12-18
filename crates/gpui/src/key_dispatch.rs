@@ -25,9 +25,7 @@
 //! }
 //!```
 //!
-//! The keybindings themselves are managed independently by calling cx.bind_keys().
-//! (Though mostly when developing Zed itself, you just need to add a new line to
-//!  assets/keymaps/default-{platform}.json).
+//! Register the keybindings separately with `cx.bind_keys()`.
 //!
 //! ```ignore
 //! cx.bind_keys([
@@ -41,8 +39,8 @@
 //!
 //! In real apps, it is a little more complicated than this, because typically you have
 //! several nested views that each register keyboard handlers. In this case action matching
-//! bubbles up from the bottom. For example in Zed, the Workspace is the top-level view, which contains Pane's, which contain Editors. If there are conflicting keybindings defined
-//! then the Editor's bindings take precedence over the Pane's bindings, which take precedence over the Workspace.
+//! bubbles up from the bottom. For example, if a workspace contains a pane with a focused
+//! editor, the editor's bindings take precedence over the pane's, then the workspace's.
 //!
 //! In GPUI, keybindings are not limited to just single keystrokes, you can define
 //! sequences by separating the keys with a space:
@@ -584,10 +582,7 @@ impl DispatchTree {
         // methods, but this can't be done very cleanly since keymap must be borrowed.
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .filter(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
             .cloned()
             .collect()
     }
@@ -601,25 +596,9 @@ impl DispatchTree {
     ) -> Option<KeyBinding> {
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .rev()
-            .find(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
+            .next_back()
             .cloned()
-    }
-
-    fn binding_matches_predicate_and_not_shadowed(
-        keymap: &Keymap,
-        binding: &KeyBinding,
-        context_stack: &[KeyContext],
-    ) -> bool {
-        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
-        if let Some(found) = bindings.iter().next() {
-            found.action.partial_eq(binding.action.as_ref())
-        } else {
-            false
-        }
     }
 
     pub(crate) fn bindings_for_input(
@@ -2536,6 +2515,49 @@ mod tests {
         cx.update(|window, _| assert!(window.pending_input_is_none()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 0);
+    }
+
+    #[crate::test]
+    fn text_input_hides_cursor_until_mouse_motion(cx: &mut TestAppContext) {
+        use crate::{CursorHideMode, point, px};
+
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        let mut platform = cx.test_window(cx.window_handle());
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "", None);
+        handler.replace_text_in_range(None, "");
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        handler.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.commit_text_on_pointer_press("ni");
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|_, cx| cx.set_cursor_hide_mode(CursorHideMode::OnTyping));
+        handler.replace_text_in_range(None, "你");
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(cx.is_cursor_visible());
+            cx.set_cursor_hide_mode(CursorHideMode::Never);
+        });
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "a", None);
+        handler.replace_text_in_range(None, "b");
+        platform.set_input_handler(handler);
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "你ab"));
     }
 
     #[crate::test]

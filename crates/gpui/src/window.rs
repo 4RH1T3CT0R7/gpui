@@ -2,6 +2,8 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
@@ -19,11 +21,10 @@ use crate::{
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
     Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -37,6 +38,8 @@ use crate::{
     text_system::LineLayoutIndex,
     transparent_black,
 };
+#[cfg(target_os = "macos")]
+use crate::{SystemWindowTab, SystemWindowTabController};
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
@@ -111,13 +114,6 @@ pub use prompts::*;
 
 /// Default window size used when no explicit size is provided.
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
-
-/// A 6:5 aspect ratio minimum window size to be used for functional,
-/// additional-to-main-Zed windows, like the settings and rules library windows.
-pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
-    width: Pixels(900.),
-    height: Pixels(750.),
-};
 
 impl Rems {
     /// Convert from pixels to Rem
@@ -520,8 +516,59 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-pub(crate) type AnyMouseListener =
-    Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
+pub(crate) enum AnyMouseListener {
+    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Element(Box<ElementMouseListener>),
+}
+
+/// Keep the hitbox in the callback's allocation. It becomes available at paint,
+/// when the listener moves from the element into the rendered frame.
+pub(crate) struct ElementMouseListener<
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+> {
+    hitbox: Option<Hitbox>,
+    callback: F,
+}
+
+impl ElementMouseListener {
+    pub(crate) fn new<E: MouseEvent>(
+        listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) -> Box<Self> {
+        Box::new(ElementMouseListener {
+            hitbox: None,
+            callback: move |event: &dyn Any,
+                            phase,
+                            hitbox: &Hitbox,
+                            window: &mut Window,
+                            cx: &mut App| {
+                if let Some(event) = event.downcast_ref() {
+                    listener(event, phase, hitbox, window, cx);
+                }
+            },
+        })
+    }
+}
+
+impl AnyMouseListener {
+    fn dispatch(
+        &mut self,
+        event: &dyn Any,
+        phase: DispatchPhase,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Element(listener) => {
+                let hitbox = listener
+                    .hitbox
+                    .as_ref()
+                    .expect("listener registered without a hitbox");
+                (listener.callback)(event, phase, hitbox, window, cx);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
@@ -1660,6 +1707,10 @@ impl Window {
             window_background,
             app_id,
             window_min_size,
+            #[cfg_attr(
+                not(any(target_os = "linux", target_os = "freebsd")),
+                allow(unused_variables)
+            )]
             window_decorations,
             #[cfg_attr(
                 not(any(target_os = "linux", target_os = "freebsd")),
@@ -1718,10 +1769,12 @@ impl Window {
             },
         )?;
 
-        let tab_bar_visible = platform_window.tab_bar_visible();
-        SystemWindowTabController::init_visible(cx, tab_bar_visible);
-        if let Some(tabs) = platform_window.tabbed_windows() {
-            SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
+        #[cfg(target_os = "macos")]
+        {
+            SystemWindowTabController::init_visible(cx, platform_window.tab_bar_visible());
+            if let Some(tabs) = platform_window.tabbed_windows() {
+                SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
+            }
         }
 
         let display_id = platform_window.display().map(|display| display.id());
@@ -1746,6 +1799,7 @@ impl Window {
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
@@ -1894,6 +1948,7 @@ impl Window {
                                 .with_context(|| format!("handling close for window {window_id:?}"))
                                 .log_err();
                         }
+                        #[cfg(target_os = "macos")]
                         SystemWindowTabController::remove_tab(cx, window_id);
                     });
                 })
@@ -2244,6 +2299,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
@@ -2258,6 +2314,7 @@ impl Window {
                         window.bounds_changed(cx);
                         window.refresh();
 
+                        #[cfg(target_os = "macos")]
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
                     .with_context(|| {
@@ -2314,9 +2371,10 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
-        platform_window.on_hit_test_window_control({
+        #[cfg(any(target_os = "windows", test, feature = "test-support"))]
+        {
             let mut cx = cx.to_async();
-            Box::new(move || {
+            let hit_test = Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
@@ -2334,8 +2392,16 @@ impl Window {
                     })
                     .log_err()
                     .unwrap_or(None)
-            })
-        });
+            });
+            cfg_select! {
+                target_os = "windows" => platform_window.on_hit_test_window_control(hit_test),
+                _ => {
+                    if let Some(window) = platform_window.as_test() {
+                        window.set_window_control_hit_test(hit_test);
+                    }
+                }
+            }
+        }
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
             Box::new(move |position| {
@@ -2386,80 +2452,14 @@ impl Window {
                     .log_err();
             })
         });
-        platform_window.on_move_tab_to_new_window({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, _window, cx| {
-                        SystemWindowTabController::move_tab_to_new_window(cx, handle.window_id());
-                    })
-                    .with_context(|| {
-                        format!(
-                            "moving tab to new window from window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
-            })
-        });
-        platform_window.on_merge_all_windows({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, _window, cx| {
-                        SystemWindowTabController::merge_all_windows(cx, handle.window_id());
-                    })
-                    .with_context(|| {
-                        format!("merging all windows into window {:?}", handle.window_id())
-                    })
-                    .log_err();
-            })
-        });
-        platform_window.on_select_next_tab({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, _window, cx| {
-                        SystemWindowTabController::select_next_tab(cx, handle.window_id());
-                    })
-                    .with_context(|| {
-                        format!("selecting next tab for window {:?}", handle.window_id())
-                    })
-                    .log_err();
-            })
-        });
-        platform_window.on_select_previous_tab({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, _window, cx| {
-                        SystemWindowTabController::select_previous_tab(cx, handle.window_id())
-                    })
-                    .with_context(|| {
-                        format!("selecting previous tab for window {:?}", handle.window_id())
-                    })
-                    .log_err();
-            })
-        });
-        platform_window.on_toggle_tab_bar({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, window, cx| {
-                        let tab_bar_visible = window.platform_window.tab_bar_visible();
-                        SystemWindowTabController::set_visible(cx, tab_bar_visible);
-                    })
-                    .with_context(|| {
-                        format!("toggling tab bar for window {:?}", handle.window_id())
-                    })
-                    .log_err();
-            })
-        });
+        #[cfg(target_os = "macos")]
+        Self::register_tab_callbacks(platform_window.as_ref(), handle, cx);
 
         if let Some(app_id) = app_id {
             platform_window.set_app_id(&app_id);
         }
 
+        #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
         platform_window.map_window().unwrap();
 
         Ok(Window {
@@ -2555,6 +2555,37 @@ impl Window {
                 initial_window_title,
             ),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn register_tab_callbacks(platform: &dyn PlatformWindow, handle: AnyWindowHandle, cx: &App) {
+        let callback = |operation: &'static str, action: fn(&mut Window, &mut App)| {
+            let cx = cx.to_async();
+            Box::new(move || {
+                cx.spawn(async move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| action(window, cx))
+                        .with_context(|| format!("{operation} for window {:?}", handle.window_id()))
+                        .log_err();
+                })
+                .detach();
+            })
+        };
+        platform.on_move_tab_to_new_window(callback("moving tab to new window", |window, cx| {
+            SystemWindowTabController::move_tab_to_new_window(cx, window.handle.id);
+        }));
+        platform.on_merge_all_windows(callback("merging all windows", |window, cx| {
+            SystemWindowTabController::merge_all_windows(cx, window.handle.id);
+        }));
+        platform.on_select_next_tab(callback("selecting next tab", |window, cx| {
+            SystemWindowTabController::select_next_tab(cx, window.handle.id);
+        }));
+        platform.on_select_previous_tab(callback("selecting previous tab", |window, cx| {
+            SystemWindowTabController::select_previous_tab(cx, window.handle.id);
+        }));
+        platform.on_toggle_tab_bar(callback("toggling tab bar", |window, cx| {
+            SystemWindowTabController::set_visible(cx, window.platform_window.tab_bar_visible());
+        }));
     }
 }
 
@@ -2788,7 +2819,8 @@ impl Window {
         self.platform_window.is_maximized()
     }
 
-    /// request a certain window decoration (Wayland)
+    /// Requests a window decoration style on X11 or Wayland.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn request_decorations(&self, decorations: WindowDecorations) {
         self.platform_window.request_decorations(decorations);
     }
@@ -2798,6 +2830,7 @@ impl Window {
     /// Positive values reserve that distance from the anchored edge, 0 lets the
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     pub fn set_exclusive_zone(&self, zone: Pixels) {
         self.platform_window.set_exclusive_zone(zone);
     }
@@ -2818,8 +2851,9 @@ impl Window {
         }
     }
 
-    /// Linux (wayland) only: Set the window's input region, the area that receives pointer
+    /// Sets the window's input region, the area that receives pointer
     /// and touch input. Events outside it pass through to whatever is below the window.
+    /// Supported on Wayland and X11 with the SHAPE input extension.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
@@ -2842,7 +2876,7 @@ impl Window {
         self.display_id
     }
 
-    /// Return the `WindowBounds` excluding insets (Wayland and X11)
+    /// Returns the window bounds excluding client-side decoration insets.
     pub fn inner_window_bounds(&self) -> WindowBounds {
         self.platform_window.inner_window_bounds()
     }
@@ -3249,6 +3283,7 @@ impl Window {
     /// Returns whether the window is currently in simple (borderless) fullscreen,
     /// where it covers the entire screen including the menu bar and notch area.
     /// Always `false` on platforms other than macOS.
+    #[cfg(target_os = "macos")]
     pub fn is_simple_fullscreen(&self) -> bool {
         self.platform_window.is_simple_fullscreen()
     }
@@ -3324,9 +3359,10 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On mac, this is equivalent to `is_window_active`.
+    /// On platforms without window hover tracking, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
         if cfg!(any(
+            target_os = "macos",
             target_os = "windows",
             target_os = "linux",
             target_os = "freebsd"
@@ -3348,21 +3384,21 @@ impl Window {
         self.platform_window.show_window_menu(position)
     }
 
-    /// Handle window movement for Linux and macOS.
-    /// Tells the compositor to take control of window movement (Wayland and X11)
+    /// Hands an active pointer press to the window system to move the window.
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
     }
 
-    /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
+    /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
         self.platform_window.set_client_inset(inset);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
         self.platform_window.set_client_corner_radii(radii);
     }
@@ -3372,7 +3408,7 @@ impl Window {
         self.client_inset
     }
 
-    /// Returns whether the title bar window controls need to be rendered by the application (Wayland and X11)
+    /// Returns whether the application or the window system draws the decorations.
     pub fn window_decorations(&self) -> Decorations {
         self.platform_window.window_decorations()
     }
@@ -3404,8 +3440,8 @@ impl Window {
         self.platform_window.set_traffic_light_position(position);
     }
 
-    /// Shows or hides the native macOS titlebar, including the traffic light buttons.
-    #[cfg(target_os = "macos")]
+    /// Shows or hides the native titlebar where supported. Currently only macOS
+    /// supports this, and the change includes the traffic light buttons.
     pub fn set_native_titlebar_visibility(&self, visible: bool) {
         self.platform_window.set_native_titlebar_visibility(visible);
     }
@@ -3425,12 +3461,14 @@ impl Window {
     }
 
     /// Mark the window as dirty at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);
     }
 
     /// Set the path of the file this window represents.
     /// On macOS, this sets the window's accessibility document property (AXDocument).
+    #[cfg(target_os = "macos")]
     pub fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.platform_window.set_document_path(path);
     }
@@ -3470,6 +3508,7 @@ impl Window {
     }
 
     /// Show the platform character palette.
+    #[cfg(target_os = "macos")]
     pub fn show_character_palette(&self) {
         self.platform_window.show_character_palette();
     }
@@ -4194,7 +4233,13 @@ impl Window {
 
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
-            self.a11y.begin_frame();
+            let scale = self.scale_factor();
+            self.a11y.begin_frame(accesskit::Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: (self.viewport_size.width.0 * scale) as f64,
+                y1: (self.viewport_size.height.0 * scale) as f64,
+            });
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -6316,13 +6361,27 @@ impl Window {
             .records
             .current()
             .mouse_listeners
-            .push(Box::new(
+            .push(AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            ));
+            )));
+    }
+
+    pub(crate) fn on_element_mouse_event(
+        &mut self,
+        hitbox: &Hitbox,
+        mut listener: Box<ElementMouseListener>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        listener.hitbox = Some(hitbox.clone());
+        self.rendered_frame
+            .records
+            .current()
+            .mouse_listeners
+            .push(AnyMouseListener::Element(listener));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -6370,7 +6429,6 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
@@ -6849,7 +6907,7 @@ impl Window {
                 };
                 let end = (child.offset as usize).min(listeners.len());
                 for listener in &mut listeners[start..end] {
-                    listener(event, DispatchPhase::Capture, self, cx);
+                    listener.dispatch(event, DispatchPhase::Capture, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
@@ -6861,7 +6919,7 @@ impl Window {
                 }
             }
             for listener in &mut listeners[start..] {
-                listener(event, DispatchPhase::Capture, self, cx);
+                listener.dispatch(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     break;
                 }
@@ -6892,7 +6950,7 @@ impl Window {
                 };
                 let start = (child.offset as usize).min(end);
                 for listener in listeners[start..end].iter_mut().rev() {
-                    listener(event, DispatchPhase::Bubble, self, cx);
+                    listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
@@ -6904,7 +6962,7 @@ impl Window {
                 }
             }
             for listener in listeners[..end].iter_mut().rev() {
-                listener(event, DispatchPhase::Bubble, self, cx);
+                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     break;
                 }
@@ -6987,10 +7045,7 @@ impl Window {
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             keystroke = Some(key_down_event.keystroke.clone());
             if key_down_event.keystroke.key_char.is_some()
-                && matches!(
-                    cx.cursor_hide_mode,
-                    CursorHideMode::OnTyping | CursorHideMode::OnTypingAndAction
-                )
+                && CursorHideMode::hides_on_typing(cx.cursor_hide_mode)
             {
                 cx.platform.hide_cursor_until_mouse_moves();
             }
@@ -7463,6 +7518,7 @@ impl Window {
     /// screen including the menu bar and, on notched displays, the area around the
     /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
     /// into its own Mission Control space. Only has an effect on macOS.
+    #[cfg(target_os = "macos")]
     pub fn toggle_simple_fullscreen(&self) {
         self.platform_window.toggle_simple_fullscreen();
     }
@@ -7735,51 +7791,55 @@ impl Window {
         self.platform_window.gpu_specs()
     }
 
-    /// Perform titlebar double-click action.
-    /// This is macOS specific.
+    /// Performs the platform's titlebar double-click action where supported.
     pub fn titlebar_double_click(&self) {
         self.platform_window
             .titlebar_double_click(self.is_resizable, self.is_minimizable);
     }
 
-    /// Gets the window's title at the platform level.
-    /// This is macOS specific.
+    /// Returns the platform window's title, or an empty string if unavailable.
     pub fn window_title(&self) -> String {
         self.platform_window.get_title()
     }
 
     /// Returns a list of all tabbed windows and their titles.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
         self.platform_window.tabbed_windows()
     }
 
     /// Returns the tab bar visibility.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn tab_bar_visible(&self) -> bool {
         self.platform_window.tab_bar_visible()
     }
 
     /// Merges all open windows into a single tabbed window.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn merge_all_windows(&self) {
         self.platform_window.merge_all_windows()
     }
 
     /// Moves the tab to a new containing window.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn move_tab_to_new_window(&self) {
         self.platform_window.move_tab_to_new_window()
     }
 
     /// Shows or hides the window tab overview.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn toggle_window_tab_overview(&self) {
         self.platform_window.toggle_window_tab_overview()
     }
 
     /// Sets the tabbing identifier for the window.
     /// This is macOS specific.
+    #[cfg(target_os = "macos")]
     pub fn set_tabbing_identifier(&self, tabbing_identifier: Option<String>) {
         self.platform_window
             .set_tabbing_identifier(tabbing_identifier)
@@ -8100,6 +8160,9 @@ impl Window {
     /// which will trigger hover states and tooltips.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
+        if let Some(window) = self.platform_window.as_test() {
+            window.restore_cursor_visibility();
+        }
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position,
             modifiers: self.modifiers,
@@ -10429,6 +10492,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
+    }
+
+    #[gpui::test]
+    fn a11y_root_node_covers_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        cx.simulate_accessibility_activation();
+
+        for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
+            cx.simulate_resize(window_size);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (_, root) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == super::a11y::ROOT_NODE_ID)
+                    .unwrap();
+                let scale_factor = window.scale_factor();
+                assert_eq!(
+                    root.bounds(),
+                    Some(accesskit::Rect {
+                        x0: 0.,
+                        y0: 0.,
+                        x1: f64::from(window_size.width.0 * scale_factor),
+                        y1: f64::from(window_size.height.0 * scale_factor),
+                    })
+                );
+            });
+        }
     }
 
     struct FileDragView {
