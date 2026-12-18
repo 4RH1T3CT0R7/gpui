@@ -123,6 +123,7 @@ pub struct WgpuSurfaceConfig {
 }
 
 struct WgpuPipelines {
+    #[cfg(target_family = "wasm")]
     native_views: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
@@ -893,6 +894,7 @@ impl WgpuRendererCore {
             })
         };
 
+        #[cfg(target_family = "wasm")]
         let native_views = create_pipeline(
             "native_views",
             "vs_native_view",
@@ -1053,6 +1055,7 @@ impl WgpuRendererCore {
         );
 
         WgpuPipelines {
+            #[cfg(target_family = "wasm")]
             native_views,
             quads,
             opaque_quads,
@@ -1628,26 +1631,29 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    PrimitiveBatch::NativeViews(range) => {
-                        // Replace earlier content with transparent black. Keep the
-                        // batch depth so later opaque quads from the prepass survive.
-                        pass.set_pipeline(&self.resources().pipelines.native_views);
-                        for view in &scene.native_views[range] {
-                            let bounds = view.bounds.intersect(&view.content_mask.bounds);
-                            let x = bounds.left().0.max(0.);
-                            let y = bounds.top().0.max(0.);
-                            let width = bounds.right().0.min(viewport_width) - x;
-                            let height = bounds.bottom().0.min(viewport_height) - y;
-                            if width > 0. && height > 0. {
-                                pass.set_viewport(
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    minimum_depth,
-                                    maximum_depth,
-                                );
-                                pass.draw(0..4, 0..1);
+                    PrimitiveBatch::NativeViews(_range) => {
+                        #[cfg(target_family = "wasm")]
+                        {
+                            // Replace earlier content with transparent black. Keep the
+                            // batch depth so later opaque quads from the prepass survive.
+                            pass.set_pipeline(&self.resources().pipelines.native_views);
+                            for view in &scene.native_views[_range] {
+                                let bounds = view.bounds.intersect(&view.content_mask.bounds);
+                                let x = bounds.left().0.max(0.);
+                                let y = bounds.top().0.max(0.);
+                                let width = bounds.right().0.min(viewport_width) - x;
+                                let height = bounds.bottom().0.min(viewport_height) - y;
+                                if width > 0. && height > 0. {
+                                    pass.set_viewport(
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        minimum_depth,
+                                        maximum_depth,
+                                    );
+                                    pass.draw(0..4, 0..1);
+                                }
                             }
                         }
                     }

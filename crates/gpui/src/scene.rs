@@ -76,6 +76,16 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// Front-to-back geometry for routing browser input, independent of frame-local IDs.
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HtmlHitbox {
+    /// A region where the browser may target an HTML element.
+    View(Bounds<ScaledPixels>),
+    /// A GPUI overlay that intercepts input over subsequent views.
+    Blocker(Bounds<ScaledPixels>),
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -96,6 +106,8 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    #[cfg(target_family = "wasm")]
+    pub html_hitboxes: Vec<HtmlHitbox>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -118,6 +130,8 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        #[cfg(target_family = "wasm")]
+        self.html_hitboxes.clear();
         self.animations.clear();
     }
 

@@ -281,6 +281,44 @@ impl Element for NativeViewElement {
 }
 
 impl Window {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn collect_html_hitboxes(&mut self) {
+        use crate::HtmlHitbox;
+        use std::ops::ControlFlow;
+
+        let mut pending: smallvec::SmallVec<[_; 4]> = self
+            .rendered_frame
+            .scene
+            .native_views
+            .iter()
+            .map(|view| {
+                (
+                    view.hitbox_id,
+                    view.bounds.intersect(&view.content_mask.bounds),
+                )
+            })
+            .collect();
+        let mut geometry = std::mem::take(&mut self.rendered_frame.scene.html_hitboxes);
+        self.rendered_frame.records.hitboxes_rev(|hitbox| {
+            if hitbox.behavior == HitboxBehavior::Normal {
+                return ControlFlow::Continue(());
+            }
+            if let Some(index) = pending.iter().position(|(id, _)| *id == hitbox.id) {
+                geometry.push(HtmlHitbox::View(pending.swap_remove(index).1));
+                if pending.is_empty() {
+                    return ControlFlow::Break(());
+                }
+            } else {
+                let bounds = self.snap_bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                if !bounds.is_empty() && pending.iter().any(|(_, view)| view.intersects(&bounds)) {
+                    geometry.push(HtmlHitbox::Blocker(bounds));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        self.rendered_frame.scene.html_hitboxes = geometry;
+    }
+
     /// Tells the platform which native view, if any, the focused handle belongs to.
     pub(super) fn sync_native_view_focus(&mut self) {
         self.native_views.retain(|view| view.strong_count() > 0);

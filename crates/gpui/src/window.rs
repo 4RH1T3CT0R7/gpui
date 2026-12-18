@@ -4020,6 +4020,10 @@ impl Window {
         {
             self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
         }
+        #[cfg(target_family = "wasm")]
+        if !kept.is_empty() {
+            self.collect_html_hitboxes();
+        }
 
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
@@ -4107,20 +4111,6 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        #[cfg(target_family = "wasm")]
-        if !self.rendered_frame.scene.native_views.is_empty() {
-            let mut blockers = Vec::new();
-            self.rendered_frame.records.hitboxes_rev(|hitbox| {
-                if hitbox.behavior != HitboxBehavior::Normal {
-                    let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-                    if !bounds.is_empty() {
-                        blockers.push((hitbox.id, self.snap_bounds(bounds)));
-                    }
-                }
-                ControlFlow::Continue(())
-            });
-            self.platform_window.set_html_hitboxes(&blockers);
-        }
         let outcome = self.platform_window.draw(&self.rendered_frame.scene);
         match outcome {
             crate::DrawOutcome::Presented => {

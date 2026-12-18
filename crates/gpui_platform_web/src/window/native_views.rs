@@ -1,4 +1,4 @@
-use gpui::{Bounds, HitboxId, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
+use gpui::{Bounds, HtmlHitbox, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
@@ -8,7 +8,8 @@ use web_sys::{Document, HtmlCanvasElement, HtmlElement};
 pub(crate) struct NativeViews {
     pub(crate) container: HtmlElement,
     pub(crate) pointer_layer: HtmlElement,
-    pub(super) blockers: RefCell<Vec<(HitboxId, Bounds<ScaledPixels>)>>,
+    hitboxes: RefCell<Vec<HtmlHitbox>>,
+    resized: Cell<bool>,
     path: RefCell<String>,
     css_scale: Cell<(f32, f32)>,
     views: RefCell<Vec<Weak<Attachment>>>,
@@ -54,7 +55,8 @@ impl NativeViews {
         Ok(Self {
             container,
             pointer_layer,
-            blockers: RefCell::default(),
+            hitboxes: RefCell::default(),
+            resized: Cell::new(false),
             path: RefCell::default(),
             css_scale: Cell::new((1., 1.)),
             views: RefCell::default(),
@@ -94,6 +96,8 @@ impl NativeViews {
     // emulation, or a backing texture clamped to the device's maximum size.
     pub(super) fn set_canvas_scale(&self, x: f32, y: f32) {
         self.css_scale.set((x, y));
+        // The outer contour also depends on canvas size, even at the same scale.
+        self.resized.set(true);
     }
 
     pub(crate) fn focused(&self) -> Option<NativeViewId> {
@@ -122,9 +126,8 @@ impl NativeViews {
         }
     }
 
-    pub(super) fn place(&self, visible: &[PaintNativeView], canvas: &HtmlCanvasElement) -> bool {
+    pub(super) fn place(&self, visible: &[PaintNativeView]) -> bool {
         let mut views = self.views.borrow_mut();
-        let mut holes = Vec::new();
         views.retain(|weak| {
             let Some(view) = weak.upgrade() else {
                 return false;
@@ -133,16 +136,6 @@ impl NativeViews {
                 .iter()
                 .enumerate()
                 .find(|(_, paint)| paint.id == view.id);
-            if let Some((_, paint)) = paint {
-                let blockers = self.blockers.borrow();
-                if let Some(index) = blockers.iter().position(|(id, _)| *id == paint.hitbox_id) {
-                    let mut regions = vec![paint.bounds.intersect(&paint.content_mask.bounds)];
-                    for (_, blocker) in &blockers[..index] {
-                        subtract(&mut regions, *blocker);
-                    }
-                    holes.extend(regions);
-                }
-            }
             let placement = paint.map(|(order, paint)| Placement {
                 bounds: paint.bounds,
                 clip: paint.bounds.intersect(&paint.content_mask.bounds),
@@ -155,6 +148,30 @@ impl NativeViews {
             }
             true
         });
+        !views.is_empty()
+    }
+
+    pub(super) fn update_pointer_layer(&self, hitboxes: &[HtmlHitbox], canvas: &HtmlCanvasElement) {
+        let mut previous = self.hitboxes.borrow_mut();
+        if !self.resized.replace(false) && previous.as_slice() == hitboxes {
+            return;
+        }
+        hitboxes.clone_into(&mut previous);
+        let mut holes = Vec::new();
+        for (index, hitbox) in hitboxes.iter().enumerate() {
+            let HtmlHitbox::View(bounds) = hitbox else {
+                continue;
+            };
+            let mut regions = vec![*bounds];
+            for blocker in &hitboxes[..index] {
+                let (HtmlHitbox::View(rect) | HtmlHitbox::Blocker(rect)) = blocker;
+                subtract(&mut regions, *rect);
+                if regions.is_empty() {
+                    break;
+                }
+            }
+            holes.extend(regions);
+        }
         let mut path = String::new();
         if !holes.is_empty() {
             let (x, y) = self.css_scale.get();
@@ -192,7 +209,6 @@ impl NativeViews {
             }
             *old = path;
         }
-        !views.is_empty()
     }
 }
 

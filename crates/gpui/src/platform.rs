@@ -1424,13 +1424,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> anyhow::Result<Box<dyn std::any::Any>> {
         anyhow::bail!("this window cannot show HTML elements")
     }
-    /// Sets the front-to-back mouse blockers for HTML hit testing.
-    #[cfg(target_family = "wasm")]
-    fn set_html_hitboxes(
-        &self,
-        _hitboxes: &[(crate::HitboxId, crate::Bounds<crate::ScaledPixels>)],
-    ) {
-    }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
     fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}

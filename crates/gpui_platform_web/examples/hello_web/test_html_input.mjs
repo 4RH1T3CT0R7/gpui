@@ -36,6 +36,19 @@ try {
         await page.mouse.click(40, 32);
         assert.equal(await field.evaluate(element => element === document.activeElement), false);
 
+        // The button moved. Its old location should now reach the HTML field.
+        await page.setViewportSize({ width: 960, height: 460 });
+        await page.waitForFunction(
+            oldWidth => document.querySelector('[contenteditable="plaintext-only"]').offsetWidth > oldWidth,
+            width,
+        );
+        await page.mouse.click(x + width - 50, y + 32);
+        await page.keyboard.type("!");
+        assert.match(await field.textContent(), /!/);
+        const resized = await field.boundingBox();
+        await page.mouse.click(resized.x + resized.width - 50, resized.y + 32);
+        assert.equal(await field.textContent(), "", "resized GPUI overlay");
+
         await page.goto(new URL(`/html-video?backend=${backend}`, origin).href);
         const video = page.locator("video");
         await video.waitFor();

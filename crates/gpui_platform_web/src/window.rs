@@ -1016,10 +1016,6 @@ impl PlatformWindow for WebWindow {
         self.inner.native_views.attach(id, element)
     }
 
-    fn set_html_hitboxes(&self, hitboxes: &[(gpui::HitboxId, Bounds<gpui::ScaledPixels>)]) {
-        hitboxes.clone_into(&mut self.inner.native_views.blockers.borrow_mut());
-    }
-
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
         self.inner.callbacks.borrow_mut().native_focus = Some(callback);
     }
@@ -1057,10 +1053,10 @@ impl PlatformWindow for WebWindow {
 
         // Changing alpha mode rebuilds the pipelines. Keep it stable while
         // attached views scroll in and out of the viewport.
-        let has_views = self
-            .inner
+        let has_views = self.inner.native_views.place(&scene.native_views);
+        self.inner
             .native_views
-            .place(&scene.native_views, &self.inner.canvas);
+            .update_pointer_layer(&scene.html_hitboxes, &self.inner.canvas);
         let mut state = self.inner.state.borrow_mut();
         state.renderer.update_transparency(has_views);
         state.renderer.draw(scene);
