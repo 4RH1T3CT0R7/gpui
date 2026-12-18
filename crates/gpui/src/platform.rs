@@ -1415,6 +1415,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
+    /// Attaches a display-only HTML element under the web canvas.
+    #[cfg(target_family = "wasm")]
+    fn attach_html_element(
+        &self,
+        _id: crate::NativeViewId,
+        _element: web_sys::HtmlElement,
+    ) -> anyhow::Result<Box<dyn std::any::Any>> {
+        anyhow::bail!("this window cannot show HTML elements")
+    }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
     fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}

@@ -17,6 +17,8 @@ use gpui::{
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
+mod native_views;
+
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -53,6 +55,7 @@ pub(crate) struct WebWindowMutableState {
 pub(crate) struct WebWindowInner {
     pub(crate) browser_window: web_sys::Window,
     pub(crate) canvas: web_sys::HtmlCanvasElement,
+    native_views: native_views::NativeViews,
     pub(crate) ime_mirror: ImeMirror,
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
@@ -206,6 +209,7 @@ impl WebWindow {
 
         let inner = Rc::new(WebWindowInner {
             browser_window,
+            native_views: native_views::NativeViews::new(&document, &canvas)?,
             canvas,
             ime_mirror,
             viewport: RefCell::new(viewport),
@@ -339,6 +343,11 @@ impl WebWindow {
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
             let clamped_width = physical_width.min(max_texture_dimension);
             let clamped_height = physical_height.min(max_texture_dimension);
+            let css = entry.content_rect();
+            inner.native_views.set_canvas_scale(
+                css.width() as f32 / clamped_width as f32,
+                css.height() as f32 / clamped_height as f32,
+            );
 
             // Recompute the logical size from the clamped physical size so
             // that scale_factor still maps GPUI's logical bounds exactly onto
@@ -623,8 +632,7 @@ impl Drop for WebWindow {
         // out so the inner can actually be freed.
         self.inner.mql_handle.borrow_mut().take();
 
-        let canvas: &web_sys::Element = self.inner.canvas.as_ref();
-        canvas.remove();
+        self.inner.native_views.container.remove();
         self.inner.ime_mirror.remove();
         self.active_window.borrow_mut().take();
         self.lifecycle.set(WebWindowLifecycle::Closed);
@@ -928,8 +936,7 @@ impl PlatformWindow for WebWindow {
         if document.fullscreen_element().is_some() {
             document.exit_fullscreen();
         } else {
-            let canvas: &web_sys::Element = self.inner.canvas.as_ref();
-            canvas.request_fullscreen().ok();
+            self.inner.native_views.container.request_fullscreen().ok();
         }
     }
 
@@ -997,6 +1004,14 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    fn attach_html_element(
+        &self,
+        id: gpui::NativeViewId,
+        element: web_sys::HtmlElement,
+    ) -> anyhow::Result<Box<dyn std::any::Any>> {
+        self.inner.native_views.attach(id, element)
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
@@ -1012,7 +1027,12 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
+        // Changing alpha mode rebuilds the pipelines. Keep it stable while
+        // attached views scroll in and out of the viewport.
+        let has_views = self.inner.native_views.place(&scene.native_views);
+        let mut state = self.inner.state.borrow_mut();
+        state.renderer.update_transparency(has_views);
+        state.renderer.draw(scene);
         gpui::DrawOutcome::Presented
     }
 

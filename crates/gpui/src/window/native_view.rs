@@ -17,8 +17,8 @@ use std::{
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
-/// Only macOS shows native views so far, where the view is an `NSView`.
-/// [`NativeView::new`] fails on every other platform.
+/// On macOS this hosts an `NSView`. On the web, `NativeView::from_html_element`
+/// hosts a display-only HTML element. The input behavior below applies to macOS.
 ///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
@@ -97,6 +97,35 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        Ok(Self::attached(id, attachment, window, cx))
+    }
+
+    /// Shows a detached HTML element beneath the GPUI canvas.
+    ///
+    /// The element is inert: paint controls above it in GPUI. Size it to
+    /// fill its host with CSS (e.g. `width:100%; height:100%`). GPUI owns its
+    /// placement until the last handle is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the element already has a parent or cannot be mounted.
+    #[cfg(target_family = "wasm")]
+    pub fn from_html_element(
+        element: web_sys::HtmlElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let id = window.next_native_view_id;
+        let attachment = window.platform_window.attach_html_element(id, element)?;
+        Ok(Self::attached(id, attachment, window, cx))
+    }
+
+    fn attached(
+        id: NativeViewId,
+        attachment: Box<dyn Any>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         window.next_native_view_id = id.next();
         let state = Rc::new(NativeViewState {
             id,
@@ -107,7 +136,7 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Self(state)
     }
 }
 
@@ -209,7 +238,9 @@ impl Element for NativeViewElement {
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
         let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        if is_visible {
+        // HTML underlays are inert. Wheel and pointer input must still
+        // reach the GPUI elements containing them.
+        if is_visible && !cfg!(target_family = "wasm") {
             window
                 .rendered_frame
                 .records

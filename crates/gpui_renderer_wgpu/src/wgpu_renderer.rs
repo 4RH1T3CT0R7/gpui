@@ -123,6 +123,7 @@ pub struct WgpuSurfaceConfig {
 }
 
 struct WgpuPipelines {
+    native_views: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -840,13 +841,14 @@ impl WgpuRendererCore {
                                vs_entry: &str,
                                fs_entry: &str,
                                globals_layout: &wgpu::BindGroupLayout,
-                               data_layout: &wgpu::BindGroupLayout,
+                               data_layout: Option<&wgpu::BindGroupLayout>,
                                texture_layout: Option<&wgpu::BindGroupLayout>,
                                topology: wgpu::PrimitiveTopology,
                                color_targets: &[Option<wgpu::ColorTargetState>],
                                depth_write_enabled: bool,
                                module: &wgpu::ShaderModule| {
-            let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
+            let mut bind_group_layouts = vec![Some(globals_layout)];
+            bind_group_layouts.extend(data_layout.map(Some));
             bind_group_layouts.extend(texture_layout.map(Some));
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&format!("{name}_layout")),
@@ -891,12 +893,29 @@ impl WgpuRendererCore {
             })
         };
 
+        let native_views = create_pipeline(
+            "native_views",
+            "vs_native_view",
+            "fs_native_view",
+            &layouts.globals,
+            None,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            false,
+            &shader_module,
+        );
+
         let quads = create_pipeline(
             "quads",
             "vs_quad",
             "fs_quad",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -909,7 +928,7 @@ impl WgpuRendererCore {
             "vs_opaque_quad",
             "fs_opaque_quad",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(wgpu::ColorTargetState {
@@ -926,7 +945,7 @@ impl WgpuRendererCore {
             "vs_shadow",
             "fs_shadow",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -939,7 +958,7 @@ impl WgpuRendererCore {
             "vs_path_tile",
             "fs_path_tile",
             &layouts.globals,
-            &layouts.path_tiles,
+            Some(&layouts.path_tiles),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -952,7 +971,7 @@ impl WgpuRendererCore {
             "vs_underline",
             "fs_underline",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -965,7 +984,7 @@ impl WgpuRendererCore {
             "vs_mono_sprite",
             "fs_mono_sprite",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -992,7 +1011,7 @@ impl WgpuRendererCore {
                 "vs_mono_sprite",
                 "fs_subpixel_sprite",
                 &layouts.globals,
-                &layouts.instances,
+                Some(&layouts.instances),
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
                 &[Some(wgpu::ColorTargetState {
@@ -1012,7 +1031,7 @@ impl WgpuRendererCore {
             "vs_poly_sprite",
             "fs_poly_sprite",
             &layouts.globals,
-            &layouts.instances,
+            Some(&layouts.instances),
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -1025,7 +1044,7 @@ impl WgpuRendererCore {
             "vs_surface",
             "fs_surface",
             &layouts.globals,
-            &layouts.surfaces,
+            Some(&layouts.surfaces),
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
@@ -1034,6 +1053,7 @@ impl WgpuRendererCore {
         );
 
         WgpuPipelines {
+            native_views,
             quads,
             opaque_quads,
             shadows,
@@ -1608,8 +1628,29 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Native views are only composited by the Metal renderer.
-                    PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::NativeViews(range) => {
+                        // Replace earlier content with transparent black. Keep the
+                        // batch depth so later opaque quads from the prepass survive.
+                        pass.set_pipeline(&self.resources().pipelines.native_views);
+                        for view in &scene.native_views[range] {
+                            let bounds = view.bounds.intersect(&view.content_mask.bounds);
+                            let x = bounds.left().0.max(0.);
+                            let y = bounds.top().0.max(0.);
+                            let width = bounds.right().0.min(viewport_width) - x;
+                            let height = bounds.bottom().0.min(viewport_height) - y;
+                            if width > 0. && height > 0. {
+                                pass.set_viewport(
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    minimum_depth,
+                                    maximum_depth,
+                                );
+                                pass.draw(0..4, 0..1);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(queries) = queries {
