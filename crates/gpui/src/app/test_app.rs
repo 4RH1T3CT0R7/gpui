@@ -29,7 +29,8 @@ use crate::{
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
     PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
+    WindowHandle, WindowOptions,
+    app::test_context::{start_test_app, test_window_options},
     platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -145,23 +146,7 @@ impl TestApp {
         build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> TestAppWindow<V> {
         let bounds = self.read(|cx| Bounds::maximized(None, cx));
-        let handle = self.update(|cx| {
-            cx.open_window_sync(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| build_view(window, cx)),
-            )
-            .unwrap()
-        });
-
-        TestAppWindow {
-            handle,
-            app: self.app.clone(),
-            platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
-        }
+        self.open_window_with_options(test_window_options(bounds), build_view)
     }
 
     /// Open a test window with specific options.
@@ -179,13 +164,12 @@ impl TestApp {
             handle,
             app: self.app.clone(),
             platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
         }
     }
 
-    /// Run pending tasks until there's nothing left to do.
+    /// Drain ready tasks and deliver one display tick without advancing time.
     pub fn run_until_parked(&self) {
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Advance the simulated clock by the given duration.
@@ -316,7 +300,6 @@ pub struct TestAppWindow<V> {
     handle: WindowHandle<V>,
     app: Rc<AppCell>,
     platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
 }
 
 impl<V: 'static + Render> TestAppWindow<V> {
@@ -346,7 +329,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
             })
             .expect("window not found")
         };
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
         result
     }
 
@@ -387,7 +370,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
             })
             .unwrap();
         }
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Simulate multiple keystrokes (space-separated).
@@ -457,7 +440,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
             .window(self.handle.into())
             .expect("window not found")
             .simulate_input(event.to_platform_input());
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Simulate resizing the window.
@@ -465,7 +448,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
         if let Some(mut window) = self.platform.window(self.handle.into()) {
             window.simulate_resize(size);
         }
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Simulate the window moving to a display with a different scale factor.
@@ -473,17 +456,19 @@ impl<V: 'static + Render> TestAppWindow<V> {
         if let Some(mut window) = self.platform.window(self.handle.into()) {
             window.simulate_scale_factor_change(scale_factor);
         }
-        self.background_executor.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Force a redraw of the window.
     pub fn draw(&mut self) {
-        let mut app = self.app.borrow_mut();
-        let any_handle: AnyWindowHandle = self.handle.into();
-        app.update_window(any_handle, |_, window, cx| {
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
+        self.platform
+            .window(self.handle.into())
+            .expect("window not found")
+            .simulate_frame_request(crate::RequestFrameOptions {
+                force_render: true,
+                require_presentation: true,
+                ..Default::default()
+            });
     }
 }
 
@@ -493,7 +478,6 @@ impl<V> Clone for TestAppWindow<V> {
             handle: self.handle,
             app: self.app.clone(),
             platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
         }
     }
 }

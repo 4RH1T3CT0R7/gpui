@@ -1447,21 +1447,18 @@ fn minimum_frame_interval(
     .max()
 }
 
-impl Default for InputRateTracker {
-    fn default() -> Self {
+impl InputRateTracker {
+    fn new(now: Instant) -> Self {
         Self {
             timestamps: Vec::new(),
             window: Duration::from_millis(100),
             inputs_per_second: 60,
-            sustain_until: Instant::now(),
+            sustain_until: now,
             sustain_duration: Duration::from_secs(1),
         }
     }
-}
 
-impl InputRateTracker {
-    fn record_input(&mut self) {
-        let now = Instant::now();
+    fn record_input(&mut self, now: Instant) {
         self.timestamps.push(now);
         self.prune_old_timestamps(now);
 
@@ -1471,8 +1468,8 @@ impl InputRateTracker {
         }
     }
 
-    fn is_high_rate(&self) -> bool {
-        Instant::now() < self.sustain_until
+    fn is_high_rate(&self, now: Instant) -> bool {
+        now < self.sustain_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -1798,7 +1795,9 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
+            cx.background_executor().now(),
+        )));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
@@ -2021,7 +2020,8 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let now = cx.background_executor().now();
+                let high_rate_input = input_rate_tracker.borrow().is_high_rate(now);
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2055,7 +2055,6 @@ impl Window {
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
-                let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
@@ -3016,8 +3015,8 @@ impl Window {
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
-    /// Tests have no platform frame loop, so this simulates the delivery of the
-    /// next frame.
+    /// This only runs callbacks. Use [`crate::TestAppContext::run_until_parked`]
+    /// to deliver a scheduled platform frame including drawing and presentation.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
         let callbacks = self.next_frame_callbacks.take();
@@ -3929,13 +3928,17 @@ impl Window {
             self.rendered_frame.inspector_hitboxes.clear();
         }
 
-        let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        let skip_drawing = cfg_select! {
+            any(test, feature = "test-support") => cx.skip_drawing,
+            _ => false,
+        };
+        let full_refresh = self.refreshing || skip_drawing;
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
-        if !cx.mode.skip_drawing() {
+        if !skip_drawing {
             self.layout_engine
                 .as_mut()
                 .unwrap()
@@ -3991,7 +3994,7 @@ impl Window {
         }
         self.text_system().finish_frame();
 
-        if !cx.mode.skip_drawing() {
+        if !skip_drawing {
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -6663,7 +6666,9 @@ impl Window {
 
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
-            self.input_rate_tracker.borrow_mut().record_input();
+            self.input_rate_tracker
+                .borrow_mut()
+                .record_input(cx.background_executor().now());
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -8991,7 +8996,6 @@ mod tests {
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.test_window(window.into());
         platform_window.simulate_active_status_change(true);
@@ -9051,8 +9055,6 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9161,7 +9163,6 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9253,8 +9254,6 @@ mod tests {
             }
         }
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx
             .app
             .borrow_mut()
@@ -10306,17 +10305,23 @@ mod tests {
         );
     }
 
-    /// A frame request that arrives while next-frame callbacks are pending
-    /// must never strand them: either the frame runs them, or (when the
-    /// inactive-window frame-rate throttle defers the frame) the waker fires
-    /// so another request is delivered.
+    /// Throttling must re-arm the frame source so pending callbacks can run
+    /// once the scheduler clock reaches the next frame deadline.
     #[gpui::test]
     fn test_pending_next_frame_callbacks_are_not_stranded(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| EmptyView);
+        let interval = Duration::from_secs(60);
+        let window = cx.update(|cx| {
+            cx.open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: Some(interval),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap()
+        });
         let test_window = cx.test_window(window.into());
-        // Establish a recent last-frame time so the inactive-window throttle
-        // can engage on the next request.
-        test_window.simulate_frame_request(RequestFrameOptions::default());
+        cx.run_until_parked();
 
         let callback_ran = Rc::new(Cell::new(false));
         window
@@ -10329,17 +10334,12 @@ mod tests {
             .unwrap();
 
         let baseline = test_window.frame_wake_count();
-        test_window.simulate_frame_request(RequestFrameOptions::default());
-        // The test window is inactive, so this request throttles to ~30fps
-        // when it lands within the throttle interval of the previous frame
-        // (the common case here, but timing-dependent): the callback is
-        // deferred and the waker must re-arm the frame source. On a slow run
-        // the request instead lands outside the interval and runs the
-        // callback directly.
-        assert!(
-            test_window.frame_wake_count() > baseline || callback_ran.get(),
-            "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
-        );
+        cx.run_until_parked();
+        assert!(!callback_ran.get());
+        assert!(test_window.frame_wake_count() > baseline);
+        cx.executor().advance_clock(interval);
+        cx.run_until_parked();
+        assert!(callback_ran.get());
     }
 
     #[gpui::test]
@@ -10439,9 +10439,6 @@ mod tests {
 
         let callback_ran = Rc::new(Cell::new(false));
         cx.update_window(window.into(), |_, window, _| {
-            // Inactive windows are frame-rate throttled, which would defer the
-            // ticks this test drives manually.
-            window.active.set(true);
             let callback_ran = callback_ran.clone();
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |_, _| callback_ran.set(true));
@@ -10449,14 +10446,14 @@ mod tests {
         })
         .unwrap();
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_until_parked();
         assert!(!callback_ran.get());
         assert!(
             test_window.frame_scheduled(),
             "a callback queued mid-frame must schedule a follow-up before the loop parks"
         );
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_until_parked();
         assert!(callback_ran.get());
     }
 
@@ -11065,13 +11062,14 @@ mod tests {
                 window.focus(&a, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |this, window, _| {
                 assert!(this.b.is_focused(window));
             })
             .unwrap();
+        cx.run_until_parked();
         assert_eq!(b_focus_count.get(), 1);
     }
 

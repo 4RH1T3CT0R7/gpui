@@ -356,8 +356,7 @@ impl TestPlatform {
             .map(TestWindow::from_state)
     }
 
-    #[cfg(feature = "bench-support")]
-    pub(crate) fn pending_frames(&self) -> Vec<WindowId> {
+    fn pending_frames(&self) -> Vec<WindowId> {
         self.windows
             .borrow()
             .iter()
@@ -367,6 +366,33 @@ impl TestPlatform {
                     .then_some(id)
             })
             .collect()
+    }
+
+    /// Deliver one display tick. Recheck registration because a callback can close
+    /// another window, and leave frames requested during this tick for the next one.
+    pub(crate) fn dispatch_pending_frames(
+        &self,
+        mut should_continue: impl FnMut() -> bool,
+    ) -> bool {
+        let mut dispatched = false;
+        for id in self.pending_frames() {
+            if !should_continue() {
+                break;
+            }
+            if let Some(window) = self.window_by_id(id) {
+                dispatched |= window.simulate_scheduled_frame();
+            }
+        }
+        dispatched
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn run_until_parked(&self) {
+        let executor = self.foreground_executor.background_executor();
+        executor.run_until_parked();
+        if self.dispatch_pending_frames(|| true) {
+            executor.run_until_parked();
+        }
     }
 
     #[cfg(feature = "bench-support")]

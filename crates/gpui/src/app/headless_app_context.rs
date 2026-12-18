@@ -12,8 +12,11 @@ use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, test_context::start_test_app},
+    WindowHandle, WindowOptions,
+    app::{
+        GpuiBorrow,
+        test_context::{start_test_app, test_window_options},
+    },
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -113,18 +116,17 @@ impl HeadlessAppContext {
         let mut cx = self.app.borrow_mut();
         cx.open_window_sync(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
                 show: false,
-                ..Default::default()
+                ..test_window_options(bounds)
             },
             build_root,
         )
     }
 
-    /// Runs all pending tasks until parked.
+    /// Drain ready tasks and deliver one display tick without advancing time.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.platform.run_until_parked();
     }
 
     /// Simulates the window moving to a display with a different scale factor.
@@ -160,7 +162,7 @@ impl HeadlessAppContext {
         f(&mut app)
     }
 
-    /// Updates a window and calls draw to render.
+    /// Updates a window. Call [`Self::run_until_parked`] to deliver a scheduled frame.
     pub fn update_window<R>(
         &mut self,
         window: AnyWindowHandle,
@@ -175,6 +177,9 @@ impl HeadlessAppContext {
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
+        if let Some(window) = self.platform.window(window) {
+            window.simulate_scheduled_frame();
+        }
         let mut app = self.app.borrow_mut();
         app.update_window(window, |_, window, _| window.render_to_image())?
     }

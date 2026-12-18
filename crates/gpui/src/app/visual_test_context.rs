@@ -374,7 +374,12 @@ impl VisualTestAppContext {
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
-        self.update_window(window, |_, window, _cx| window.render_to_image())?
+        self.update_window(window, |_, window, cx| {
+            if window.invalidator.is_dirty() {
+                window.draw(cx).clear(cx);
+            }
+            window.render_to_image()
+        })?
     }
 
     /// Waits for animations to complete by waiting a couple of frames.

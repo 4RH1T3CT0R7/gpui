@@ -6,7 +6,6 @@ use crate::{
     MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
     SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
     TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
-    app::GpuiMode,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -25,8 +24,18 @@ pub(super) fn start_test_app(
         .with_http_client(http_client::FakeHttpClient::with_404_response())
         .with_quit_mode(crate::QuitMode::Explicit);
     let text_system = application.text_system();
-    let handle = application.run_embedded(|cx| cx.mode = GpuiMode::test());
+    let handle = application.run_embedded(|_| {});
     (handle.app, text_system)
+}
+
+/// Simulated windows start inactive, but successive test frames need not be
+/// separated by any clock time. Explicit window options still control pacing.
+pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        inactive_frame_interval: None,
+        ..Default::default()
+    }
 }
 
 /// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
@@ -199,7 +208,7 @@ impl TestAppContext {
 
     /// Skip all drawing operations for the duration of this test.
     pub fn skip_drawing(&mut self) {
-        self.app.borrow_mut().mode = GpuiMode::Test { skip_drawing: true };
+        self.app.borrow_mut().skip_drawing = true;
     }
 
     /// Create a single TestAppContext, for non-multi-client tests
@@ -291,13 +300,9 @@ impl TestAppContext {
 
         // Some tests rely on the window size matching the bounds of the test display
         let bounds = Bounds::maximized(None, &cx);
-        cx.open_window_sync(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| build_window(window, cx)),
-        )
+        cx.open_window_sync(test_window_options(bounds), |window, cx| {
+            cx.new(|cx| build_window(window, cx))
+        })
         .unwrap()
     }
 
@@ -316,13 +321,10 @@ impl TestAppContext {
     {
         let mut cx = self.app.borrow_mut();
         cx.open_window_sync(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: window_size,
-                })),
-                ..Default::default()
-            },
+            test_window_options(Bounds {
+                origin: Point::default(),
+                size: window_size,
+            }),
             |window, cx| cx.new(|cx| build_window(window, cx)),
         )
         .unwrap()
@@ -330,18 +332,7 @@ impl TestAppContext {
 
     /// Adds a new window with no content.
     pub fn add_empty_window(&mut self) -> &mut VisualTestContext {
-        let mut cx = self.app.borrow_mut();
-        let bounds = Bounds::maximized(None, &cx);
-        let window = cx
-            .open_window_sync(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|_| Empty),
-            )
-            .unwrap();
-        drop(cx);
+        let window = self.add_window(|_, _| Empty);
         let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
         cx.run_until_parked();
         cx
@@ -358,18 +349,7 @@ impl TestAppContext {
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
-        let mut cx = self.app.borrow_mut();
-        let bounds = Bounds::maximized(None, &cx);
-        let window = cx
-            .open_window_sync(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| build_root_view(window, cx)),
-            )
-            .unwrap();
-        drop(cx);
+        let window = self.add_window(build_root_view);
         let view = window.root(self).unwrap();
         let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
         cx.run_until_parked();
@@ -617,9 +597,11 @@ impl TestAppContext {
         }
     }
 
-    /// Wait until there are no more pending tasks.
+    /// Drain ready tasks, deliver one scheduled frame per window, then drain
+    /// tasks started by those frames. Follow-up frames wait for the next call.
+    /// Use `cx.executor().run_until_parked()` to drain tasks without a display tick.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.test_platform.run_until_parked();
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
@@ -633,7 +615,7 @@ impl TestAppContext {
             })
             .unwrap();
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
@@ -648,7 +630,7 @@ impl TestAppContext {
             self.dispatch_keystroke(window, keystroke);
         }
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// simulate_input takes a string of text to type.
@@ -665,7 +647,7 @@ impl TestAppContext {
             self.dispatch_keystroke(window, keystroke);
         }
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// dispatches a single Keystroke (see also `simulate_keystrokes` and `simulate_input`)
@@ -900,9 +882,9 @@ impl VisualTestContext {
         }
     }
 
-    /// Wait until there are no more pending tasks.
+    /// Drain ready tasks and deliver one display tick, as in [`TestAppContext::run_until_parked`].
     pub fn run_until_parked(&self) {
-        self.cx.background_executor.run_until_parked();
+        self.cx.run_until_parked();
     }
 
     /// Dispatch the action to the currently focused node.
@@ -1058,10 +1040,11 @@ impl VisualTestContext {
     pub fn simulate_accessibility_activation(&mut self) {
         self.test_window(self.window)
             .simulate_accessibility_activation();
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
-    /// Draw an element to the window. Useful for simulating events or actions
+    /// Deliver pending window work before painting the element so it remains
+    /// the hit-test target for the next simulated event.
     pub fn draw<E>(
         &mut self,
         origin: Point<Pixels>,
@@ -1071,15 +1054,17 @@ impl VisualTestContext {
     where
         E: Element,
     {
+        self.test_window(self.window).simulate_scheduled_frame();
         self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
     /// Simulate an event from the platform, e.g. a ScrollEvent
     /// Make sure you've called [VisualTestContext::draw] first!
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
+        self.test_window(self.window).simulate_scheduled_frame();
         self.test_window(self.window)
             .simulate_input(event.to_platform_input());
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
     /// Simulates the user blurring the window.
@@ -1087,7 +1072,7 @@ impl VisualTestContext {
         if Some(self.window) == self.test_platform.active_window() {
             self.test_platform.set_active_window(None)
         }
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
     /// Simulates the user closing the window.
