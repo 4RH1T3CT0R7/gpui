@@ -104,6 +104,8 @@ pub(crate) struct LinuxCommon {
     power_mode: PowerMode,
     #[cfg(any(feature = "wayland", feature = "x11"))]
     power_mode_listener: Option<Task<()>>,
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    memory_listener: Option<Task<()>>,
     /// Runs after each foreground runnable registered by [`LinuxCommon::register_sources`].
     ///
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
@@ -151,6 +153,8 @@ impl LinuxCommon {
             power_mode: PowerMode::Unknown,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             power_mode_listener: None,
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            memory_listener: None,
             after_runnable: None,
         };
 
@@ -582,6 +586,44 @@ impl Platform for LinuxPlatform {
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.keyboard_layout_change = Some(callback));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn on_memory_warning(&self, mut callback: Box<dyn FnMut()>) {
+        use futures::StreamExt as _;
+
+        let executor = self.foreground_executor();
+        let (sender, mut warnings) = futures::channel::mpsc::unbounded();
+        let listener = executor.background_executor().spawn(async move {
+            let result: anyhow::Result<()> = async {
+                let connection = ashpd::zbus::Connection::session().await?;
+                let proxy = ashpd::zbus::Proxy::new(
+                    &connection,
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.MemoryMonitor",
+                )
+                .await?;
+                let mut events = proxy.receive_signal("LowMemoryWarning").await?;
+                while events.next().await.is_some() {
+                    if sender.unbounded_send(()).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                log::debug!("failed to monitor memory pressure: {error:#}");
+            }
+        });
+        let task = executor.spawn(async move {
+            let _listener = listener;
+            while warnings.next().await.is_some() {
+                callback();
+            }
+        });
+        self.with_common(|common| common.memory_listener = Some(task));
     }
 
     fn power_mode(&self) -> PowerMode {
