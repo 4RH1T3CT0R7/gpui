@@ -7,8 +7,12 @@ use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
 use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
 use ctor::ctor;
-use dispatch2::DispatchQueue;
-use futures::channel::oneshot;
+use dispatch2::{
+    _dispatch_source_type_memorypressure, DispatchObject as _, DispatchQueue, DispatchRetained,
+    DispatchSource, dispatch_source_memorypressure_flags_t as Pressure,
+};
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot};
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
     ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu,
@@ -163,6 +167,17 @@ unsafe fn build_classes() {
 
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
 
+struct MemoryPressureObserver {
+    source: DispatchRetained<DispatchSource>,
+    _task: Task<()>,
+}
+
+impl Drop for MemoryPressureObserver {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+
 /// Per-surface action table for AppKit menu items.
 ///
 /// AppKit identifies a fired or validated `NSMenuItem` only by its integer tag.
@@ -238,6 +253,7 @@ pub(crate) struct MacPlatformState {
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     thermal_observer: Option<ProcessInfoObserver>,
+    memory_observer: Option<MemoryPressureObserver>,
     power_mode_observer: Option<ProcessInfoObserver>,
     on_displays_changed: Option<Box<dyn FnMut()>>,
     on_system_sleep: Option<Box<dyn FnMut()>>,
@@ -312,6 +328,7 @@ impl MacPlatform {
             dock_menu: None,
             on_keyboard_layout_change: None,
             thermal_observer: None,
+            memory_observer: None,
             power_mode_observer: None,
             on_displays_changed: None,
             on_system_sleep: None,
@@ -1111,6 +1128,37 @@ impl Platform for MacPlatform {
 
     fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
         self.0.lock().validate_menu_command = Some(callback);
+    }
+
+    fn on_memory_warning(&self, mut callback: Box<dyn FnMut()>) {
+        let (sender, mut warnings) = mpsc::unbounded();
+        let handler = RcBlock::new(move || {
+            sender.unbounded_send(()).ok();
+        });
+        let mask =
+            Pressure::DISPATCH_MEMORYPRESSURE_WARN.0 | Pressure::DISPATCH_MEMORYPRESSURE_CRITICAL.0;
+        // SAFETY: Memory pressure sources take no handle and only pressure flags.
+        // Dispatch copies the block, which owns its sender, before activation.
+        let source = unsafe {
+            let source = DispatchSource::new(
+                (&raw const _dispatch_source_type_memorypressure).cast_mut(),
+                0,
+                mask as usize,
+                Some(DispatchQueue::main()),
+            );
+            source.set_event_handler_with_block(RcBlock::as_ptr(&handler));
+            source.activate();
+            source
+        };
+        let task = self.foreground_executor().spawn(async move {
+            while warnings.next().await.is_some() {
+                callback();
+            }
+        });
+        self.0.lock().memory_observer = Some(MemoryPressureObserver {
+            source,
+            _task: task,
+        });
     }
 
     fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
