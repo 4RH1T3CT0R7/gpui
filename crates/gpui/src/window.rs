@@ -13491,6 +13491,37 @@ mod tests {
             );
         }
     }
+
+    #[gpui::test]
+    fn identity_only_custom_view_keeps_entity_subscription(cx: &mut TestAppContext) {
+        struct IdentityOnlyView(crate::EntityId, Rc<Cell<usize>>);
+        impl crate::View for IdentityOnlyView {
+            fn entity_id(&self) -> Option<crate::EntityId> {
+                Some(self.0)
+            }
+            fn render(self, _: &mut Window, _: &mut crate::App) -> impl IntoElement {
+                self.1.set(self.1.get() + 1);
+                div().size(px(10.))
+            }
+        }
+
+        let entity = cx.new(|_| 1usize);
+        let renders = Rc::new(Cell::new(0));
+        let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
+            let (id, renders) = (entity.entity_id(), renders.clone());
+            FnView(Box::new(move |_, _| {
+                crate::ViewElement::new(IdentityOnlyView(id, renders.clone())).into_any_element()
+            }))
+        });
+        cx.run_until_parked();
+        let before = renders.get();
+        entity.update(cx, |v, cx| {
+            *v = 2;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(renders.get() > before);
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
