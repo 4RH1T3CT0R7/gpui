@@ -92,7 +92,9 @@ impl AccessedEntities {
             return;
         }
         if let Some(scope) = self.scopes.last() {
-            if scope.ignored_view != Some(entity_id) {
+            if scope.ignored_view != Some(entity_id)
+                && self.scope_scratch[scope.scratch_start..].last() != Some(&entity_id)
+            {
                 self.scope_scratch.push(entity_id);
             }
         } else {
@@ -1357,20 +1359,23 @@ mod test {
         assert!(prev.is_none());
 
         entity_map.read(&first);
-        // Outer scope ignores `first`, records external read `third`.
+        // Outer scope ignores `first`, deduplicates consecutive `third` reads.
         entity_map.push_access_scope(Some(first.entity_id()));
         entity_map.read(&first);
         entity_map.read(&third);
-        // Inner scope ignores `second`, records `first`; does not bubble into outer.
+        entity_map.read(&third);
+        // Inner scope ignores `second`, still records `third` even though it is
+        // the parent scope's last entry, and does not bubble into outer.
         entity_map.push_access_scope(Some(second.entity_id()));
         entity_map.read(&second);
+        entity_map.read(&third);
         entity_map.read(&first);
         let mut inner = Vec::new();
         entity_map.pop_access_scope(|ids| inner.extend_from_slice(ids));
         let mut outer = Vec::new();
         entity_map.pop_access_scope(|ids| outer.extend_from_slice(ids));
 
-        assert_eq!(inner, vec![first.entity_id()]);
+        assert_eq!(inner, vec![third.entity_id(), first.entity_id()]);
         assert_eq!(outer, vec![third.entity_id()]);
 
         // Nested frame isolates its own accesses and filters entities dropped
