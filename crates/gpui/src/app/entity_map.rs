@@ -305,6 +305,9 @@ impl EntityMap {
 
     /// Ends the innermost scope and passes any external entity reads recorded
     /// directly inside it (not nested child scopes) to `on_entities`.
+    ///
+    /// `on_entities` runs while `accessed_entities` is mutably borrowed and
+    /// must not read or lease entities.
     #[inline]
     pub(super) fn pop_access_scope(&mut self, on_entities: impl FnOnce(&[EntityId])) {
         let mut accessed = self.accessed_entities.borrow_mut();

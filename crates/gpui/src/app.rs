@@ -2631,7 +2631,6 @@ impl App {
             self.current_window_by_entity
                 .entry(entity.entity_id())
                 .or_insert(id);
-            self.last_drawn_window = None;
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {

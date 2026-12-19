@@ -143,7 +143,6 @@ pub(crate) struct FrameRecordsCheckpoint {
     tooltip_requests: usize,
     deferred_draws: usize,
     native_view_hitboxes: usize,
-    external_entities: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
     touched_states_in_tx: usize,
@@ -425,9 +424,15 @@ impl FrameRecords {
             return;
         }
         let entry = Self::sparse_entry(&mut self.external_entities, self.current);
-        for &entity_id in entities {
-            if !entry.contains(&entity_id) {
-                entry.push(entity_id);
+        if entry.len() + entities.len() > 16 {
+            entry.extend_from_slice(entities);
+            entry.sort_unstable();
+            entry.dedup();
+        } else {
+            for &entity_id in entities {
+                if !entry.contains(&entity_id) {
+                    entry.push(entity_id);
+                }
             }
         }
     }
@@ -869,7 +874,6 @@ impl FrameRecords {
                 .native_view_hitboxes
                 .get(record_id)
                 .map_or(0, |v| v.len()),
-            external_entities: self.external_entities.get(record_id).map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -925,12 +929,6 @@ impl FrameRecords {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
                 self.native_view_hitboxes.remove(record_id);
-            }
-        }
-        if let Some(entities) = self.external_entities.get_mut(record_id) {
-            entities.truncate(checkpoint.external_entities);
-            if entities.is_empty() {
-                self.external_entities.remove(record_id);
             }
         }
 

@@ -13387,6 +13387,10 @@ mod tests {
             })
             .unwrap();
         let created_id = created_in_a.borrow().as_ref().unwrap().entity_id();
+        assert_eq!(
+            cx.update(|cx| cx.with_window(created_id, |window, _| window.handle)),
+            Some(window_b.into())
+        );
         cx.update_window(window_b.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(
@@ -13426,17 +13430,24 @@ mod tests {
 
     #[gpui::test]
     fn deferred_from_measured_view_keeps_entity_subscription(cx: &mut TestAppContext) {
-        struct MeasuredView(Entity<usize>);
+        struct MeasuredView(Entity<usize>, bool);
         impl crate::View for MeasuredView {
             fn entity_id(&self) -> Option<crate::EntityId> {
                 Some(self.0.entity_id())
             }
             fn render(self, window: &mut Window, cx: &mut crate::App) -> impl IntoElement {
-                let entity = self.0;
+                let (prepaint_entity, paint_entity, read_in_paint) =
+                    (self.0.clone(), self.0, self.1);
                 let mut el = crate::canvas(
-                    |_, _, _| {},
+                    move |_, _, cx| {
+                        if !read_in_paint {
+                            let _ = *prepaint_entity.read(cx);
+                        }
+                    },
                     move |_, _, _, cx| {
-                        let _ = *entity.read(cx);
+                        if read_in_paint {
+                            let _ = *paint_entity.read(cx);
+                        }
                     },
                 )
                 .into_any_element();
@@ -13446,33 +13457,39 @@ mod tests {
             }
         }
 
-        let entity = cx.new(|_| 1usize);
-        let renders = Rc::new(Cell::new(0));
-        let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
-            let (entity, renders) = (entity.clone(), renders.clone());
-            FnView(Box::new(move |_, _| {
-                renders.set(renders.get() + 1);
-                let entity = entity.clone();
-                crate::canvas(
-                    move |bounds, window, cx| {
-                        let mut el =
-                            crate::ViewElement::new(MeasuredView(entity)).into_any_element();
-                        el.layout_as_root(bounds.size.into(), window, cx);
-                    },
-                    |_, _, _, _| {},
-                )
-                .size_full()
-                .into_any_element()
-            }))
-        });
-        cx.run_until_parked();
-        let before = renders.get();
-        entity.update(cx, |v, cx| {
-            *v = 2;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(renders.get() > before);
+        for read_in_paint in [false, true] {
+            let entity = cx.new(|_| 1usize);
+            let renders = Rc::new(Cell::new(0));
+            let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
+                let (entity, renders) = (entity.clone(), renders.clone());
+                FnView(Box::new(move |_, _| {
+                    renders.set(renders.get() + 1);
+                    let entity = entity.clone();
+                    crate::canvas(
+                        move |bounds, window, cx| {
+                            let mut el =
+                                crate::ViewElement::new(MeasuredView(entity, read_in_paint))
+                                    .into_any_element();
+                            el.layout_as_root(bounds.size.into(), window, cx);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                    .into_any_element()
+                }))
+            });
+            cx.run_until_parked();
+            let before = renders.get();
+            entity.update(cx, |v, cx| {
+                *v = 2;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                renders.get() > before,
+                "deferred read_in_paint={read_in_paint} must keep entity subscription"
+            );
+        }
     }
 }
 
