@@ -316,7 +316,20 @@ impl EntityMap {
             return;
         };
         if accessed.scope_scratch.len() > scope.scratch_start {
-            on_entities(&accessed.scope_scratch[scope.scratch_start..]);
+            let mut end = accessed.scope_scratch.len();
+            if end - scope.scratch_start > 16 {
+                let slice = &mut accessed.scope_scratch[scope.scratch_start..end];
+                slice.sort_unstable();
+                let mut write = 1;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                end = scope.scratch_start + write;
+            }
+            on_entities(&accessed.scope_scratch[scope.scratch_start..end]);
             accessed.scope_scratch.truncate(scope.scratch_start);
         }
     }
@@ -336,13 +349,13 @@ impl EntityMap {
         self.accessed_entities.borrow_mut().frame = entities;
     }
 
-    pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
+    pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Option<Box<dyn Any>>)> {
         let ref_counts = &mut *self.ref_counts.write();
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
         let mut accessed_entities = self.accessed_entities.borrow_mut();
 
         dropped_entity_ids
-            .filter_map(|entity_id| {
+            .map(|entity_id| {
                 let count = ref_counts.counts.remove(entity_id).unwrap();
                 debug_assert_eq!(
                     count.load(SeqCst),
@@ -354,7 +367,7 @@ impl EntityMap {
                 }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
-                Some((entity_id, self.entities.remove(entity_id)?))
+                (entity_id, self.entities.remove(entity_id))
             })
             .collect()
     }
@@ -1422,6 +1435,18 @@ mod test {
         );
         drop(outer_guard);
 
+        // Alternating repeated reads are deduplicated in-place before handoff.
+        let dedup_guard = entity_map.begin_accessed_frame();
+        entity_map.push_access_scope(None);
+        for _ in 0..16 {
+            entity_map.read(&first);
+            entity_map.read(&third);
+        }
+        let mut deduped = Vec::new();
+        entity_map.pop_access_scope(|ids| deduped.extend_from_slice(ids));
+        assert_eq!(deduped.len(), 2);
+        drop(dedup_guard);
+
         // Unwinding out of an active frame with an open scope resets tracking.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = entity_map.begin_accessed_frame();
@@ -1430,6 +1455,8 @@ mod test {
             panic!("simulated draw panic");
         }));
         assert!(panicked.is_err());
+        assert!(!entity_map.accessed_entities.borrow().active);
+        assert!(entity_map.accessed_entities.borrow().scopes.is_empty());
         entity_map.read(&first);
         assert!(entity_map.take_accessed().is_empty());
 
@@ -1459,7 +1486,7 @@ mod test {
         assert_eq!(
             dropped
                 .into_iter()
-                .map(|(_, entity)| entity.downcast::<TestEntity>().unwrap().i)
+                .map(|(_, entity)| entity.unwrap().downcast::<TestEntity>().unwrap().i)
                 .collect::<Vec<i32>>(),
             vec![1, 2],
         );
@@ -1484,7 +1511,7 @@ mod test {
         assert_eq!(
             dropped
                 .into_iter()
-                .map(|(_, entity)| entity.downcast::<TestEntity>().unwrap().i)
+                .map(|(_, entity)| entity.unwrap().downcast::<TestEntity>().unwrap().i)
                 .collect::<Vec<i32>>(),
             vec![1],
         );

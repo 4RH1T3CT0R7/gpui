@@ -2542,13 +2542,16 @@ impl App {
                 break;
             }
 
-            for (entity_id, mut entity) in dropped {
+            for (entity_id, entity) in dropped {
                 self.observers.remove(&entity_id);
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
-                for release_callback in self.release_listeners.remove(&entity_id) {
-                    release_callback(entity.as_mut(), self);
+                let release_callbacks = self.release_listeners.remove(&entity_id);
+                if let Some(mut entity) = entity {
+                    for release_callback in release_callbacks {
+                        release_callback(entity.as_mut(), self);
+                    }
                 }
             }
         }
@@ -2628,9 +2631,14 @@ impl App {
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
         if let Some(id) = window {
-            self.current_window_by_entity
-                .entry(entity.entity_id())
-                .or_insert(id);
+            let entity_id = entity.entity_id();
+            let has_drawn = self
+                .window_invalidators_by_entity
+                .get(&entity_id)
+                .is_some_and(|windows| !windows.is_empty());
+            if !has_drawn {
+                self.current_window_by_entity.insert(entity_id, id);
+            }
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {

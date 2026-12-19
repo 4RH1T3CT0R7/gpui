@@ -897,7 +897,7 @@ pub(crate) struct FrameOracleSnapshot {
 /// Snapshot of prepaint progress for [`Window::transact`] rollback.
 struct PrepaintCheckpoint {
     records: FrameRecordsCheckpoint,
-    dispatch_updates: usize,
+    dispatch: crate::key_dispatch::DispatchTreeCheckpoint,
     active_deferred_draws: usize,
     focus: Option<FocusId>,
     line_layout_index: LineLayoutIndex,
@@ -908,7 +908,7 @@ impl PrepaintCheckpoint {
     fn begin(window: &mut Window) -> Self {
         Self {
             records: window.rendered_frame.records.checkpoint(),
-            dispatch_updates: window.rendered_frame.dispatch_tree.pending_updates_len(),
+            dispatch: window.rendered_frame.dispatch_tree.checkpoint(),
             active_deferred_draws: window.rendered_frame.active_deferred_draws.len(),
             focus: window.rendered_frame.focus,
             line_layout_index: window.text_system.layout_index(),
@@ -922,7 +922,7 @@ impl PrepaintCheckpoint {
     fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
         let Self {
             records,
-            dispatch_updates,
+            dispatch,
             active_deferred_draws,
             focus,
             line_layout_index,
@@ -943,7 +943,7 @@ impl PrepaintCheckpoint {
         window
             .rendered_frame
             .dispatch_tree
-            .truncate_pending_updates(dispatch_updates);
+            .rollback_checkpoint(dispatch);
         window
             .rendered_frame
             .dispatch_tree
@@ -13506,13 +13506,22 @@ mod tests {
         }
 
         let entity = cx.new(|_| 1usize);
+        let reserved = cx.update(|cx| cx.reserve_entity::<usize>());
+        let reserved_id = reserved.entity_id();
+        let mount_id = Rc::new(Cell::new(Some(entity.entity_id())));
         let renders = Rc::new(Cell::new(0));
-        let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
-            let (id, renders) = (entity.entity_id(), renders.clone());
-            FnView(Box::new(move |_, _| {
-                crate::ViewElement::new(IdentityOnlyView(id, renders.clone())).into_any_element()
-            }))
-        });
+        let window =
+            cx.open_window(size(px(100.), px(100.)), |_, _| {
+                let (mount_id, renders) = (mount_id.clone(), renders.clone());
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .size_full()
+                        .children(mount_id.get().map(|id| {
+                            crate::ViewElement::new(IdentityOnlyView(id, renders.clone()))
+                        }))
+                        .into_any_element()
+                }))
+            });
         cx.run_until_parked();
         let before = renders.get();
         entity.update(cx, |v, cx| {
@@ -13521,6 +13530,97 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(renders.get() > before);
+
+        // Mounting an abandoned reservation and dropping it without inserting
+        // must still clean up `current_window_by_entity`.
+        mount_id.set(Some(reserved_id));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.with_window(reserved_id, |w, _| w.handle)),
+            Some(window.into())
+        );
+        mount_id.set(None);
+        drop(reserved);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.with_window(reserved_id, |w, _| w.handle)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn transact_rollback_restores_dispatch_view_registration(cx: &mut TestAppContext) {
+        let leaf_renders = Rc::new(Cell::new(0));
+        let leaf = cx.update(|cx| {
+            let renders = leaf_renders.clone();
+            fn_view(cx, move |_, _| {
+                renders.set(renders.get() + 1);
+                div().size_full().into_any_element()
+            })
+        });
+        let leaf_id = leaf.entity_id();
+        let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
+            let leaf = leaf.clone();
+            FnView(Box::new(move |_, _| {
+                let leaf = leaf.clone();
+                crate::canvas(
+                    move |bounds, window, cx| {
+                        let _ = window.transact::<(), ()>(|window| {
+                            window.set_view_id(leaf_id);
+                            Err(())
+                        });
+                        let mut el = cached_box(&leaf, 50.);
+                        el.layout_as_root(bounds.size.into(), window, cx);
+                        el.prepaint_at(bounds.origin, window, cx);
+                        el
+                    },
+                    |_, mut el, window, cx| el.paint(window, cx),
+                )
+                .size_full()
+                .into_any_element()
+            }))
+        });
+        cx.run_until_parked();
+        assert_eq!(leaf_renders.get(), 1);
+        leaf.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(leaf_renders.get(), 2);
+    }
+
+    #[gpui::test]
+    fn entity_created_effect_overrides_provisional_ensure_window(cx: &mut TestAppContext) {
+        let window_a = cx.add_window(|_, _| EmptyView);
+        let window_b = cx.add_window(|_, _| EmptyView);
+        let ran_in: Rc<Cell<Option<AnyWindowHandle>>> = Rc::default();
+        let entity_slot: Rc<RefCell<Option<Entity<usize>>>> = Rc::default();
+
+        let slot = entity_slot.clone();
+        window_a
+            .update(cx, |_, _, cx| {
+                let entity = cx.new(|_| 1usize);
+                *slot.borrow_mut() = Some(entity.clone());
+                // Provisional `ensure_window` seed in window_b before effects flush.
+                cx.update_window(window_b.into(), |_, window_b, cx| {
+                    entity.update(cx, |_, cx| cx.defer_in(window_b, |_, _, _| {}));
+                })
+                .unwrap();
+            })
+            .unwrap();
+        let entity = entity_slot.borrow().as_ref().unwrap().clone();
+        let ran_in_clone = ran_in.clone();
+        window_a
+            .update(cx, |_, window_a, cx| {
+                entity.update(cx, |_, cx| {
+                    cx.defer_in(window_a, move |_, window, _| {
+                        ran_in_clone.set(Some(window.handle));
+                    });
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(ran_in.get(), Some(window_a.into()));
     }
 }
 
