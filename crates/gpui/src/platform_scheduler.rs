@@ -339,6 +339,27 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_shutdown_destroys_parked_work_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let parked = dedicated.spawn(async move {
+            let _guard = std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            });
+            std::future::pending::<()>().await;
+        });
+        let worker =
+            futures::executor::block_on(dedicated.spawn(async { std::thread::current().id() }));
+        drop(dedicated);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+        assert_eq!(futures::executor::block_on(parked.fallible()), None);
+    }
+
+    #[test]
     fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
         let background = background_executor(ThreadPriority::Normal);
         let dedicated = background.dedicated().executor();

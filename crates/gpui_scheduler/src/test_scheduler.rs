@@ -673,7 +673,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        self.enqueue_local(session_id, crate::SessionRunnable::Independent(runnable));
+        self.enqueue_local(session_id, crate::SessionRunnable::independent(runnable));
     }
 
     fn schedule_background_with_priority(
@@ -693,7 +693,7 @@ impl Scheduler for TestScheduler {
             ScheduledRunnable {
                 session_id: None,
                 priority,
-                runnable: crate::SessionRunnable::Independent(runnable),
+                runnable: crate::SessionRunnable::independent(runnable),
             },
         );
         state.unparked = true;

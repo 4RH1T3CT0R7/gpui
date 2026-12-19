@@ -4,13 +4,17 @@ use crate::{
 };
 use async_task::Runnable;
 use std::{
+    collections::HashMap,
     future::Future,
     marker::PhantomData,
     mem::ManuallyDrop,
     panic::Location,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll, Waker},
     thread::{self, ThreadId},
     time::Duration,
@@ -513,39 +517,53 @@ impl BackgroundExecutor {
 /// Use this when tasks rely on thread-local state being coherent across
 /// spawns, or when the per-thread setup cost of the work is high enough that
 /// it should be paid once. Creating the session costs a thread (on the web, a
-/// worker — expensive); each spawn afterwards is just a channel send.
+/// worker — expensive); later spawns share its queue.
 ///
-/// Dropping the handle cancels queued submissions and prevents parked tasks
-/// from being polled again. A poll already in progress may finish.
+/// Dropping the handle schedules cleanup of parked tasks and cancels queued
+/// submissions. A poll already in progress may finish.
 pub struct DedicatedExecutor {
-    lifetime: Arc<()>,
+    session: Arc<Session>,
     dispatch: Arc<SessionDispatch>,
 }
 
 type SessionDispatch = dyn Fn(SessionRunnable) + Send + Sync;
 
-/// Local tasks keep the session alive through their scheduling closure.
-/// Submissions through the reusable handle instead expire with that handle.
-pub(crate) enum SessionRunnable {
-    Independent(Runnable<RunnableMeta>),
-    Submitted {
-        owner: Weak<()>,
-        runnable: Runnable<RunnableMeta>,
-    },
+#[derive(Default)]
+struct Session {
+    next_id: AtomicU64,
+    /// Registration and removal can race across the browser main thread and
+    /// its worker. Neither operation may park or wake a task under the lock.
+    submissions: spin::Mutex<HashMap<u64, Waker>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for (_, waker) in self.submissions.get_mut().drain() {
+            waker.wake();
+        }
+    }
+}
+
+/// One queue entry. The destination must call [`Self::run`] on its session thread.
+pub struct SessionRunnable {
+    owner: Option<Weak<Session>>,
+    runnable: Runnable<RunnableMeta>,
 }
 
 impl SessionRunnable {
-    pub(crate) fn run(self) {
-        let runnable = match self {
-            Self::Independent(runnable) => runnable,
-            Self::Submitted { owner, runnable } => {
-                if owner.strong_count() == 0 {
-                    return;
-                }
-                runnable
-            }
-        };
-        runnable.run();
+    pub(crate) fn independent(runnable: Runnable<RunnableMeta>) -> Self {
+        Self {
+            owner: None,
+            runnable,
+        }
+    }
+
+    /// Polls live work or destroys a cancelled submission without polling it.
+    pub fn run(self) {
+        if self.owner.is_some_and(|owner| owner.strong_count() == 0) {
+            return;
+        }
+        self.runnable.run();
     }
 }
 
@@ -558,11 +576,12 @@ impl DedicatedExecutor {
         executor.dedicated().executor()
     }
 
-    pub(crate) fn from_dispatch(
-        dispatch: impl Fn(SessionRunnable) + Send + Sync + 'static,
-    ) -> Self {
+    /// Builds a handle for a custom session queue. `dispatch` must enqueue the
+    /// entry, never run or drop it inline. The queue must continue draining
+    /// through shutdown until all copies of the dispatch closure are released.
+    pub fn from_dispatch(dispatch: impl Fn(SessionRunnable) + Send + Sync + 'static) -> Self {
         Self {
-            lifetime: Arc::new(()),
+            session: Arc::default(),
             dispatch: Arc::new(dispatch),
         }
     }
@@ -586,7 +605,7 @@ impl DedicatedExecutor {
             Box::new(move || {
                 let local =
                     LocalExecutor::new(session_id, thread_scheduler.clone(), move |runnable| {
-                        let _ = local_sender.send(SessionRunnable::Independent(runnable));
+                        let _ = local_sender.send(SessionRunnable::independent(runnable));
                     });
                 initialize(local);
                 while let Ok(runnable) = receiver.recv() {
@@ -603,28 +622,46 @@ impl DedicatedExecutor {
     ///
     /// The returned task has the usual semantics: dropping it cancels the
     /// future, `.await`ing it yields the output, `.detach()`ing it lets it
-    /// run to completion on its own.
+    /// run independently until the session closes. A panic propagates to
+    /// the task's awaiter instead of terminating the session thread.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        // A concurrent wake can temporarily hold the dispatcher alive after
-        // shutdown. Only the executor owns the right to poll queued work.
-        let owner = Arc::downgrade(&self.lifetime);
+        let owner = Arc::downgrade(&self.session);
+        let id = self.session.next_id.fetch_add(1, Ordering::Relaxed);
+        let session = owner.clone();
+        // Keep the queue alive through cancellation, but not through stale
+        // wakers or completed handles that retain the scheduling closure.
+        let lease = std::mem::DropGuard::new(self.dispatch.clone(), move |_| {
+            if let Some(session) = session.upgrade() {
+                let waker = session.submissions.lock().remove(&id);
+                drop(waker);
+            }
+        });
         let dispatch = Arc::downgrade(&self.dispatch);
         let schedule = move |runnable| {
-            if let Some(dispatch) = dispatch.upgrade() {
-                dispatch(SessionRunnable::Submitted {
-                    owner: owner.clone(),
-                    runnable,
-                });
-            }
+            let dispatch = dispatch
+                .upgrade()
+                .expect("a scheduled future holds its queue lease");
+            dispatch(SessionRunnable {
+                owner: Some(owner.clone()),
+                runnable,
+            });
         };
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
-            .spawn(move |_| future, schedule);
+            .propagate_panic(true)
+            .spawn(
+                move |_| async move {
+                    let _lease = lease;
+                    future.await
+                },
+                schedule,
+            );
+        self.session.submissions.lock().insert(id, runnable.waker());
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }

@@ -208,6 +208,89 @@ fn dedicated_executor_submits_each_task_directly_to_its_session() {
 }
 
 #[test]
+fn dedicated_shutdown_defers_cleanup_until_after_wake() {
+    struct Unregister {
+        lock: Arc<std::sync::Mutex<()>>,
+        result: std::sync::mpsc::Sender<bool>,
+    }
+
+    impl Drop for Unregister {
+        fn drop(&mut self) {
+            self.result.send(self.lock.try_lock().is_ok()).unwrap();
+        }
+    }
+
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    let (result, cleanup) = std::sync::mpsc::channel();
+    let unregister = Unregister {
+        lock: lock.clone(),
+        result,
+    };
+    let (wake, wait) = oneshot::channel::<()>();
+    dedicated
+        .spawn(async move {
+            let _unregister = unregister;
+            wait.await.unwrap();
+            panic!("resumed after session shutdown");
+        })
+        .detach();
+    scheduler.run();
+    drop(dedicated);
+    {
+        let _guard = lock.lock().unwrap();
+        wake.send(()).unwrap();
+    }
+    scheduler.run();
+    assert!(cleanup.try_recv().unwrap(), "cleanup ran inside wake");
+}
+
+#[test]
+fn dedicated_dispatch_lives_until_cleanup_not_until_the_last_waker() {
+    let (sender, queue) = flume::unbounded();
+    let dedicated = DedicatedExecutor::from_dispatch(move |entry| sender.send(entry).unwrap());
+    let (tx, rx) = oneshot::channel();
+    let mut tx = Some(tx);
+    let task = dedicated.spawn(future::poll_fn(move |cx| {
+        tx.take().unwrap().send(cx.waker().clone()).unwrap();
+        Poll::<()>::Pending
+    }));
+    queue.try_recv().unwrap().run();
+    let stale = rx.now_or_never().unwrap().unwrap();
+    drop(dedicated);
+    assert!(!queue.is_disconnected());
+    queue.try_recv().unwrap().run();
+    assert!(queue.is_disconnected());
+    stale.wake();
+    assert_eq!(task.fallible().now_or_never(), Some(None));
+}
+
+#[test]
+fn dedicated_shutdown_cleans_up_without_an_external_wake() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    let task = dedicated.spawn(future::pending::<()>());
+    scheduler.run();
+    drop(dedicated);
+    scheduler.run();
+    assert_eq!(task.fallible().now_or_never(), Some(None));
+}
+
+#[test]
+fn panicking_dedicated_submission_does_not_stop_session_cleanup() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    let failed = dedicated.spawn(async { panic!("failed submission") });
+    let next = dedicated.spawn(async { 42 });
+    scheduler.run();
+    assert_eq!(next.now_or_never(), Some(42));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failed.now_or_never())).is_err()
+    );
+}
+
+#[test]
 fn dropped_dedicated_executor_does_not_resume_parked_work() {
     let scheduler = Arc::new(TestScheduler::new(Default::default()));
     let dedicated = scheduler.background().dedicated().executor();
