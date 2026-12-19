@@ -13296,145 +13296,77 @@ mod tests {
     }
 
     #[gpui::test]
-    fn nested_cached_views_keep_external_entity_subscriptions(cx: &mut TestAppContext) {
-        struct Data(usize);
+    fn nested_cached_entity_tracking_and_window_recovery(cx: &mut TestAppContext) {
+        let data = cx.new(|_| 1usize);
+        let (inner_renders, outer_renders, root_renders) = (
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+        );
+        let show_outer = Rc::new(Cell::new(true));
 
-        struct Inner {
-            data: Entity<Data>,
-            renders: Rc<Cell<usize>>,
-        }
-
-        impl Render for Inner {
-            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                self.renders.set(self.renders.get() + 1);
-                let _ = self.data.read(cx).0;
-                div().size_full()
-            }
-        }
-
-        struct Outer {
-            inner: Entity<Inner>,
-            renders: Rc<Cell<usize>>,
-        }
-
-        impl Render for Outer {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                self.renders.set(self.renders.get() + 1);
-                div().size_full().child(
-                    self.inner
-                        .clone()
-                        .cached(crate::StyleRefinement::default().size(px(50.))),
-                )
-            }
-        }
-
-        struct Root {
-            outer: Option<Entity<Outer>>,
-            renders: Rc<Cell<usize>>,
-        }
-
-        impl Render for Root {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                self.renders.set(self.renders.get() + 1);
-                div().size_full().children(
-                    self.outer.clone().map(|outer| {
-                        outer.cached(crate::StyleRefinement::default().size(px(100.)))
-                    }),
-                )
-            }
-        }
-
-        let data = cx.new(|_| Data(1));
-        let inner_renders = Rc::new(Cell::new(0));
-        let outer_renders = Rc::new(Cell::new(0));
-        let root_renders = Rc::new(Cell::new(0));
-        let inner = cx.new(|_| Inner {
-            data: data.clone(),
-            renders: inner_renders.clone(),
+        let inner = cx.update(|cx| {
+            let (data, renders) = (data.clone(), inner_renders.clone());
+            fn_view(cx, move |_, cx| {
+                renders.set(renders.get() + 1);
+                let _ = *data.read(cx);
+                div().size_full().into_any_element()
+            })
         });
-        let outer = cx.new(|_| Outer {
-            inner,
-            renders: outer_renders.clone(),
+        let outer = cx.update(|cx| {
+            let renders = outer_renders.clone();
+            fn_view(cx, move |_, _| {
+                renders.set(renders.get() + 1);
+                div()
+                    .size_full()
+                    .child(cached_box(&inner, 50.))
+                    .into_any_element()
+            })
         });
-        let window = cx.open_window(size(px(200.), px(200.)), |_, _| Root {
-            outer: Some(outer),
-            renders: root_renders.clone(),
+        let window_a = cx.open_window(size(px(200.), px(200.)), |_, _| {
+            let (renders, show_outer) = (root_renders.clone(), show_outer.clone());
+            FnView(Box::new(move |_, _| {
+                renders.set(renders.get() + 1);
+                div()
+                    .size_full()
+                    .when(show_outer.get(), |this| {
+                        this.child(cached_box(&outer, 100.))
+                    })
+                    .into_any_element()
+            }))
         });
         cx.run_until_parked();
-        assert_eq!(outer_renders.get(), 1);
-        assert_eq!(inner_renders.get(), 1);
+        assert_eq!((outer_renders.get(), inner_renders.get()), (1, 1));
 
-        // Reuse `Outer` across frames without visiting `Inner`.
+        // Reuse `outer` across frames without visiting `inner`; notifying `data` must still wake `window_a`.
         for _ in 0..2 {
-            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            window_a.update(cx, |_, _, cx| cx.notify()).unwrap();
             cx.run_until_parked();
         }
-        assert_eq!(outer_renders.get(), 1);
-        assert_eq!(inner_renders.get(), 1);
-
-        // Notifying `data` must still wake the window even though `Inner` was
-        // skipped when `Outer` reused its record.
+        assert_eq!((outer_renders.get(), inner_renders.get()), (1, 1));
         let before = root_renders.get();
-        data.update(cx, |data, cx| {
-            data.0 = 2;
+        data.update(cx, |v, cx| {
+            *v = 2;
             cx.notify();
         });
         cx.run_until_parked();
         assert!(root_renders.get() > before);
 
-        // Unmounting `Outer` frees `Inner`'s record and unsubscribes `data`.
-        window
-            .update(cx, |root, _, cx| {
-                root.outer = None;
-                cx.notify();
-            })
-            .unwrap();
-        cx.run_until_parked();
-        let after_unmount = root_renders.get();
-        data.update(cx, |data, cx| {
-            data.0 = 3;
-            cx.notify();
+        // A second window taking over `current_window_by_entity` and closing must let `window_a`
+        // recover on redraw even when its tracked entity set is unchanged.
+        let window_b = cx.add_window(|_, _| {
+            let data = data.clone();
+            FnView(Box::new(move |_, cx| {
+                let _ = *data.read(cx);
+                div().size_full().into_any_element()
+            }))
         });
-        cx.run_until_parked();
-        assert_eq!(root_renders.get(), after_unmount);
-    }
-
-    #[gpui::test]
-    fn with_window_recovers_after_second_window_closes(cx: &mut TestAppContext) {
-        struct SharedData(usize);
-
-        struct ReaderRoot {
-            data: Entity<SharedData>,
-        }
-
-        impl Render for ReaderRoot {
-            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let _ = self.data.read(cx).0;
-                div().size_full()
-            }
-        }
-
-        let data = cx.new(|_| SharedData(1));
-        let window_a = cx.add_window(|_, _| ReaderRoot { data: data.clone() });
-        let window_b = cx.add_window(|_, _| ReaderRoot { data: data.clone() });
-
-        cx.update_window(window_a.into(), |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
         cx.update_window(window_b.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(
             cx.update(|cx| cx.with_window(data.entity_id(), |window, _| window.handle)),
             Some(window_b.into())
         );
-
         cx.update_window(window_b.into(), |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
@@ -13442,15 +13374,24 @@ mod tests {
             cx.update(|cx| cx.with_window(data.entity_id(), |window, _| window.handle)),
             None
         );
-
-        // Redrawing window_a with an unchanged tracked entity set must restore
-        // `current_window_by_entity` for `data`.
         cx.update_window(window_a.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(
             cx.update(|cx| cx.with_window(data.entity_id(), |window, _| window.handle)),
             Some(window_a.into())
         );
+
+        // Unmounting `outer` frees `inner`'s record and unsubscribes `data`.
+        show_outer.set(false);
+        window_a.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        let after_unmount = root_renders.get();
+        data.update(cx, |v, cx| {
+            *v = 3;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(root_renders.get(), after_unmount);
     }
 }
 
