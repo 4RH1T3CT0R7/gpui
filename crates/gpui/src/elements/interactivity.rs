@@ -4012,8 +4012,9 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, Div, GestureTuning, InputEvent, IntoElement,
-        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext,
+        TestBackgroundExecutorExt as _, TouchEvent, TouchId, TouchPhase, UniformListScrollHandle,
+        VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -5019,7 +5020,7 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -5167,7 +5168,7 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -5176,7 +5177,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.dispatcher.advance_clock(extra_delay);
+        test_app.background_executor().advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5193,7 +5194,7 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -5241,7 +5242,7 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -5252,7 +5253,7 @@ mod tests {
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -5309,7 +5310,7 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
@@ -5326,7 +5327,7 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
