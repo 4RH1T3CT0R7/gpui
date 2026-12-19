@@ -528,12 +528,21 @@ pub struct DedicatedExecutor {
 
 type SessionDispatch = dyn Fn(SessionRunnable) + Send + Sync;
 
+// Registration on the browser main thread can race with removal on a worker.
+// Only that configuration needs a lock that never parks.
+cfg_select! {
+    all(target_family = "wasm", feature = "wasm-threads") => {
+        use spin::Mutex as SubmissionMutex;
+    }
+    _ => {
+        use parking_lot::Mutex as SubmissionMutex;
+    }
+}
+
 #[derive(Default)]
 struct Session {
     next_id: AtomicU64,
-    /// Registration and removal can race across the browser main thread and
-    /// its worker. Neither operation may park or wake a task under the lock.
-    submissions: spin::Mutex<HashMap<u64, Waker>>,
+    submissions: SubmissionMutex<HashMap<u64, Waker>>,
 }
 
 impl Drop for Session {
