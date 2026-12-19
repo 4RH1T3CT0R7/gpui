@@ -1,7 +1,36 @@
 #![cfg(feature = "test-support")]
 
 use gpui::{AppAccessError, Empty, TestAppContext, WindowContext as _};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+#[gpui::test]
+fn scheduler_can_drive_an_independent_client_session(cx: &mut TestAppContext) {
+    let scheduler: Arc<gpui_scheduler::TestScheduler> = cx.scheduler().clone();
+    let client = scheduler.foreground();
+    let child = cx.new_app();
+    let peer = TestAppContext::builder()
+        .with_scheduler(scheduler.clone())
+        .build();
+    assert!(Arc::ptr_eq(&scheduler, child.scheduler()));
+    assert!(Arc::ptr_eq(&scheduler, peer.scheduler()));
+    assert_ne!(
+        peer.foreground_executor().as_ref().session_id(),
+        child.foreground_executor().as_ref().session_id()
+    );
+    assert_ne!(
+        client.session_id(),
+        child.foreground_executor().as_ref().session_id()
+    );
+    let ready = Rc::new(Cell::new(false));
+    let flag = ready.clone();
+    client.spawn(async move { flag.set(true) }).detach();
+    peer.run_until_parked();
+    assert!(ready.get());
+}
 
 #[test]
 fn text_is_literal_and_key_sequences_ignore_extra_whitespace() {

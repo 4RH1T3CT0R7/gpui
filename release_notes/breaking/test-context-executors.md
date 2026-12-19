@@ -11,7 +11,11 @@ to create another application on the same scheduler. Setting `with_seed`
 explicitly selects a new, independent scheduler.
 
 The hidden `TestDispatcher` wrapper has been removed. Replace
-`TestAppContext::build` and `build_with_text_system` with the builder.
+`cx.dispatcher.scheduler()` with `cx.scheduler()` to share the same
+`Arc<gpui_scheduler::TestScheduler>` with other test dependencies.
+Replace `TestAppContext::build` and `build_with_text_system` with the
+builder. Use `.with_scheduler(scheduler.clone())` to join an existing
+scheduler in a fresh foreground session.
 `run_test` and `run_test_once` pass `Arc<gpui_scheduler::TestScheduler>`
 directly. On `VisualTestAppContext`, use `cx.advance_clock(...)` and
 `cx.run_until_parked()` instead of `cx.platform().dispatcher()`.

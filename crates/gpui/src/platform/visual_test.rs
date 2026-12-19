@@ -40,8 +40,16 @@ impl VisualTestPlatform {
     ///
     /// The seed controls the test scheduler's execution order.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
-        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
+        Self::with_executor(
+            platform,
+            crate::test::new_scheduler(seed).foreground().into(),
+        )
+    }
 
+    pub(crate) fn with_executor(
+        platform: Rc<dyn Platform>,
+        foreground_executor: ForegroundExecutor,
+    ) -> Self {
         Self {
             foreground_executor,
             quit_callback: Default::default(),

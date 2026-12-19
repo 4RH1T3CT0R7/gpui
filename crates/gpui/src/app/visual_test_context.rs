@@ -44,13 +44,12 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        let platform = Rc::new(VisualTestPlatform::new(
-            platform,
-            crate::test::default_seed(),
-        ));
-
+        let scheduler = crate::test::new_scheduler(crate::test::default_seed());
+        let runtime = TestRuntime::start(scheduler, asset_source, |executor| {
+            Rc::new(VisualTestPlatform::with_executor(platform, executor))
+        });
         Self {
-            runtime: Rc::new(TestRuntime::start(platform, asset_source)),
+            runtime: Rc::new(runtime),
         }
     }
 

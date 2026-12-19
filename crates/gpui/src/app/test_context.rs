@@ -10,23 +10,31 @@ use crate::{
 };
 use anyhow::{anyhow, bail};
 use futures::StreamExt;
+use gpui_scheduler::TestScheduler;
 
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
 pub(super) struct TestRuntime<P> {
     pub(super) app: ApplicationHandle,
     pub(super) platform: Rc<P>,
+    scheduler: Arc<TestScheduler>,
     cleanup: RefCell<Option<Vec<Box<dyn FnOnce()>>>>,
 }
 
 impl<P: Platform + 'static> TestRuntime<P> {
-    pub(super) fn start(platform: Rc<P>, assets: Arc<dyn AssetSource>) -> Self {
+    pub(super) fn start(
+        scheduler: Arc<TestScheduler>,
+        assets: Arc<dyn AssetSource>,
+        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<P>,
+    ) -> Self {
+        let platform = build_platform(scheduler.foreground().into());
         let application = Application::with_platform(platform.clone())
             .with_shared_assets(assets)
             .with_http_client(http_client::FakeHttpClient::with_404_response())
             .with_quit_mode(crate::QuitMode::Explicit);
         Self {
             platform,
+            scheduler,
             app: application.run_embedded(|_| {}),
             cleanup: RefCell::new(Some(Vec::new())),
         }
@@ -84,7 +92,7 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 enum TestSchedule {
     Standalone(u64),
     Shared {
-        executor: ForegroundExecutor,
+        scheduler: Arc<TestScheduler>,
         fn_name: Option<&'static str>,
     },
 }
@@ -115,6 +123,16 @@ impl TestAppBuilder {
         self
     }
 
+    /// Runs the application in a fresh session on an existing scheduler.
+    /// This replaces any seed previously supplied to the builder.
+    pub fn with_scheduler(mut self, scheduler: Arc<TestScheduler>) -> Self {
+        self.schedule = TestSchedule::Shared {
+            scheduler,
+            fn_name: None,
+        };
+        self
+    }
+
     /// Supplies assets to the embedded application.
     pub fn with_assets(mut self, assets: Arc<dyn AssetSource>) -> Self {
         self.assets = assets;
@@ -138,16 +156,15 @@ impl TestAppBuilder {
 
     /// Starts the configured application in its own foreground session.
     pub fn build(self) -> TestAppContext {
-        let (executor, fn_name) = match self.schedule {
-            TestSchedule::Standalone(seed) => {
-                (crate::test::new_scheduler(seed).foreground().into(), None)
-            }
-            TestSchedule::Shared { executor, fn_name } => (executor, fn_name),
+        let (scheduler, fn_name) = match self.schedule {
+            TestSchedule::Standalone(seed) => (crate::test::new_scheduler(seed), None),
+            TestSchedule::Shared { scheduler, fn_name } => (scheduler, fn_name),
         };
-        let platform =
-            TestPlatform::with_resources(executor, self.text_system, self.renderer_factory);
+        let runtime = TestRuntime::start(scheduler, self.assets, |executor| {
+            TestPlatform::with_resources(executor, self.text_system, self.renderer_factory)
+        });
         TestAppContext {
-            runtime: Rc::new(TestRuntime::start(platform, self.assets)),
+            runtime: Rc::new(runtime),
             fn_name,
         }
     }
@@ -183,15 +200,21 @@ impl TestAppContext {
         &self.runtime.platform
     }
 
+    /// Returns the scheduler shared by this application and its test dependencies.
+    /// Call `scheduler().foreground()` to allocate a separate foreground session.
+    pub fn scheduler(&self) -> &Arc<TestScheduler> {
+        &self.runtime.scheduler
+    }
+
     /// Configures a standalone application. Its scheduler uses `SEED`, falling back to zero.
     pub fn builder() -> TestAppBuilder {
         TestAppBuilder::new(TestSchedule::Standalone(crate::test::default_seed()))
     }
 
     #[doc(hidden)]
-    pub fn for_test(scheduler: &Arc<gpui_scheduler::TestScheduler>, name: &'static str) -> Self {
+    pub fn for_test(scheduler: &Arc<TestScheduler>, name: &'static str) -> Self {
         TestAppBuilder::new(TestSchedule::Shared {
-            executor: scheduler.foreground().into(),
+            scheduler: scheduler.clone(),
             fn_name: Some(name),
         })
         .build()
@@ -215,14 +238,8 @@ impl TestAppContext {
     /// Configures another application on the same scheduler. Assets, text and
     /// rendering start with the standalone defaults, not the parent's resources.
     pub fn new_app_builder(&self) -> TestAppBuilder {
-        let executor = self.background_executor();
-        let session = crate::test::scheduler(executor).allocate_session_id();
-        let local = gpui_scheduler::LocalExecutor::for_session(
-            executor.as_ref().scheduler().clone(),
-            session,
-        );
         TestAppBuilder::new(TestSchedule::Shared {
-            executor: local.into(),
+            scheduler: self.scheduler().clone(),
             fn_name: self.fn_name,
         })
     }
