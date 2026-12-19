@@ -1646,15 +1646,10 @@ impl App {
         self.entities.pop_access_scope(on_entities);
     }
 
-    pub(crate) fn begin_accessed_entities_frame(&mut self) -> Option<entity_map::AccessedEntities> {
-        self.entities.begin_accessed_frame()
-    }
-
-    pub(crate) fn end_accessed_entities_frame(
+    pub(crate) fn begin_accessed_entities_frame(
         &mut self,
-        previous: Option<entity_map::AccessedEntities>,
-    ) {
-        self.entities.end_accessed_frame(previous);
+    ) -> entity_map::AccessedEntitiesFrameGuard {
+        self.entities.begin_accessed_frame()
     }
 
     pub(crate) fn record_frame_entity_accesses(
@@ -2633,7 +2628,10 @@ impl App {
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
         if let Some(id) = window {
-            self.current_window_by_entity.insert(entity.entity_id(), id);
+            self.current_window_by_entity
+                .entry(entity.entity_id())
+                .or_insert(id);
+            self.last_drawn_window = None;
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {

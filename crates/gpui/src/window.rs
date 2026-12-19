@@ -3908,7 +3908,7 @@ impl Window {
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
-        let previous_accessed_entities = cx.begin_accessed_entities_frame();
+        let accessed_frame = cx.begin_accessed_entities_frame();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(
             false,
@@ -4058,7 +4058,7 @@ impl Window {
             self.rendered_frame.dispatch_tree.view_ids(),
             self.rendered_frame.records.external_entity_ids(),
         );
-        cx.end_accessed_entities_frame(previous_accessed_entities);
+        drop(accessed_frame);
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
@@ -4475,7 +4475,7 @@ impl Window {
                         .set_active_node(parent_node);
                     let layout_start = self.text_system.layout_index();
                     let record_id = self.rendered_frame.records.begin_standalone_prepaint();
-                    self.record_accessed_entities(Some(current_view), cx, |window, cx| {
+                    self.record_accessed_entities(None, cx, |window, cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
@@ -4552,7 +4552,7 @@ impl Window {
                     .set_active_node(parent_node);
                 let layout_start = self.text_system.layout_index();
                 self.record_paint(record_id, |window| {
-                    window.record_accessed_entities(Some(current_view), cx, |window, cx| {
+                    window.record_accessed_entities(None, cx, |window, cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
@@ -8271,6 +8271,7 @@ impl Window {
         cx: &mut App,
     ) -> (E::RequestLayoutState, E::PrepaintState) {
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let _accessed_frame = cx.begin_accessed_entities_frame();
 
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
@@ -13303,7 +13304,8 @@ mod tests {
             Rc::new(Cell::new(0)),
             Rc::new(Cell::new(0)),
         );
-        let show_outer = Rc::new(Cell::new(true));
+        let show_outer = Rc::new(Cell::new(false));
+        let created_in_a: Rc<RefCell<Option<Entity<usize>>>> = Rc::default();
 
         let inner = cx.update(|cx| {
             let (data, renders) = (data.clone(), inner_renders.clone());
@@ -13336,9 +13338,21 @@ mod tests {
             }))
         });
         cx.run_until_parked();
-        assert_eq!((outer_renders.get(), inner_renders.get()), (1, 1));
 
-        // Reuse `outer` across frames without visiting `inner`; notifying `data` must still wake `window_a`.
+        // First mount `outer` -> `inner` via `draw_element_for_test`, then reuse
+        // across normal `Window::draw` without visiting `inner`.
+        show_outer.set(true);
+        cx.update_window(window_a.into(), |root, window, cx| {
+            window.refreshing = false;
+            window.draw_element_for_test(
+                Point::default(),
+                window.viewport_size.into(),
+                |_, _| root.clone().into_any_element(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
         for _ in 0..2 {
             window_a.update(cx, |_, _, cx| cx.notify()).unwrap();
             cx.run_until_parked();
@@ -13352,17 +13366,33 @@ mod tests {
         cx.run_until_parked();
         assert!(root_renders.get() > before);
 
-        // A second window taking over `current_window_by_entity` and closing must let `window_a`
-        // recover on redraw even when its tracked entity set is unchanged.
+        // Second window takes over `current_window_by_entity`, reads an entity created
+        // in `window_a` before effects flush, then closes so `window_a` recovers.
         let window_b = cx.add_window(|_, _| {
-            let data = data.clone();
+            let (data, created) = (data.clone(), created_in_a.clone());
             FnView(Box::new(move |_, cx| {
                 let _ = *data.read(cx);
+                if let Some(e) = created.borrow().as_ref() {
+                    let _ = *e.read(cx);
+                }
                 div().size_full().into_any_element()
             }))
         });
+        let created_slot = created_in_a.clone();
+        window_a
+            .update(cx, |_, _, cx| {
+                *created_slot.borrow_mut() = Some(cx.new(|_| 1usize));
+                cx.update_window(window_b.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            })
+            .unwrap();
+        let created_id = created_in_a.borrow().as_ref().unwrap().entity_id();
         cx.update_window(window_b.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
+        assert_eq!(
+            cx.update(|cx| cx.with_window(created_id, |window, _| window.handle)),
+            Some(window_b.into())
+        );
         assert_eq!(
             cx.update(|cx| cx.with_window(data.entity_id(), |window, _| window.handle)),
             Some(window_b.into())
@@ -13392,6 +13422,57 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(root_renders.get(), after_unmount);
+    }
+
+    #[gpui::test]
+    fn deferred_from_measured_view_keeps_entity_subscription(cx: &mut TestAppContext) {
+        struct MeasuredView(Entity<usize>);
+        impl crate::View for MeasuredView {
+            fn entity_id(&self) -> Option<crate::EntityId> {
+                Some(self.0.entity_id())
+            }
+            fn render(self, window: &mut Window, cx: &mut crate::App) -> impl IntoElement {
+                let entity = self.0;
+                let mut el = crate::canvas(
+                    |_, _, _| {},
+                    move |_, _, _, cx| {
+                        let _ = *entity.read(cx);
+                    },
+                )
+                .into_any_element();
+                el.request_layout(window, cx);
+                window.defer_draw(el, Point::default(), 0, None);
+                div().size(px(10.))
+            }
+        }
+
+        let entity = cx.new(|_| 1usize);
+        let renders = Rc::new(Cell::new(0));
+        let _window = cx.open_window(size(px(100.), px(100.)), |_, _| {
+            let (entity, renders) = (entity.clone(), renders.clone());
+            FnView(Box::new(move |_, _| {
+                renders.set(renders.get() + 1);
+                let entity = entity.clone();
+                crate::canvas(
+                    move |bounds, window, cx| {
+                        let mut el =
+                            crate::ViewElement::new(MeasuredView(entity)).into_any_element();
+                        el.layout_as_root(bounds.size.into(), window, cx);
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+                .into_any_element()
+            }))
+        });
+        cx.run_until_parked();
+        let before = renders.get();
+        entity.update(cx, |v, cx| {
+            *v = 2;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(renders.get() > before);
     }
 }
 
