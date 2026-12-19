@@ -11,3 +11,8 @@ instead of the free `spawn_dedicated_thread` helpers.
 
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs now require `Send` but no longer need `Sync`.
+
+`Task::downcast` has been removed. Dedicated tasks return their concrete
+output directly. If you explicitly boxed a result as `dyn Any + Send + Sync`,
+use `task.await.downcast::<T>()` and handle the result instead of calling
+`task.downcast::<T>().await`.

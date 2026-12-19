@@ -4,7 +4,6 @@ use crate::{
 };
 use async_task::Runnable;
 use std::{
-    any::Any,
     future::Future,
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -647,14 +646,6 @@ enum TaskState<T> {
     /// A task that is currently running.
     Spawned(async_task::Task<T, RunnableMeta>),
 
-    /// A typed view of a [`Task<Box<dyn Any + Send + Sync>>`] obtained via
-    /// [`Task::downcast`]. The inner task drives the actual work; the
-    /// downcast layer just unwraps the `Box<dyn Any + Send + Sync>` on poll.
-    Downcast {
-        inner: Box<Task<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
-
     /// A task whose real handle is delivered later by another thread (see
     /// [`Task::rendezvous`]). Once delivered, polling replaces this state
     /// with the delivered task's state.
@@ -805,7 +796,6 @@ impl<T> Task<T> {
         match &self.0 {
             TaskState::Ready(_) => true,
             TaskState::Spawned(task) => task.is_finished(),
-            TaskState::Downcast { inner, .. } => inner.is_ready(),
             TaskState::Rendezvous(receiver) => receiver.is_ready(),
         }
     }
@@ -815,7 +805,6 @@ impl<T> Task<T> {
         match self {
             Task(TaskState::Ready(_)) => {}
             Task(TaskState::Spawned(task)) => task.detach(),
-            Task(TaskState::Downcast { inner, .. }) => inner.detach(),
             Task(TaskState::Rendezvous(receiver)) => receiver.detach(),
         }
     }
@@ -825,25 +814,7 @@ impl<T> Task<T> {
         FallibleTask(match self.0 {
             TaskState::Ready(val) => FallibleTaskState::Ready(val),
             TaskState::Spawned(task) => FallibleTaskState::Spawned(task.fallible()),
-            TaskState::Downcast { inner, .. } => FallibleTaskState::Downcast {
-                inner: Box::new(inner.fallible()),
-                marker: PhantomData,
-            },
             TaskState::Rendezvous(receiver) => FallibleTaskState::Rendezvous(receiver),
-        })
-    }
-}
-
-impl Task<Box<dyn Any + Send + Sync>> {
-    /// Reinterprets the boxed output as a concrete `T` via downcast on completion.
-    ///
-    /// Panics on poll if the inner output is not in fact a `T` -- a logic
-    /// error in whatever produced the inner task, since the downcast type is
-    /// chosen by the caller of `downcast`.
-    pub fn downcast<T: Send + Sync + 'static>(self) -> Task<T> {
-        Task(TaskState::Downcast {
-            inner: Box::new(self),
-            marker: PhantomData,
         })
     }
 }
@@ -853,9 +824,6 @@ impl<T> std::fmt::Debug for Task<T> {
         match &self.0 {
             TaskState::Ready(_) => f.debug_tuple("Task::Ready").finish(),
             TaskState::Spawned(task) => f.debug_tuple("Task::Spawned").field(task).finish(),
-            TaskState::Downcast { inner, .. } => {
-                f.debug_tuple("Task::Downcast").field(inner).finish()
-            }
             TaskState::Rendezvous(_) => f.debug_tuple("Task::Rendezvous").finish(),
         }
     }
@@ -872,12 +840,6 @@ enum FallibleTaskState<T> {
     /// A task that is currently running (wraps async_task::FallibleTask).
     Spawned(async_task::FallibleTask<T, RunnableMeta>),
 
-    /// Mirror of [`TaskState::Downcast`] for fallible tasks.
-    Downcast {
-        inner: Box<FallibleTask<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
-
     /// Mirror of [`TaskState::Rendezvous`] for fallible tasks.
     Rendezvous(RendezvousReceiver<T>),
 }
@@ -893,13 +855,12 @@ impl<T> FallibleTask<T> {
         match self.0 {
             FallibleTaskState::Ready(_) => {}
             FallibleTaskState::Spawned(task) => task.detach(),
-            FallibleTaskState::Downcast { inner, .. } => inner.detach(),
             FallibleTaskState::Rendezvous(receiver) => receiver.detach(),
         }
     }
 }
 
-impl<T: 'static> Future for FallibleTask<T> {
+impl<T> Future for FallibleTask<T> {
     type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
@@ -908,17 +869,6 @@ impl<T: 'static> Future for FallibleTask<T> {
             match &mut this.0 {
                 FallibleTaskState::Ready(val) => return Poll::Ready(val.take()),
                 FallibleTaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                FallibleTaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(Some(boxed_any)) => Poll::Ready(Some(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("FallibleTask::poll: downcast type mismatch"),
-                        )),
-                        Poll::Ready(None) => Poll::Ready(None),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
                 FallibleTaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
                     Poll::Ready(task) => {
                         this.0 = task.fallible().0;
@@ -938,16 +888,12 @@ impl<T> std::fmt::Debug for FallibleTask<T> {
             FallibleTaskState::Spawned(task) => {
                 f.debug_tuple("FallibleTask::Spawned").field(task).finish()
             }
-            FallibleTaskState::Downcast { inner, .. } => f
-                .debug_tuple("FallibleTask::Downcast")
-                .field(inner)
-                .finish(),
             FallibleTaskState::Rendezvous(_) => f.debug_tuple("FallibleTask::Rendezvous").finish(),
         }
     }
 }
 
-impl<T: 'static> Future for Task<T> {
+impl<T> Future for Task<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
@@ -956,16 +902,6 @@ impl<T: 'static> Future for Task<T> {
             match &mut this.0 {
                 TaskState::Ready(val) => return Poll::Ready(val.take().unwrap()),
                 TaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                TaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(boxed_any) => Poll::Ready(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("Task::poll: downcast type mismatch"),
-                        ),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
                 TaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
                     Poll::Ready(task) => {
                         this.0 = task.0;
