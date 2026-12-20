@@ -38,7 +38,10 @@ in an empty window instead of mounting it as the root.
 longer reveals a hidden cursor. Use `VisualTestContext::simulate_mouse_move`
 for platform input or `Window::dispatch_mouse_move` for direct dispatch
 inside a window update. `VisualTestContext::simulate_event` now delivers a
-pending frame before hit testing. `simulate_input` types literal text without
+pending frame before hit testing. `dispatch_action` on test contexts redraws
+a dirty window before resolving the focused action handler. Use
+`Window::dispatch_action` inside a window update to dispatch against the
+last rendered tree instead. `simulate_input` types literal text without
 extra leading or trailing key events. `simulate_keystrokes` accepts whitespace
 between key names.
 

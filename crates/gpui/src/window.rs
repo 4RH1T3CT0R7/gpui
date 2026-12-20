@@ -3205,9 +3205,7 @@ impl Window {
     /// Redraws pending changes before capturing the scene of an offscreen window.
     #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
     pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
-        if self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
-        }
+        self.draw_if_dirty(cx);
         self.render_to_image()
     }
 
@@ -6995,10 +6993,14 @@ impl Window {
         }
     }
 
-    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+    pub(crate) fn draw_if_dirty(&mut self, cx: &mut App) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }
+    }
+
+    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.draw_if_dirty(cx);
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
@@ -11957,6 +11959,26 @@ mod tests {
                     this.action_count += 1;
                 }))
         }
+    }
+
+    #[gpui::test]
+    fn simulated_action_uses_the_current_focus_path(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| StandaloneModifierView {
+            focus_handle: cx.focus_handle(),
+            action_count: 0,
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_handle = cx.focus_handle();
+                view.focus_handle.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+
+        cx.dispatch_action(window.into(), StandaloneModifierAction);
+        window
+            .read_with(cx, |view, _| assert_eq!(view.action_count, 1))
+            .unwrap();
     }
 
     #[gpui::test]

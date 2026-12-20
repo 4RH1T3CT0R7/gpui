@@ -133,6 +133,11 @@ the inactive window limit so consecutive frames can run at the same virtual
 time. To exercise ordinary pacing, use
 `visual.platform_window().simulate_frame_request(Default::default())`.
 
+Simulated pointer input delivers a pending tick before hit testing. Action
+and keyboard helpers redraw a dirty window to use the current handlers
+without delivering a display tick. To dispatch an action against the last
+rendered tree instead, use `window.dispatch_action(...)` in a window update.
+
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 
 Run a test with multiple seeds to check different task schedules and values

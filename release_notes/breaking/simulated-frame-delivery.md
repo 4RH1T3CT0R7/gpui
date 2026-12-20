@@ -11,12 +11,16 @@ root, but `add_empty_window()` and `add_window_view()` no longer drain tasks
 or run next-frame callbacks before returning.
 
 If a test relies on a task drain to update layout, change the call before
-inspecting rendered state. For example, before:
+inspecting rendered state. In this example, the `content` element fills the
+window and starts wider than 640 px. Use a build with debug assertions:
+`debug_bounds` returns `None` when selectors aren't recorded.
+
+Before:
 
 ```rust
 cx.simulate_resize(size(px(640.), px(480.)));
 cx.run_until_parked();
-assert!(cx.debug_bounds("sidebar").is_some());
+assert_eq!(cx.debug_bounds("content").unwrap().size.width, px(640.));
 ```
 
 After, if only layout needs to change:
@@ -24,7 +28,7 @@ After, if only layout needs to change:
 ```rust
 cx.simulate_resize(size(px(640.), px(480.)));
 cx.run_frame();
-assert!(cx.debug_bounds("sidebar").is_some());
+assert_eq!(cx.debug_bounds("content").unwrap().size.width, px(640.));
 ```
 
 Call `run_frame()` between updates. It delivers one tick to each scheduled

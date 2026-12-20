@@ -15,5 +15,6 @@ system access and `AppContext` for shared window and global operations.
   `cx.read_global(...)`.
 - `wait_for` now measures timeouts against the test scheduler's clock, the
   same clock used for polling.
-- Input and action helpers panic if the window is already closed instead of
-  silently skipping dispatch.
+- Pointer and action helpers redraw dirty windows before dispatch so they use
+  current hit targets and handlers. Input and action helpers panic if the
+  window is already closed instead of silently skipping dispatch.

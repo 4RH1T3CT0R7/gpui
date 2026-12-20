@@ -1,7 +1,20 @@
 use crate::{
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    OperatingSystem, Pixels, Point,
+    Action, AnyWindowHandle, AppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, OperatingSystem, Pixels, Point,
 };
+
+#[track_caller]
+pub(super) fn dispatch_action(
+    cx: &mut impl AppContext,
+    window: AnyWindowHandle,
+    action: impl Action,
+) {
+    cx.update_window(window, |_, window, cx| {
+        window.draw_if_dirty(cx);
+        window.dispatch_action(action.boxed_clone(), cx);
+    })
+    .expect("failed to dispatch action to test window");
+}
 
 #[track_caller]
 pub(super) fn parse_keystroke(source: &str, os: OperatingSystem) -> Keystroke {

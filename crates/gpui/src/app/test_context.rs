@@ -379,17 +379,13 @@ impl TestAppContext {
         }
     }
 
-    /// Simulate dispatching an action to the currently focused node in the window.
+    /// Redraws a dirty window before dispatching to the focused node, then drains ready tasks.
     #[track_caller]
     pub fn dispatch_action<A>(&mut self, window: AnyWindowHandle, action: A)
     where
         A: Action,
     {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_action(action.boxed_clone(), cx)
-        })
-        .expect("failed to dispatch action to test window");
-
+        test_input::dispatch_action(self, window, action);
         self.run_until_parked()
     }
 

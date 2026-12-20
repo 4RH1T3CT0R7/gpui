@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::platform::test::TestDisplay;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
@@ -260,8 +260,29 @@ impl TestWindow {
         true
     }
 
-    pub(crate) fn frame_scheduled(&self) -> bool {
+    /// Returns whether a display tick is pending, even if no redraw is needed.
+    pub fn frame_scheduled(&self) -> bool {
         self.0.lock().frame_scheduled.get()
+    }
+
+    /// Returns the number of platform draw calls, including failed presentations.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn draw_count(&self) -> usize {
+        self.0.lock().draw_count
+    }
+
+    /// Moves this window to a display without changing the connected displays.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_move_to_display(&self, display_id: DisplayId) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.display = Rc::new(TestDisplay::with_id(display_id));
+            state.display_changed_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().display_changed_callback = Some(callback);
+        }
     }
 
     /// Simulates a change in whether the platform is presenting this window.
@@ -367,19 +388,6 @@ impl TestWindow {
         }
     }
 
-    /// Moves the window to the display with the given ID.
-    pub(crate) fn simulate_move_to_display(&self, display_id: DisplayId) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.display = Rc::new(TestDisplay::with_id(display_id));
-            state.display_changed_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().display_changed_callback = Some(callback);
-        }
-    }
-
     pub(crate) fn simulate_insets_change(&self, insets: WindowInsets) {
         let callback = {
             let mut state = self.0.lock();
@@ -470,12 +478,6 @@ impl TestWindow {
     #[cfg(feature = "profiler")]
     pub(crate) fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
         self.0.lock().next_draw_outcome = Some(outcome);
-    }
-
-    /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
-    #[cfg(any(test, feature = "profiler"))]
-    pub(crate) fn draw_count(&self) -> usize {
-        self.0.lock().draw_count
     }
 
     /// Returns the window control under the pointer using the platform hit-test callback.
