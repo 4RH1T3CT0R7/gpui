@@ -79,12 +79,9 @@ impl<P> Drop for TestRuntime<P> {
     }
 }
 
-/// Simulated windows start inactive, but successive test frames need not be
-/// separated by any clock time. Explicit window options still control pacing.
 pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        inactive_frame_interval: None,
         ..Default::default()
     }
 }
@@ -351,7 +348,7 @@ impl TestAppContext {
     #[track_caller]
     pub fn add_empty_window(&mut self) -> VisualTestContext {
         let window = self.add_window(|_, _| Empty);
-        self.pumped_visual_context(window.into())
+        VisualTestContext::from_window(window.into(), self)
     }
 
     /// Adds a new window and returns its root view and an owned visual test context.
@@ -366,13 +363,7 @@ impl TestAppContext {
         let view = window
             .entity(self)
             .expect("failed to read test window root");
-        (view, self.pumped_visual_context(window.into()))
-    }
-
-    fn pumped_visual_context(&self, window: AnyWindowHandle) -> VisualTestContext {
-        let cx = VisualTestContext::from_window(window, self);
-        cx.run_until_parked();
-        cx
+        (view, VisualTestContext::from_window(window.into(), self))
     }
 
     /// returns the TextSystem
@@ -412,11 +403,30 @@ impl TestAppContext {
         self.application_handle().to_async()
     }
 
-    /// Drain ready tasks, deliver one scheduled frame per window, then drain
-    /// tasks started by those frames. Follow-up frames wait for the next call.
-    /// Use `cx.executor().run_until_parked()` to drain tasks without a display tick.
+    /// Drain ready tasks without delivering display ticks or advancing time.
     pub fn run_until_parked(&self) {
-        self.platform().run_until_parked();
+        self.background_executor().run_until_parked();
+    }
+
+    /// Deliver one display tick to each scheduled window in this app.
+    ///
+    /// Returns whether any tick was delivered. This does not drain tasks or advance
+    /// time. Follow-up frames wait for another tick. To target just one window,
+    /// use [`TestWindow::simulate_scheduled_frame`].
+    pub fn run_frame(&self) -> bool {
+        self.platform()
+            .dispatch_pending_frames(|| true, TestWindow::simulate_scheduled_frame)
+    }
+
+    /// Drain ready tasks, deliver one display tick, then drain tasks started by it.
+    ///
+    /// Like [`Self::run_frame`], this ticks only scheduled windows in this app.
+    /// It does not advance virtual time or deliver follow-up frames.
+    pub fn run_until_parked_with_frame(&self) {
+        self.run_until_parked();
+        if self.run_frame() {
+            self.run_until_parked();
+        }
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
@@ -445,7 +455,7 @@ impl TestAppContext {
         self.run_until_parked()
     }
 
-    /// Types literal text one character at a time, then drives a display tick.
+    /// Types literal text one character at a time, then drains ready tasks.
     #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
         for keystroke in test_input::text(input) {
@@ -735,7 +745,7 @@ impl VisualTestContext {
     }
 
     /// Deliver a pending frame before platform input so hit testing uses the
-    /// latest layout. Drain ready work and a display tick after dispatch.
+    /// latest layout. Drain ready tasks after dispatch.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         let event = event.to_platform_input();
@@ -907,7 +917,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn window_helpers_return_owned_contexts_and_pump_frames(cx: &mut TestAppContext) {
+    fn visual_contexts_can_tick_one_window_or_the_whole_app(cx: &mut TestAppContext) {
         let frame_window = Rc::new(Cell::new(None));
         let (root, mut first): (_, VisualTestContext) = cx.add_window_view(|window, _| {
             let frame_window = frame_window.clone();
@@ -915,6 +925,8 @@ mod tests {
             Empty
         });
         let first_id = first.window_handle();
+        assert_eq!(frame_window.get(), None);
+        assert!(first.run_frame());
         assert_eq!(frame_window.take(), Some(first_id));
         first.update(|window, _| {
             assert_eq!(window.root::<Empty>().unwrap().unwrap(), root);
@@ -923,8 +935,11 @@ mod tests {
         });
 
         let mut second: VisualTestContext = cx.add_empty_window();
-        assert_eq!(frame_window.get(), Some(first_id));
         assert_ne!(second.window_handle(), first_id);
+        assert!(second.platform_window().simulate_scheduled_frame());
+        assert_eq!(frame_window.get(), None);
+        assert!(second.run_frame());
+        assert_eq!(frame_window.get(), Some(first_id));
         drop(first);
         second.update(|window, _| assert!(window.root::<Empty>().flatten().is_some()));
     }

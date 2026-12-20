@@ -1055,7 +1055,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     }
 
     fn dispatch_pending_frames(&self, should_continue: impl FnMut() -> bool) -> bool {
-        self.platform.dispatch_pending_frames(should_continue)
+        self.platform
+            .dispatch_pending_frames(should_continue, |window| {
+                window.frame_scheduled() && window.simulate_frame_request(Default::default())
+            })
     }
 
     /// Adds an active window with an empty root view for benchmark setup.

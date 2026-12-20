@@ -2037,8 +2037,10 @@ impl Window {
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
                     !request_frame_options.require_presentation && !needs_present.get();
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = should_throttle
+                    && !request_frame_options.bypass_inactive_throttling
+                    && !active.get()
+                    && !high_rate_input;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -3015,16 +3017,26 @@ impl Window {
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
-    /// This only runs callbacks. Use [`crate::TestAppContext::run_until_parked`]
+    /// This only runs callbacks. Use [`crate::TestAppContext::run_frame`]
     /// to deliver a scheduled platform frame including drawing and presentation.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+    pub fn run_next_frame_callbacks(&mut self, cx: &mut App) -> usize {
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
         }
         count
+    }
+
+    /// Runs queued callbacks without delivering a platform frame.
+    #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use run_next_frame_callbacks for callbacks only, or TestAppContext::run_frame between updates for scheduled frames"
+    )]
+    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        self.run_next_frame_callbacks(cx)
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -9719,12 +9731,12 @@ mod tests {
             })
             .unwrap();
 
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let visual_bounds = Bounds::new(point(px(10.), px(40.)), size(px(380.), px(460.)));
         platform_window.simulate_visual_viewport_change(visual_bounds);
         assert!(platform_window.frame_wake_count() > wakes);
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let insets = crate::WindowInsets {
             safe_area: crate::Edges {
@@ -10333,6 +10345,30 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn scheduled_frames_redraw_inactive_app_windows_without_advancing_time(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)))
+            .await
+            .unwrap();
+        let platform_window = cx.test_window(window.into());
+        cx.run_frame();
+        let start = cx.executor().now();
+        let draws = platform_window.draw_count();
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.refresh());
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+        assert_eq!(cx.executor().now(), start);
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+    }
+
     /// Throttling must re-arm the frame source so pending callbacks can run
     /// once the scheduler clock reaches the next frame deadline.
     #[gpui::test]
@@ -10349,7 +10385,7 @@ mod tests {
             )
             .unwrap();
         let test_window = cx.test_window(window.into());
-        cx.run_until_parked();
+        test_window.simulate_frame_request(Default::default());
 
         let callback_ran = Rc::new(Cell::new(false));
         window
@@ -10362,11 +10398,11 @@ mod tests {
             .unwrap();
 
         let baseline = test_window.frame_wake_count();
-        cx.run_until_parked();
+        test_window.simulate_frame_request(Default::default());
         assert!(!callback_ran.get());
         assert!(test_window.frame_wake_count() > baseline);
         cx.executor().advance_clock(interval);
-        cx.run_until_parked();
+        test_window.simulate_frame_request(Default::default());
         assert!(callback_ran.get());
     }
 
@@ -10474,14 +10510,14 @@ mod tests {
         })
         .unwrap();
 
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(!callback_ran.get());
         assert!(
             test_window.frame_scheduled(),
             "a callback queued mid-frame must schedule a follow-up before the loop parks"
         );
 
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(callback_ran.get());
     }
 
@@ -11090,14 +11126,14 @@ mod tests {
                 window.focus(&a, cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |this, window, _| {
                 assert!(this.b.is_focused(window));
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(b_focus_count.get(), 1);
     }
 
@@ -12338,7 +12374,7 @@ mod tests {
                         (
                             alpha,
                             child.read(cx).renders,
-                            window.simulate_next_frame(cx),
+                            window.run_next_frame_callbacks(cx),
                         )
                     })
                     .expect("draw window");
@@ -12705,7 +12741,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12715,7 +12751,7 @@ mod tests {
         // Roll back a pass that reused `leaf`, then re-attach it on retry (must reuse without re-rendering).
         rollback.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12725,7 +12761,7 @@ mod tests {
         // Another reuse frame must not panic with stale LineLayoutIndex ranges.
         rollback.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12736,7 +12772,7 @@ mod tests {
         rollback.set(true);
         keep.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 0);
             let _ = window.rendered_frame.oracle_snapshot();
@@ -12772,14 +12808,14 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         let initial_nodes = cx.update(|window, _| window.layout_node_count());
         assert!(initial_nodes >= 8);
 
         for next_tick in 1..=3 {
             tick.set(next_tick);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(renders.get(), 1);
             assert_eq!(
                 cx.update(|window, _| window.layout_node_count()),
@@ -12792,7 +12828,7 @@ mod tests {
         for _ in 0..2 {
             tick.set(tick.get() + 1);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
         }
         assert!(cx.update(|window, _| window.layout_node_count()) < initial_nodes);
     }
@@ -12808,9 +12844,9 @@ mod tests {
                     .into_any_element()
             }))
         });
-        win_cx.run_until_parked();
+        win_cx.run_frame();
         root.update(&mut win_cx, |_, cx| cx.notify());
-        win_cx.run_until_parked();
+        win_cx.run_frame();
 
         // Focused window: render- and prepaint-time queries still see the committed frame's
         // focus chain, key context, and context-scoped keybindings.
@@ -12867,9 +12903,9 @@ mod tests {
                 }))
             }
         });
-        focused_cx.run_until_parked();
+        focused_cx.run_frame();
         focused_root.update(&mut focused_cx, |_, cx| cx.notify());
-        focused_cx.run_until_parked();
+        focused_cx.run_frame();
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
         assert!(saw_bindings.get());
@@ -12904,7 +12940,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
@@ -12912,18 +12948,18 @@ mod tests {
         // Hiding the ancestor must clear cached action listeners and re-upload dropped images on show.
         hidden.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
 
         cx.update(|window, _| window.drop_image(image.clone()).unwrap());
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
 
         hidden.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
     }
 
@@ -12961,18 +12997,18 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
 
         speculate.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         let focus = focus_holder.borrow().clone().unwrap();
         assert!(cx.update(|window, cx| focus.contains_focused(window, cx)));
 
         let leaf = leaf_holder.borrow().clone().unwrap();
         leaf.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
     }
 
@@ -13114,11 +13150,11 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         show_second.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         color.set(crate::red());
         leaf_holder
@@ -13126,7 +13162,7 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::red().into()
@@ -13181,7 +13217,7 @@ mod tests {
             }
         });
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
 
         // 1. Absent -> present: adding `.group("g")` on the parent invalidates `child` so it binds.
         has_group.set(true);
@@ -13190,7 +13226,7 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(unrelated_renders.get(), 1);
         let child_renders_after_bind = child_renders.get();
 
@@ -13200,12 +13236,12 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(unrelated_renders.get(), 1);
         assert_eq!(child_renders.get(), child_renders_after_bind);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13213,13 +13249,13 @@ mod tests {
 
         // 3. Cached -> uncached parent at identical bounds: `child` still rebinds its listener.
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         cache_parent.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13294,6 +13330,7 @@ mod tests {
         cx.background_executor()
             .advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1

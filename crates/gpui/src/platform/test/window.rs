@@ -234,11 +234,21 @@ impl TestWindow {
         });
     }
 
-    pub(crate) fn simulate_scheduled_frame(&self) -> bool {
-        self.frame_scheduled() && self.simulate_frame_request(RequestFrameOptions::default())
+    /// Deliver one pending tick, bypassing only the inactive-window interval.
+    /// Returns whether a tick was delivered, not whether the window needed a redraw.
+    /// Call between updates. This does not drain tasks or advance virtual time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_scheduled_frame(&self) -> bool {
+        self.frame_scheduled()
+            && self.simulate_frame_request(RequestFrameOptions {
+                bypass_inactive_throttling: true,
+                ..Default::default()
+            })
     }
 
-    pub(crate) fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
+    /// Deliver a platform tick even without a pending request. Use default
+    /// options to exercise normal frame pacing. Call between updates.
+    pub fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
         let mut state = self.0.lock();
         let Some(mut callback) = state.request_frame_callback.take() else {
             return false;
@@ -463,7 +473,7 @@ impl TestWindow {
     }
 
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
-    #[cfg(feature = "profiler")]
+    #[cfg(any(test, feature = "profiler"))]
     pub(crate) fn draw_count(&self) -> usize {
         self.0.lock().draw_count
     }

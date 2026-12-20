@@ -20,5 +20,6 @@ exercise_window(&mut cx);
 
 For `add_window_view`, bind the tuple's context as `mut` in the same way. If
 you used `VisualTestContext::from_window(...).into_mut()`, leave off
-`.into_mut()` and borrow the owned value where needed. Both window helpers
-still pump frames before returning.
+`.into_mut()` and borrow the owned value where needed. Opening a window draws
+its root, but leaves tasks and frame callbacks pending. Use `run_until_parked()`
+to drain tasks or `run_frame()` to deliver a display tick.

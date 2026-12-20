@@ -109,9 +109,23 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-On either context, `cx.run_until_parked()` delivers one scheduled frame per window
-without advancing virtual time. Use `cx.executor().run_until_parked()` to drain
-ready tasks without delivering a display tick.
+## Drive simulated frames {#drive-simulated-frames}
+
+On `TestAppContext` and `VisualTestContext`, `cx.run_until_parked()` drains ready
+tasks without delivering frames. To inspect layout, call `cx.run_frame()` between
+updates. It delivers one tick to each scheduled window in the app. It does not
+drain tasks or advance virtual time.
+
+Use `cx.run_until_parked_with_frame()` to drain ready tasks, deliver one display
+tick, then drain tasks started by the tick. Follow-up frames wait for another
+tick. Use the separate operations to inspect intermediate states, such as a
+loading indicator before a task completes.
+
+To tick just the selected window, use
+`visual.platform_window().simulate_scheduled_frame()`. Scheduled ticks bypass
+the inactive window limit so consecutive frames can run at the same virtual
+time. To exercise ordinary pacing, use
+`visual.platform_window().simulate_frame_request(Default::default())`.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 

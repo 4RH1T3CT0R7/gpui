@@ -4116,8 +4116,8 @@ mod test {
         });
 
         let platform_window = cx.test_window(window.into());
-        cx.run_until_parked();
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_frame();
         assert!(!platform_window.frame_scheduled());
         let render_count_before_refresh = render_count.get();
 
@@ -4125,7 +4125,7 @@ mod test {
         assert!(platform_window.frame_scheduled());
         cx.to_async().refresh();
         assert_eq!(render_count.get(), render_count_before_refresh);
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
     }
 

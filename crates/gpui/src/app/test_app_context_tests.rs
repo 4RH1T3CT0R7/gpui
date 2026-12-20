@@ -51,7 +51,43 @@ fn raw_window_helpers_keep_their_bounds_and_leave_initial_frames_pending() {
         assert_eq!(crate::PlatformWindow::bounds(&platform_window), bounds);
     }
     cx.run_until_parked();
+    assert_eq!(frames.get(), 0);
+    let ran = Rc::new(Cell::new(false));
+    let flag = ran.clone();
+    cx.spawn(move |_| async move { flag.set(true) }).detach();
+    assert!(cx.run_frame());
     assert_eq!(frames.get(), 2);
+    assert!(!ran.get());
+    cx.run_until_parked();
+    assert!(ran.get());
+}
+
+#[test]
+fn combined_pump_drains_tasks_around_one_tick() {
+    let mut cx = TestAppContext::single();
+    let step = Rc::new(Cell::new(0));
+    let start = cx.background_executor().now();
+    let mut visual = cx.add_empty_window();
+    cx.spawn({
+        let step = step.clone();
+        move |_| async move { step.set(1) }
+    })
+    .detach();
+    visual.update(|window, _| {
+        let step = step.clone();
+        window.on_next_frame(move |window, cx| {
+            assert_eq!(step.get(), 1);
+            let task_step = step.clone();
+            cx.spawn(async move |_| task_step.set(2)).detach();
+            window.on_next_frame(move |_, _| step.set(3));
+        });
+    });
+
+    cx.run_until_parked_with_frame();
+    assert_eq!(step.get(), 2);
+    assert_eq!(cx.background_executor().now(), start);
+    cx.run_frame();
+    assert_eq!(step.get(), 3);
 }
 
 #[test]
@@ -130,8 +166,8 @@ fn force_frame_redraws_an_idle_window_without_draining_tasks() {
     let mut cx = TestAppContext::single();
     let renders = Rc::new(Cell::new(0));
     let handle = cx.add_window(|_, _| Probe(renders.clone()));
-    cx.run_until_parked();
-    cx.run_until_parked();
+    cx.run_frame();
+    cx.run_frame();
     let window = cx.platform().window(handle.into()).unwrap();
     assert!(!window.frame_scheduled());
     let before = renders.get();

@@ -4276,7 +4276,7 @@ mod tests {
                 window.dispatch_mouse_move(position, cx)
             })
             .unwrap();
-            cx.run_until_parked();
+            cx.run_frame();
         };
 
         let initial_render_count = render_count.get();
@@ -5330,6 +5330,7 @@ mod tests {
             .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
+        test_app.run_frame();
 
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -5350,7 +5351,7 @@ mod tests {
             })
             .unwrap();
 
-        test_app.run_until_parked();
+        test_app.run_frame();
         assert!(active_tooltip.borrow().is_none());
     }
 
@@ -6132,6 +6133,7 @@ mod tests {
                     delta: ScrollDelta::Pixels(point(px(delta_x), px(0.))),
                     ..Default::default()
                 });
+                cx.run_frame();
                 strip.read_with(&cx, |strip, _| {
                     assert_eq!(
                         &strip.rendered_offsets[before..],
@@ -6172,6 +6174,7 @@ mod tests {
             touch_phase,
             ..Default::default()
         });
+        cx.run_frame();
         cx.debug_bounds("content").unwrap().origin
     }
 
@@ -6365,7 +6368,7 @@ mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
             assert_eq!(handle.offset(), expected.map(px));
             assert_eq!(cx.debug_bounds("content").unwrap().origin, expected.map(px));

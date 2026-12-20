@@ -31,13 +31,10 @@ imports are needed. Otherwise, import the traits you use:
 - `gpui::TestForegroundExecutorExt` for direct calls to `block_test`.
 
 **Frame scheduling.** Remove calls to `TestAppContext::skip_drawing`.
-After updating a view, call `cx.run_until_parked()` on `TestAppContext` or
-`VisualTestContext` before inspecting rendered state. Each call drains ready
-tasks, delivers at most one scheduled frame per window, then drains tasks
-started by those frames. It does not advance virtual time.
-
-To drain tasks without a display tick, use `cx.executor().run_until_parked()`.
-For animations, use `cx.executor().advance_clock(duration)` between frames.
+Use `cx.run_until_parked()` for ready tasks, `cx.run_frame()` for a display
+tick, or `cx.run_until_parked_with_frame()` for both. If a state-only test
+needs a window but should not render its view, create the view as an entity
+in an empty window instead of mounting it as the root.
 
 **Input simulation.** `Window::simulate_mouse_move` is deprecated and no
 longer reveals a hidden cursor. Use `VisualTestContext::simulate_mouse_move`

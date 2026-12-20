@@ -709,7 +709,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow(), vec![px(0.0)]);
 
         window
@@ -718,7 +718,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.executor().advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
@@ -732,7 +732,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.executor().advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
@@ -752,7 +752,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
@@ -760,7 +760,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
@@ -784,7 +784,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert!(*rendered_values.borrow().last().unwrap() > paused_value);
@@ -802,7 +802,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
@@ -810,7 +810,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
@@ -835,7 +835,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
         assert_eq!(simulate_next_frame(&window, cx), 0);
     }
@@ -875,7 +875,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow().last().unwrap(), px(100.0));
         assert_eq!(simulate_next_frame(&window, cx), 0);
     }
@@ -893,7 +893,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         assert_eq!(*rendered_values.borrow(), vec![px(100.0)]);
         assert_eq!(simulate_next_frame(&window, cx), 0);
@@ -937,11 +937,11 @@ mod tests {
         assert_deltas_approx_eq(&[0.0]);
 
         cx.executor().advance_clock(Duration::from_millis(105));
-        cx.run_until_parked();
+        cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105]);
 
         cx.executor().advance_clock(Duration::from_millis(105));
-        cx.run_until_parked();
+        cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
     }
 
@@ -953,11 +953,11 @@ mod tests {
         // The first animation finishes on a render that its cap didn't schedule.
         cx.executor().advance_clock(Duration::from_millis(1750));
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         // The second starts on the next frame, and its cap counts from there.
         assert_eq!(simulate_next_frame(&window, cx), 1);
         cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 1.0, 0.0, 0.5]);
     }
 
@@ -972,15 +972,15 @@ mod tests {
             .update(cx, |view, _, _| view.animations = capped(4.0))
             .unwrap();
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(125));
         // Rendering again before the next capped render neither moves it nor adds another.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(125));
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(125));
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.375, 0.5]);
     }
 
@@ -996,10 +996,10 @@ mod tests {
 
         // Rendering again within a step doesn't schedule the next step twice.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         for _ in 0..7 {
             cx.executor().advance_clock(Duration::from_secs(1) / 7);
-            cx.run_until_parked();
+            cx.run_frame();
         }
         let steps = [0, 0, 1, 2, 3, 4, 5, 6, 0].map(|step| step as f32 / 7.0);
         assert_eq!(*rendered_deltas.borrow(), steps);
@@ -1044,14 +1044,14 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.run_frame();
         // Rendering again within the new step doesn't schedule the next one twice.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_deltas.borrow(), [0.0, 0.1, 0.2, 0.2, 0.3]);
     }
 
@@ -1069,7 +1069,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(rendered_deltas.borrow().last(), Some(&0.25));
     }
 
@@ -1089,7 +1089,7 @@ mod tests {
             assert_eq!(simulate_next_frame(&window, cx), 0);
 
             cx.executor().advance_clock(Duration::from_millis(105));
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(*rendered_deltas.borrow(), [expected]);
         }
     }
@@ -1137,7 +1137,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         cx.executor().advance_clock(Duration::from_millis(250));
         simulate_next_frame(&window, cx);
 

@@ -6,7 +6,7 @@ use crate::{
     platform::test::{TestDisplay, TestWindow, request_quit, window::TestWindowState},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, PathPromptOptions, TestBackgroundExecutorExt as _};
+use crate::{DisplayId, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
@@ -413,6 +413,7 @@ impl TestPlatform {
     pub(crate) fn dispatch_pending_frames(
         &self,
         mut should_continue: impl FnMut() -> bool,
+        deliver: impl Fn(&TestWindow) -> bool,
     ) -> bool {
         let mut dispatched = false;
         for id in self.pending_frames() {
@@ -420,19 +421,10 @@ impl TestPlatform {
                 break;
             }
             if let Some(window) = self.window_by_id(id) {
-                dispatched |= window.simulate_scheduled_frame();
+                dispatched |= deliver(&window);
             }
         }
         dispatched
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn run_until_parked(&self) {
-        let executor = self.foreground_executor.background_executor();
-        executor.run_until_parked();
-        if self.dispatch_pending_frames(|| true) {
-            executor.run_until_parked();
-        }
     }
 
     #[cfg(feature = "bench-support")]

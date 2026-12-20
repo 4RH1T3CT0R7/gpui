@@ -24,10 +24,9 @@ After:
 let mut app = TestAppContext::single();
 let window = app.add_window(MyView::new);
 let mut cx = VisualTestContext::from_window(window.into(), &app);
-cx.run_until_parked();
 
 window.update(&mut cx, |view, _, cx| view.refresh(cx)).unwrap();
-cx.run_until_parked();
+cx.run_frame();
 assert_eq!(cx.window_title().as_deref(), Some("Ready"));
 ```
 
@@ -40,13 +39,13 @@ with that button. Use `cx.new(...)` from `AppContext` to create an entity
 and `Entity::update` or `Entity::read_with` to access it.
 
 App and window updates still flush synchronous effects, but they no longer
-drain ready tasks or deliver a display tick. Call `run_until_parked()` on
-the app or visual context before inspecting results that depend on queued work
-or a rendered frame. Each call delivers at most one scheduled frame per window
-without advancing virtual time. Platform input simulation still delivers a
-pending frame before hit testing. `simulate_keystrokes` and `simulate_input`
-drain after the sequence, not between keys. If each key needs its own frame,
-simulate one key at a time. For custom window options, call
+drain ready tasks or deliver a display tick. On the app or visual context,
+call `run_until_parked()` to drain ready tasks and `run_frame()` to deliver
+one tick to each scheduled window. Neither advances virtual time.
+Platform input simulation still delivers a pending frame before hit testing.
+`simulate_keystrokes` and `simulate_input` drain tasks after the sequence,
+not between keys. If each key needs its own frame, simulate one key at a
+time and call `run_frame()` after each one. For custom window options, call
 `cx.application_handle().open_window(options, ...)` on `TestAppContext` and
 wrap the resulting handle in a `VisualTestContext`.
 
