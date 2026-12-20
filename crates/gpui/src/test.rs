@@ -51,9 +51,7 @@ pub(crate) fn default_seed() -> u64 {
 }
 
 pub(crate) fn new_scheduler(seed: u64) -> Arc<TestScheduler> {
-    let mut config = TestSchedulerConfig::with_seed(seed);
-    config.timeout_ticks = 0..=1000;
-    Arc::new(TestScheduler::new(config))
+    Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)))
 }
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed

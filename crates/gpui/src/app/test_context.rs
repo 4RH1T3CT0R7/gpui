@@ -1,7 +1,7 @@
 use crate::{
-    Action, AnyWindowHandle, App, AppAccessError, AppContext, Application, ApplicationHandle,
-    AssetSource, AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty,
-    EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
+    Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
+    AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty, EventEmitter,
+    ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Point, Render, Result, Size, Task, TestBackgroundExecutorExt as _,
     TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
@@ -12,13 +12,12 @@ use anyhow::{anyhow, bail};
 use futures::StreamExt;
 use gpui_scheduler::TestScheduler;
 
-use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
+use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 pub(super) struct TestRuntime<P> {
     pub(super) app: ApplicationHandle,
     pub(super) platform: Rc<P>,
     scheduler: Arc<TestScheduler>,
-    cleanup: RefCell<Option<Vec<Box<dyn FnOnce()>>>>,
 }
 
 impl<P: Platform + 'static> TestRuntime<P> {
@@ -26,56 +25,17 @@ impl<P: Platform + 'static> TestRuntime<P> {
         scheduler: Arc<TestScheduler>,
         assets: Arc<dyn AssetSource>,
         build_platform: impl FnOnce(ForegroundExecutor) -> Rc<P>,
-    ) -> Self {
+    ) -> Rc<Self> {
         let platform = build_platform(scheduler.foreground().into());
         let application = Application::with_platform(platform.clone())
             .with_shared_assets(assets)
             .with_http_client(http_client::FakeHttpClient::with_404_response())
             .with_quit_mode(crate::QuitMode::Explicit);
-        Self {
+        Rc::new(Self {
             platform,
             scheduler,
             app: application.run_embedded(|_| {}),
-            cleanup: RefCell::new(Some(Vec::new())),
-        }
-    }
-}
-
-impl<P> TestRuntime<P> {
-    fn quit(&self) {
-        let Some(callbacks) = self.cleanup.take() else {
-            return;
-        };
-        let cleanup = move || {
-            for callback in callbacks {
-                callback();
-            }
-        };
-        match self.app.check_can_update() {
-            Ok(()) => Self::finish_quit(&self.app, cleanup),
-            Err(AppAccessError::Borrowed { .. }) => {
-                let app = self.app.clone();
-                self.app
-                    .foreground_executor()
-                    .spawn(async move { Self::finish_quit(&app, cleanup) })
-                    .detach();
-            }
-            Err(AppAccessError::Quitting | AppAccessError::Released) => cleanup(),
-        }
-    }
-
-    fn finish_quit(app: &ApplicationHandle, cleanup: impl FnOnce()) {
-        cleanup();
-        app.read(App::quit);
-        app.background_executor().run_until_parked();
-    }
-}
-
-impl<P> Drop for TestRuntime<P> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            self.quit();
-        }
+        })
     }
 }
 
@@ -160,16 +120,14 @@ impl TestAppBuilder {
         let runtime = TestRuntime::start(scheduler, self.assets, |executor| {
             TestPlatform::with_resources(executor, self.text_system, self.renderer_factory)
         });
-        TestAppContext {
-            runtime: Rc::new(runtime),
-            fn_name,
-        }
+        TestAppContext { runtime, fn_name }
     }
 }
 
 /// A context for driving an embedded application with a deterministic scheduler.
-/// `#[gpui::test]` calls [`Self::quit`] at teardown. Manually created apps
-/// shut down when their last context drops or when explicitly quit.
+/// `#[gpui::test]` shuts down the apps it supplies after the test returns.
+/// For manually created apps, see [`Self::quit`]. Dropping a context only
+/// releases its ownership of the app.
 #[derive(Clone)]
 pub struct TestAppContext {
     runtime: Rc<TestRuntime<TestPlatform>>,
@@ -241,20 +199,12 @@ impl TestAppContext {
         })
     }
 
-    /// Runs cleanup and requests shutdown once across all clones. If called
-    /// during app access, drive the scheduler after that access returns.
+    /// Requests shutdown through the platform, just like [`App::quit`].
+    ///
+    /// Call [`Self::run_until_parked`] outside app reads and updates, before
+    /// dropping the context, to run [`App::on_app_quit`] observers.
     pub fn quit(&self) {
-        self.runtime.quit();
-    }
-
-    /// Register cleanup before app shutdown. Runs immediately if quit has
-    /// already been requested.
-    pub fn on_quit(&mut self, f: impl FnOnce() + 'static) {
-        if let Some(callbacks) = self.runtime.cleanup.borrow_mut().as_mut() {
-            callbacks.push(Box::new(f));
-            return;
-        }
-        f();
+        self.platform().quit();
     }
 
     /// Returns an executor (for running tasks in the background)
@@ -893,7 +843,6 @@ mod tests {
             cx.notify();
             cx.emit(1);
         });
-        cx.quit();
         drop(entity);
         drop(cx);
 
@@ -944,7 +893,7 @@ mod tests {
         second.update(|window, _| assert!(window.root::<Empty>().flatten().is_some()));
     }
 
-    fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
+    fn expect_shutdown(app: &App) {
         let completed = Rc::new(DropGuard::new(Cell::new(false), |completed| {
             assert!(
                 completed.get() || std::thread::panicking(),
@@ -952,25 +901,10 @@ mod tests {
             );
         }));
         app.on_app_quit(move |_| {
-            check_cleanup();
             let completed = completed.clone();
             async move { completed.set(true) }
         })
         .detach();
-    }
-
-    fn expect_test_shutdown(cx: &mut TestAppContext) {
-        let cleanup_ran = Rc::new(Cell::new(false));
-        let flag = cleanup_ran.clone();
-        cx.on_quit(move || flag.set(true));
-        cx.read(|app| {
-            expect_shutdown(app, move || {
-                assert!(
-                    cleanup_ran.get(),
-                    "test cleanup must run before app shutdown"
-                );
-            })
-        });
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1010,14 +944,14 @@ mod tests {
         executor.forbid_parking();
     }
 
-    #[gpui::test]
+    #[gpui::test(seeds(0, 3085))]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
-        expect_test_shutdown(cx);
+        cx.read(expect_shutdown);
     }
 
     #[gpui::test]
     fn cloned_context_keeps_its_session(cx: &mut TestAppContext) {
-        let mut clone = cx.clone();
+        let clone = cx.clone();
         assert!(std::ptr::eq(
             clone.foreground_executor(),
             cx.foreground_executor()
@@ -1027,8 +961,7 @@ mod tests {
             cx.background_executor()
         ));
         cx.read(|app| clone.read(|cloned_app| assert!(std::ptr::eq(app, cloned_app))));
-        expect_test_shutdown(&mut clone);
-        drop(clone);
+        clone.read(expect_shutdown);
     }
 
     #[gpui::test]
@@ -1058,6 +991,7 @@ mod tests {
         cx.read(|app| new_app.read(|new_app| assert!(!std::ptr::eq(app, new_app))));
         let window = other.add_window(|_, _| crate::Empty);
         new_app.quit();
+        new_app.run_until_parked();
         assert_eq!(other.windows(), vec![window.into()]);
     }
 
@@ -1198,119 +1132,48 @@ mod tests {
     }
 
     #[test]
-    fn last_test_context_drop_runs_cleanup_before_shutdown() {
-        let mut cx = TestAppContext::single();
-        let last = cx.clone();
-        let cleaned = Rc::new(Cell::new(false));
-        cx.on_quit({
-            let cleaned = cleaned.clone();
-            move || cleaned.set(true)
-        });
-        expect_test_shutdown(&mut cx);
-        drop(cx);
-        assert!(!cleaned.get());
-        drop(last);
-        assert!(cleaned.get());
-    }
-
-    #[gpui::test]
-    fn quit_runs_cleanup_before_flushing_pending_effects(cx: &mut TestAppContext) {
-        use crate::AppContext as _;
-
-        let released = Rc::new(Cell::new(false));
-        let entity = cx.new(|cx| {
-            let released = released.clone();
-            cx.on_release(move |_, _| released.set(true)).detach();
-        });
-        drop(entity);
-
-        cx.on_quit({
-            let released = released.clone();
-            move || assert!(!released.get())
+    fn manual_quit_is_a_platform_request() {
+        let cx = TestAppContext::single();
+        let completed = Rc::new(Cell::new(false));
+        cx.read(|app| {
+            let completed = completed.clone();
+            app.on_app_quit(move |_| {
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
         });
         cx.quit();
-        assert!(released.get());
+        assert!(!completed.get());
+        cx.run_until_parked();
+        assert!(completed.get());
     }
 
     #[gpui::test]
-    fn explicit_quit_does_not_drain_other_apps_again(cx: &mut TestAppContext) {
-        let mut other = cx.new_app();
-        let clone = other.clone();
-        other.on_quit(move || clone.quit());
-        expect_test_shutdown(&mut other);
-        other.quit();
-
-        let ran = Rc::new(Cell::new(false));
-        let flag = ran.clone();
-        cx.foreground_executor()
-            .spawn(async move { flag.set(true) })
+    fn dropping_a_sibling_does_not_request_shutdown_or_run_tasks(cx: &mut TestAppContext) {
+        let other = cx.new_app();
+        let handle = other.application_handle().clone();
+        let completed = Rc::new(Cell::new(false));
+        other.read(|app| {
+            let completed = completed.clone();
+            app.on_app_quit(move |_| {
+                completed.set(true);
+                async {}
+            })
             .detach();
-        other.quit();
-        drop(other);
-        assert!(!ran.get());
+        });
+        let ran = Rc::new(Cell::new(false));
+        cx.update(|app| {
+            let flag = ran.clone();
+            app.spawn(async move |cx| cx.update(|_| flag.set(true)))
+                .detach();
+            drop(other);
+            assert!(!ran.get());
+        });
         cx.run_until_parked();
         assert!(ran.get());
-    }
-
-    #[gpui::test]
-    fn explicit_quit_during_access_defers_pending_cleanup(cx: &mut TestAppContext) {
-        let cleaned = Rc::new(Cell::new(false));
-        cx.on_quit({
-            let cleaned = cleaned.clone();
-            move || cleaned.set(true)
-        });
-        expect_test_shutdown(cx);
-
-        cx.update(|_| {
-            cx.quit();
-            assert!(!cleaned.get());
-        });
-        assert!(!cleaned.get());
-
-        let late_cleanup = Rc::new(Cell::new(false));
-        cx.on_quit({
-            let late_cleanup = late_cleanup.clone();
-            move || late_cleanup.set(true)
-        });
-        assert!(late_cleanup.get());
-        assert!(!cleaned.get());
-
-        cx.run_until_parked();
-        assert!(cleaned.get());
-    }
-
-    #[test]
-    fn last_owner_drop_during_access_quits_on_the_next_scheduler_turn() {
-        for during_update in [true, false] {
-            let mut cx = TestAppContext::single();
-            let handle = cx.application_handle().clone();
-            let weak = handle.to_async();
-            let executor = cx.executor();
-            let cleaned = Rc::new(Cell::new(false));
-            let flag = cleaned.clone();
-            cx.on_quit(move || flag.set(true));
-            expect_test_shutdown(&mut cx);
-            if during_update {
-                handle.update(|_| {
-                    drop(cx);
-                    assert!(!cleaned.get());
-                });
-            } else {
-                handle.read(|_| {
-                    handle.read(|_| drop(cx));
-                    assert!(!cleaned.get());
-                });
-            }
-            drop(handle);
-            assert!(!cleaned.get());
-            assert!(weak.try_read(|_| ()).is_ok());
-            executor.run_until_parked();
-            assert!(cleaned.get());
-            assert!(matches!(
-                weak.try_read(|_| ()),
-                Err(crate::AppAccessError::Released)
-            ));
-        }
+        assert!(!completed.get());
+        drop(handle);
     }
 
     #[test]
@@ -1335,7 +1198,7 @@ mod tests {
         assert!(!completed.get());
         assert!(window.entity(&last_visual).is_ok());
         drop(last_visual);
-        assert!(completed.get());
+        assert!(!completed.get());
     }
 
     #[gpui::test]
@@ -1376,12 +1239,12 @@ mod tests {
 
     #[gpui::test]
     fn borrowed_app_runs_shutdown(cx: &mut App) {
-        expect_shutdown(cx, || {});
+        expect_shutdown(cx);
     }
 
     #[gpui::property_test(config = proptest::test_runner::Config { cases: 1, ..Default::default() })]
     fn property_test_runs_shutdown(cx: &mut TestAppContext) {
-        expect_test_shutdown(cx);
+        cx.read(expect_shutdown);
     }
 
     #[gpui::test]

@@ -147,12 +147,6 @@ impl ApplicationHandle {
         self.cell.try_update(update)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[track_caller]
-    fn check_can_update(&self) -> Result<(), AppAccessError> {
-        self.cell.check_can_update()
-    }
-
     /// Opens a window immediately between turns of the embedded event loop.
     /// The builder can borrow from the caller. During an update, use
     /// [`App::open_window`] to queue a request instead.

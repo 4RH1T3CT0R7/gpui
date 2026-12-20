@@ -77,7 +77,6 @@ fn visual_contexts_share_the_app_without_borrowing_the_parent() {
     drop(first);
     drop(second);
     drop(root);
-    cx.quit();
     drop(cx);
     assert!(matches!(
         weak.try_read(|_| ()),

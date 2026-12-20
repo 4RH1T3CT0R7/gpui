@@ -39,6 +39,12 @@ In a plain `#[test]`, create a context with `TestAppContext::single()`. Use
 or a renderer factory. For screenshots, use `cx.open_headless_window(...)` and
 `cx.capture_screenshot(...)` with a renderer configured.
 
+`#[gpui::test]` shuts down the apps it supplies when the test returns. If you
+create an app yourself, including with `cx.new_app()`, dropping the context
+doesn't run quit observers. To test shutdown, call `cx.quit()` and then
+`cx.run_until_parked()` outside any app read or update. Keep the context alive
+until the scheduler processes the request.
+
 Use `VisualTestContext` to test window behavior or rendered elements.
 `cx.add_empty_window()` returns an owned visual context, and
 `cx.add_window_view(...)` returns the root entity and an owned visual context.

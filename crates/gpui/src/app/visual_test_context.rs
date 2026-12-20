@@ -48,9 +48,7 @@ impl VisualTestAppContext {
         let runtime = TestRuntime::start(scheduler, asset_source, |executor| {
             Rc::new(VisualTestPlatform::with_executor(platform, executor))
         });
-        Self {
-            runtime: Rc::new(runtime),
-        }
+        Self { runtime }
     }
 
     /// The embedded application driven by this context.

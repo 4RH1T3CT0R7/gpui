@@ -136,7 +136,8 @@ mod tests {
         cx.run_until_parked();
         assert!(polled.get());
         assert!(!quit.get());
-        drop(cx);
+        cx.quit();
+        cx.run_until_parked();
         assert!(quit.get());
     }
 }

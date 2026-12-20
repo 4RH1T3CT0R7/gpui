@@ -9,8 +9,6 @@ import entity and executor helpers.
 and replace `cx.app.borrow()` and `cx.app.borrow_mut()` with
 `cx.read_app(|app| ...)` and `cx.update_app(|app| ...)`. To keep a handle
 from a `TestAppContext`, use `cx.application_handle().clone()`.
-`TestAppContext` and `VisualTestAppContext` request shutdown
-when their last owner is dropped.
 
 Call `set_image_decoder`, `set_name`, `disable_accessibility` and
 `refresh_windows` (formerly `refresh`) on the app inside `cx.update(...)`.
