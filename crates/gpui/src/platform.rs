@@ -2402,54 +2402,102 @@ impl PlatformInputHandler {
         self.handler.replace_text_in_range(None, input, window, cx);
     }
 
-    pub fn compute_ime_candidate_bounds(
-        marked_range: Option<Range<usize>>,
-        selection: &UTF16Selection,
-        mut bounds_for_range: impl FnMut(Range<usize>) -> Option<Bounds<Pixels>>,
-    ) -> Option<Bounds<Pixels>> {
-        if let Some(marked_range) = marked_range {
-            // Default to the start of the marked (composing) range.
-            let mut line_start = marked_range.start;
-
-            // Walk backward from the caret looking for a line break. A change in
-            // the Y coordinate means we crossed into the previous visual line, so
-            // the line start is one position after the break point.
-            let caret = selection.range.end;
-            if let Some(caret_bounds) = bounds_for_range(caret..caret) {
-                for i in (marked_range.start..caret).rev() {
-                    if let Some(b) = bounds_for_range(i..i) {
-                        if (b.origin.y - caret_bounds.origin.y).abs() > px(0.1) {
-                            line_start = i + 1;
-                            break;
-                        }
-                    }
-                }
-            }
-            bounds_for_range(line_start..line_start)
+    /// The caret, or the start of the clause selected inside a composition.
+    fn ime_caret(selection: &UTF16Selection) -> Range<usize> {
+        let offset = if selection.reversed {
+            selection.range.start
         } else {
-            // No active composition — use the selection endpoint.
-            let offset = if selection.reversed {
-                selection.range.start
-            } else {
-                selection.range.end
-            };
-            bounds_for_range(offset..offset)
+            selection.range.end
+        };
+        offset..offset
+    }
+
+    fn ime_anchor(marked: Option<Range<usize>>, selection: &UTF16Selection) -> Range<usize> {
+        match marked {
+            Some(_) if !selection.range.is_empty() => selection.range.start..selection.range.start,
+            _ => Self::ime_caret(selection),
         }
     }
 
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
-        Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
-        })
+        let anchor = Self::ime_anchor(marked_range, &selection);
+        self.handler.bounds_for_range(anchor, window, cx)
     }
 
+    /// The caret rectangle to report to an input method.
     pub fn ime_candidate_bounds(&mut self) -> Option<Bounds<Pixels>> {
         let marked_range = self.marked_text_range();
         let selection = self.selected_text_range(true)?;
-        Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.bounds_for_range(range)
+        self.bounds_for_range(Self::ime_anchor(marked_range, &selection))
+    }
+
+    /// Replaces the bytes `before` and `after` the selection, which may include
+    /// marked text, with `text`. Lengths that split a character are rounded
+    /// towards the selection.
+    pub fn replace_surrounding_text(&mut self, before: usize, after: usize, text: &str) {
+        let Some(selection) = self.selected_text_range(true) else {
+            return;
+        };
+        let around = self.marked_text_range().unwrap_or(selection.range);
+        let length = self.text_length_utf16().unwrap_or(around.end);
+        let mut adjusted = None;
+        let head = self
+            .text_for_range(
+                around.start.saturating_sub(before)..around.start,
+                &mut adjusted,
+            )
+            .unwrap_or_default();
+        let tail_end = around.end.saturating_add(after).min(length);
+        let tail = self
+            .text_for_range(around.end..tail_end, &mut adjusted)
+            .unwrap_or_default();
+        let start = around.start - utf16_units_within(head.chars().rev(), before);
+        let end = around.end + utf16_units_within(tail.chars(), after);
+        self.replace_text_in_range(Some(start..end), text);
+    }
+
+    /// Text around the selection without marked text, at most `limit` bytes,
+    /// with the byte offsets of the caret and of the selection anchor.
+    pub fn surrounding_text(&mut self, limit: usize) -> Option<(String, usize, usize)> {
+        let selection = self.selected_text_range(true)?;
+        let around = match self.marked_text_range() {
+            Some(marked) => marked,
+            None => selection.range.clone(),
+        };
+        let composing = self.marked_text_range().is_some();
+        let length = self.text_length_utf16()?;
+        let mut adjusted = None;
+        let selected = if composing {
+            String::new()
+        } else {
+            self.text_for_range(around.clone(), &mut adjusted)?
+        };
+        let room = limit.checked_sub(selected.len())? / 2;
+        let head = self.text_for_range(
+            around.start.saturating_sub(room)..around.start,
+            &mut adjusted,
+        )?;
+        let tail = self.text_for_range(
+            around.end..around.end.saturating_add(room).min(length),
+            &mut adjusted,
+        )?;
+        let mut skip = head.len().saturating_sub(room);
+        while !head.is_char_boundary(skip) {
+            skip += 1;
+        }
+        let mut keep = tail.len().min(room);
+        while !tail.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let head = &head[skip..];
+        let (start, end) = (head.len(), head.len() + selected.len());
+        let text = [head, &selected, &tail[..keep]].concat();
+        Some(if selection.reversed && !composing {
+            (text, start, end)
+        } else {
+            (text, end, start)
         })
     }
 
@@ -2570,6 +2618,19 @@ impl PlatformInputHandler {
             .ok()
             .flatten()
     }
+}
+
+fn utf16_units_within(chars: impl Iterator<Item = char>, bytes: usize) -> usize {
+    let mut left = bytes;
+    let mut units = 0;
+    for c in chars {
+        let Some(rest) = left.checked_sub(c.len_utf8()) else {
+            break;
+        };
+        left = rest;
+        units += c.len_utf16();
+    }
+    units
 }
 
 /// A struct representing a selection in a text buffer, in UTF16 characters.

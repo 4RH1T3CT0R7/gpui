@@ -502,6 +502,174 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn surrounding_text_uses_bytes_and_skips_marked_text(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| TextTestView {
+            focus_handle: cx.focus_handle(),
+            text: "aé😀日b".into(),
+            selection: 4..4,
+            marked: None,
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.test_window(window.into());
+        cx.update_window(window.into(), |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        use crate::PlatformWindow as _;
+        let mut handler = test_window.take_input_handler().unwrap();
+        assert_eq!(
+            handler.surrounding_text(4000),
+            Some(("aé😀日b".into(), 7, 7))
+        );
+        assert_eq!(handler.surrounding_text(10), Some(("😀日b".into(), 4, 4)));
+
+        view.update(cx, |view, _| view.selection = 1..4);
+        assert_eq!(
+            handler.surrounding_text(4000),
+            Some(("aé😀日b".into(), 7, 1))
+        );
+        assert_eq!(handler.surrounding_text(5), None);
+
+        view.update(cx, |view, _| {
+            view.marked = Some(1..4);
+            view.selection = 4..4;
+        });
+        assert_eq!(handler.surrounding_text(4000), Some(("a日b".into(), 1, 1)));
+
+        handler.replace_surrounding_text(1, 3, "x");
+        assert_eq!(view.read_with(cx, |view, _| view.text.clone()), "xb");
+
+        view.update(cx, |view, _| {
+            view.text = "日😀".into();
+            view.selection = 3..3;
+        });
+        handler.replace_surrounding_text(5, 9, "");
+        assert_eq!(view.read_with(cx, |view, _| view.text.clone()), "日");
+    }
+
+    struct TextTestView {
+        focus_handle: FocusHandle,
+        text: String,
+        selection: Range<usize>,
+        marked: Option<Range<usize>>,
+    }
+
+    impl TextTestView {
+        fn slice(&self, range: Range<usize>) -> String {
+            let units: Vec<u16> = self.text.encode_utf16().collect();
+            String::from_utf16_lossy(&units[range])
+        }
+    }
+
+    impl Render for TextTestView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.entity();
+            let focus_handle = self.focus_handle.clone();
+            div().size_full().track_focus(&self.focus_handle).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus_handle,
+                            ElementInputHandler::new(bounds, view),
+                            cx,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    impl EntityInputHandler for TextTestView {
+        fn text_for_range(
+            &mut self,
+            range: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<String> {
+            Some(self.slice(range))
+        }
+
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<UTF16Selection> {
+            Some(UTF16Selection {
+                range: self.selection.clone(),
+                reversed: false,
+            })
+        }
+
+        fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+            self.marked.clone()
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+            self.marked = None;
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            range: Option<Range<usize>>,
+            text: &str,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+            let range = range.unwrap_or(self.selection.clone());
+            let length = self.text.encode_utf16().count();
+            self.text = [
+                self.slice(0..range.start).as_str(),
+                text,
+                self.slice(range.end..length).as_str(),
+            ]
+            .concat();
+            let caret = range.start + text.encode_utf16().count();
+            self.selection = caret..caret;
+            self.marked = None;
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: Bounds<Pixels>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: crate::Point<Pixels>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<usize> {
+            None
+        }
+
+        fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+            Some(self.text.encode_utf16().count())
+        }
+    }
+
     struct ConfigurationTestView {
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
