@@ -465,6 +465,10 @@ impl WindowsWindowInner {
         self.state.pending_caption_cancel.set(None);
         // SAFETY: The receiving HWND belongs to this UI thread.
         unsafe { SetCapture(handle) };
+        if self.state.ime_composing.get() {
+            self.cancel_ime_composition(handle);
+            self.with_input_handler(|input_handler| input_handler.unmark_text());
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -698,59 +702,78 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_rect(&self) -> Option<RECT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
-            let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            let bounds = input_handler.ime_candidate_bounds()?;
+            Some(ime_caret_rect(bounds, scale_factor))
         })
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
-        if let Some(caret_position) = self.retrieve_caret_position() {
-            self.update_ime_position(handle, caret_position);
+        if let Some(caret) = self.retrieve_caret_rect() {
+            self.update_ime_position(handle, caret);
         }
         Some(0)
     }
 
-    pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(super) fn update_ime_position(&self, handle: HWND, caret: RECT) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
+        };
+        let origin = POINT {
+            x: caret.left,
+            y: caret.top,
         };
         unsafe {
             ImmSetCompositionWindow(
                 *ctx,
                 &COMPOSITIONFORM {
                     dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
+                    ptCurrentPos: origin,
                     ..Default::default()
                 },
             )
             .ok()
             .log_err();
 
-            ImmSetCandidateWindow(
+            if ImmSetCandidateWindow(
                 *ctx,
                 &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: origin,
+                    rcArea: caret,
                     ..Default::default()
                 },
             )
             .ok()
-            .log_err();
+            .log_err()
+            .is_some()
+            {
+                log::trace!(
+                    "native caret {} {} {} {}",
+                    caret.left,
+                    caret.top,
+                    caret.right,
+                    caret.bottom
+                );
+            }
         }
     }
 
     fn update_ime_enabled(&self, handle: HWND) {
-        let ime_enabled = self
-            .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
-            .unwrap_or(false);
+        let (focus, ime_enabled, marked) = self
+            .with_input_handler(|input_handler| {
+                (
+                    input_handler.focus_id(),
+                    input_handler.query_accepts_text_input(),
+                    input_handler.marked_text_range().is_some(),
+                )
+            })
+            .unwrap_or_default();
+        let refocused = self.state.ime_focus.replace(focus) != focus;
+        if refocused || !marked {
+            self.cancel_ime_composition(handle);
+        }
         if ime_enabled == self.state.ime_enabled.get() {
             return;
         }
@@ -763,12 +786,8 @@ impl WindowsWindowInner {
             } else {
                 // The IME context is per-thread, so without this check a change in this
                 // window's text input state could commit an IME composition happening in another window.
-                if GetFocus() == handle
-                    && let Some(ctx) = ImeContext::get(handle)
-                {
-                    ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_COMPLETE, 0)
-                        .ok()
-                        .log_err();
+                if GetFocus() == handle {
+                    finish_ime_composition(handle, CPS_COMPLETE);
                 }
                 ImmAssociateContextEx(handle, HIMC::default(), 0)
                     .ok()
@@ -777,7 +796,20 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Drops the native composition after the application ended it or moved the
+    /// focus, so its text cannot reach the next field.
+    fn cancel_ime_composition(&self, handle: HWND) {
+        if self.state.ime_composing.replace(false) {
+            self.state.ime_cancelling.set(true);
+            finish_ime_composition(handle, CPS_CANCEL);
+            self.state.ime_cancelling.set(false);
+        }
+    }
+
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        if self.state.ime_cancelling.get() {
+            return Some(0);
+        }
         let ctx = ImeContext::get(handle)?;
         self.handle_ime_composition_inner(*ctx, lparam)
     }
@@ -785,6 +817,7 @@ impl WindowsWindowInner {
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
+            self.state.ime_composing.set(false);
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
             self.with_input_handler(|input_handler| {
@@ -793,6 +826,7 @@ impl WindowsWindowInner {
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
+                self.state.ime_composing.set(false);
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
                     input_handler
@@ -801,6 +835,7 @@ impl WindowsWindowInner {
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                self.state.ime_composing.set(!comp_string.is_empty());
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
                         let cursor_pos = retrieve_composition_cursor_position(ctx);
@@ -1804,6 +1839,26 @@ where
     }
 }
 
+/// The caret in physical pixels, rounded the way quads are painted.
+pub(super) fn ime_caret_rect(bounds: Bounds<Pixels>, scale_factor: f32) -> RECT {
+    let snap = |edge: Pixels| (edge.as_f32() * scale_factor).round() as i32;
+    let (left, top) = (snap(bounds.left()), snap(bounds.top()));
+    RECT {
+        left,
+        top,
+        right: snap(bounds.right()).max(left + 1),
+        bottom: snap(bounds.bottom()).max(top + 1),
+    }
+}
+
+fn finish_ime_composition(handle: HWND, action: NOTIFY_IME_INDEX) {
+    if let Some(ctx) = ImeContext::get(handle) {
+        unsafe { ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, action, 0) }
+            .ok()
+            .log_err();
+    }
+}
+
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
     unsafe {
         let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
@@ -1893,11 +1948,31 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{hidden_titlebar_getobject_result, ime_caret_rect};
+    use gpui::{Bounds, point, px, size};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
         UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
     };
+
+    #[test]
+    fn ime_caret_rect_matches_the_painted_pixels() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for step in 0..40 {
+                let x = 10.0 + step as f32 * 0.13;
+                let bounds = Bounds::new(point(px(x), px(x + 7.3)), size(px(1.0), px(17.2)));
+                let rect = ime_caret_rect(bounds, scale);
+                for (reported, painted) in [
+                    (rect.left, bounds.left()),
+                    (rect.top, bounds.top()),
+                    (rect.right, bounds.right()),
+                    (rect.bottom, bounds.bottom()),
+                ] {
+                    assert!((reported as f32 / scale - painted.as_f32()).abs() <= 0.51 / scale);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {

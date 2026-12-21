@@ -47,6 +47,7 @@ use crate::util::{
     windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
+use crate::window::events::ime_caret_rect;
 use gpui::*;
 
 pub(crate) use registry::WindowRegistry;
@@ -168,6 +169,9 @@ struct WindowsWindowState {
     frame_signal: Arc<PlatformFrameSignal>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
+    ime_composing: Cell<bool>,
+    ime_cancelling: Cell<bool>,
+    ime_focus: Cell<Option<FocusId>>,
     pending_surrogate: Cell<Option<u16>>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
@@ -263,6 +267,9 @@ impl WindowsWindowState {
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
+            ime_composing: Cell::new(false),
+            ime_cancelling: Cell::new(false),
+            ime_focus: Cell::new(None),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -1313,15 +1320,8 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
-
-        self.inner
-            .update_ime_position(self.inner.hwnd, caret_position);
+        let caret = ime_caret_rect(bounds, self.state.scale_factor.get());
+        self.inner.update_ime_position(self.inner.hwnd, caret);
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
