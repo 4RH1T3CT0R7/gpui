@@ -1,10 +1,11 @@
 use super::*;
-use gpui::{CustomPass, PaintCustom};
+use gpui::{AtlasTile, CustomPass, PaintCustom};
 use objc2_metal::{MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect};
 use std::{collections::HashMap, rc::Rc};
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Source = &'static str;
 
 #[derive(Default)]
@@ -19,7 +20,7 @@ struct Draw {
     uniforms: Box<[f32]>,
     vertices: Box<[f32]>,
     count: usize,
-    input: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    inputs: [Option<Texture>; 2],
     sampler: Sampler,
 }
 
@@ -38,6 +39,25 @@ impl MetalRenderer {
         scene: &mut Scene,
         pass: CustomPass<'_>,
         input: Option<&ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<()> {
+        self.paint_inputs(scene, pass, [input.map(Message::retain), None])
+    }
+
+    pub fn paint_tiles(
+        &mut self,
+        scene: &mut Scene,
+        pass: CustomPass<'_>,
+        tiles: [&AtlasTile; 2],
+    ) -> Result<()> {
+        let inputs = tiles.map(|tile| self.sprite_atlas.metal_texture(tile.texture_id));
+        self.paint_inputs(scene, pass, inputs)
+    }
+
+    fn paint_inputs(
+        &mut self,
+        scene: &mut Scene,
+        pass: CustomPass<'_>,
+        inputs: [Option<Texture>; 2],
     ) -> Result<()> {
         anyhow::ensure!(
             (1..1024).contains(&pass.uniforms.len()) && pass.vertices.len() < 1024,
@@ -79,7 +99,7 @@ impl MetalRenderer {
             uniforms: pass.uniforms.into(),
             vertices: pass.vertices.into(),
             count: pass.vertex_count as usize,
-            input: input.map(Message::retain),
+            inputs,
             sampler: cache.sampler.clone().context("creating custom sampler")?,
         });
         scene.insert_primitive(PaintCustom {
@@ -135,7 +155,9 @@ pub(super) fn draw(
                     5,
                 );
             }
-            encoder.setFragmentTexture_atIndex(draw.input.as_deref(), 0);
+            for (index, input) in draw.inputs.iter().enumerate() {
+                encoder.setFragmentTexture_atIndex(input.as_deref(), index);
+            }
             encoder.setFragmentSamplerState_atIndex(Some(&draw.sampler), 0);
             encoder.drawPrimitives_vertexStart_vertexCount(
                 MTLPrimitiveType::Triangle,
