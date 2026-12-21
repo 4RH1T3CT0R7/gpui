@@ -518,6 +518,21 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
+        self.encode_scene(scene, texture, viewport_size, &command_buffer)?;
+        Ok(command_buffer)
+    }
+
+    pub fn encode_scene(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -536,7 +551,8 @@ impl MetalRenderer {
             )
         })?;
         let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
+        self.draw_primitives_to_texture(
+            command_buffer,
             scene,
             &instance_bindings,
             texture,
@@ -563,7 +579,7 @@ impl MetalRenderer {
             command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
         }
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     /// Renders the scene to a texture and returns the pixel data as a BGRA image.
@@ -701,21 +717,18 @@ impl MetalRenderer {
 
     fn draw_primitives_to_texture(
         &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         scene: &Scene,
         instance_bindings: &InstanceBindings,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
+    ) -> Result<()> {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
+            command_buffer,
             texture,
             &depth_texture,
             viewport_size,
@@ -823,7 +836,7 @@ impl MetalRenderer {
 
         command_encoder.endEncoding();
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     fn depth_texture_matching(
