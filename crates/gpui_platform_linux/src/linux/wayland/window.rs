@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
+    mem,
     ops::Range,
     ptr::NonNull,
     rc::Rc,
@@ -37,7 +38,7 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
@@ -122,6 +123,7 @@ pub(super) struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    ime_focus: Option<FocusId>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -666,6 +668,7 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
+            ime_focus: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -775,11 +778,20 @@ enum FrameLoop {
 }
 
 pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
+
+/// The protocol allows at most 4000 bytes.
+const SURROUNDING_TEXT_LIMIT: usize = 4000;
+
 pub(crate) enum ImeInput {
     InsertText(String),
     SetMarkedText(String, Option<Range<usize>>),
     UnmarkText,
     DeleteText,
+    ReplaceSurrounding {
+        before: usize,
+        after: usize,
+        text: String,
+    },
 }
 
 impl Drop for WaylandWindow {
@@ -1086,16 +1098,31 @@ impl WaylandWindowStatePtr {
             return;
         }
         let client = state.client.clone();
+        let mut focus = None;
         let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
+            focus = input_handler.focus_id();
             self.state.borrow_mut().input_handler = Some(input_handler);
             accepts_text_input
         } else {
             drop(state);
             false
         };
+        let refocused = {
+            let mut state = self.state.borrow_mut();
+            mem::replace(&mut state.ime_focus, focus) != focus
+        };
         if Some(ime_enabled) == client.ime_enabled() {
+            if ime_enabled {
+                if refocused || (client.is_composing() && !self.is_marked()) {
+                    client.restart_ime();
+                }
+                client.update_surrounding_text(self.surrounding_text());
+                if let Some(area) = self.get_ime_area() {
+                    client.update_ime_position(area);
+                }
+            }
             return;
         }
 
@@ -1473,9 +1500,42 @@ impl WaylandWindowStatePtr {
                         input_handler.replace_text_in_range(Some(marked), "");
                     }
                 }
+                ImeInput::ReplaceSurrounding {
+                    before,
+                    after,
+                    text,
+                } => {
+                    input_handler.replace_surrounding_text(before, after, &text);
+                }
             }
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
+    }
+
+    /// Whether the focused field accepts composition. Password fields do not.
+    pub(crate) fn accepts_ime(&self) -> bool {
+        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
+            return false;
+        };
+        let accepts = input_handler.query_accepts_text_input();
+        self.state.borrow_mut().input_handler = Some(input_handler);
+        accepts
+    }
+
+    pub(crate) fn surrounding_text(&self) -> Option<(String, usize, usize)> {
+        let mut input_handler = self.state.borrow_mut().input_handler.take()?;
+        let surrounding = input_handler.surrounding_text(SURROUNDING_TEXT_LIMIT);
+        self.state.borrow_mut().input_handler = Some(input_handler);
+        surrounding
+    }
+
+    fn is_marked(&self) -> bool {
+        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
+            return false;
+        };
+        let marked = input_handler.marked_text_range().is_some();
+        self.state.borrow_mut().input_handler = Some(input_handler);
+        marked
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {

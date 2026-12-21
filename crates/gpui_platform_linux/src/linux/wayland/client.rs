@@ -2,6 +2,7 @@ use std::{
     cell::{RefCell, RefMut},
     fs::File,
     hash::Hash,
+    mem,
     ops::Range,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
@@ -133,10 +134,10 @@ struct ImeCursorRectangle {
 impl From<Bounds<Pixels>> for ImeCursorRectangle {
     fn from(bounds: Bounds<Pixels>) -> Self {
         Self {
-            x: bounds.origin.x.as_f32() as i32,
-            y: bounds.origin.y.as_f32() as i32,
-            width: bounds.size.width.as_f32() as i32,
-            height: bounds.size.height.as_f32() as i32,
+            x: bounds.left().as_f32().floor() as i32,
+            y: bounds.top().as_f32().floor() as i32,
+            width: bounds.size.width.as_f32().ceil() as i32,
+            height: bounds.size.height.as_f32().ceil() as i32,
         }
     }
 }
@@ -172,15 +173,16 @@ fn update_ime_cursor_rectangle(
     text_input: &impl ImeCursorRectangleSink,
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
-) {
+) -> bool {
     let cursor_rectangle = ImeCursorRectangle::from(bounds);
     if *last_ime_cursor_rectangle == Some(cursor_rectangle) {
-        return;
+        return false;
     }
 
     *last_ime_cursor_rectangle = Some(cursor_rectangle);
     set_ime_cursor_rectangle(text_input, cursor_rectangle);
     text_input.commit_ime_state();
+    true
 }
 
 fn set_ime_cursor_rectangle_after_done(
@@ -188,11 +190,12 @@ fn set_ime_cursor_rectangle_after_done(
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
     should_commit: bool,
-) {
+) -> bool {
     if should_commit {
-        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds);
+        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds)
     } else {
         set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
+        false
     }
 }
 
@@ -373,8 +376,10 @@ pub(crate) struct WaylandClientState {
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
-    ime_pre_edit: Option<String>,
-    ime_pre_edit_range: Option<Range<usize>>,
+    ime_pending: PendingIme,
+    ime_commits: u32,
+    ime_session: u32,
+    ime_surrounding: Option<(String, usize, usize)>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
@@ -421,6 +426,19 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+}
+
+/// Double-buffered text-input state, applied by the next `done`.
+#[derive(Debug, Default, PartialEq)]
+struct PendingIme {
+    preedit: Option<(String, Option<Range<usize>>)>,
+    commit: Option<String>,
+    delete: Option<(usize, usize)>,
+}
+
+/// Whether a `done` answers a commit made before the current session was enabled.
+fn is_stale_ime_event(serial: u32, session: u32) -> bool {
+    (serial.wrapping_sub(session) as i32) < 0
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -723,7 +741,9 @@ impl WaylandClientStatePtr {
 
         text_input.enable();
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        state.ime_pending = PendingIme::default();
         let mut cursor_rectangle = None;
+        let mut surrounding = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
             if let Some(area) = window.get_ime_area() {
@@ -731,9 +751,16 @@ impl WaylandClientStatePtr {
                 set_ime_cursor_rectangle(&text_input, area);
                 cursor_rectangle = Some(area);
             }
+            surrounding = window.surrounding_text();
+            if let Some((text, cursor, anchor)) = &surrounding {
+                text_input.set_surrounding_text(text.clone(), *cursor as i32, *anchor as i32);
+            }
             state = client.borrow_mut();
         }
         text_input.commit();
+        state.ime_commits = state.ime_commits.wrapping_add(1);
+        state.ime_session = state.ime_commits;
+        state.ime_surrounding = surrounding;
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
     }
@@ -743,10 +770,45 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         state.ime_enabled = Some(false);
         state.composing = false;
+        state.ime_pending = PendingIme::default();
+        state.ime_surrounding = None;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
+            state.ime_commits = state.ime_commits.wrapping_add(1);
+            state.ime_session = state.ime_commits;
         }
+    }
+
+    /// Drops the composition of the compositor's input method. The protocol has
+    /// no reset request, so the session is disabled and enabled again.
+    pub(super) fn restart_ime(&self) {
+        let enabled = self.ime_enabled() == Some(true);
+        if enabled {
+            self.disable_ime();
+            self.enable_ime();
+        }
+    }
+
+    pub(super) fn is_composing(&self) -> bool {
+        self.get_client().borrow().composing
+    }
+
+    /// Sends the text around the caret when it changed since the last commit.
+    pub(super) fn update_surrounding_text(&self, surrounding: Option<(String, usize, usize)>) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.ime_enabled != Some(true) || state.ime_surrounding == surrounding {
+            return;
+        }
+        let Some(text_input) = state.text_input.clone() else {
+            return;
+        };
+        let (text, cursor, anchor) = surrounding.clone().unwrap_or_default();
+        text_input.set_surrounding_text(text, cursor as i32, anchor as i32);
+        text_input.commit();
+        state.ime_surrounding = surrounding;
+        state.ime_commits = state.ime_commits.wrapping_add(1);
     }
 
     pub(super) fn ime_enabled(&self) -> Option<bool> {
@@ -763,7 +825,12 @@ impl WaylandClientStatePtr {
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
-        update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+        if state.ime_enabled != Some(true) {
+            return;
+        }
+        if update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds) {
+            state.ime_commits = state.ime_commits.wrapping_add(1);
+        }
     }
 
     fn handle_keyboard_layout_change(&self) {
@@ -1079,8 +1146,10 @@ impl WaylandConnection {
             primary_selection,
             text_input: None,
             pre_edit_text: None,
-            ime_pre_edit: None,
-            ime_pre_edit_range: None,
+            ime_pending: PendingIme::default(),
+            ime_commits: 0,
+            ime_session: 0,
+            ime_surrounding: None,
             composing: false,
             last_ime_cursor_rectangle: None,
             outputs: FxHashMap::default(),
@@ -2002,7 +2071,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 if let Some(text_input) = state.text_input.take() {
                     text_input.destroy();
-                    state.ime_pre_edit = None;
+                    state.ime_pending = PendingIme::default();
+                    state.ime_commits = 0;
+                    state.ime_session = 0;
                     state.composing = false;
                 }
 
@@ -2332,74 +2403,102 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {
+                let window = state.keyboard_focused_window.clone();
                 drop(state);
-                this.enable_ime();
+                if window.is_none_or(|window| window.accepts_ime()) {
+                    this.enable_ime();
+                } else {
+                    client.borrow_mut().ime_enabled = Some(false);
+                }
             }
             zwp_text_input_v3::Event::Leave { .. } => {
                 drop(state);
                 this.disable_ime();
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.composing = false;
-                let Some(window) = state.keyboard_focused_window.clone() else {
-                    return;
-                };
-
-                if let Some(commit_text) = text {
-                    drop(state);
-                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
-                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
-                    if commit_text.len() == 1 {
-                        window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: Keystroke {
-                                modifiers: Modifiers::default(),
-                                key: commit_text.clone(),
-                                key_char: Some(commit_text),
-                            },
-                            is_held: false,
-                            prefer_character_input: false,
-                        }));
-                    } else {
-                        window.handle_ime(ImeInput::InsertText(commit_text));
-                    }
-                }
+                state.ime_pending.commit = text;
             }
             zwp_text_input_v3::Event::PreeditString {
                 text,
                 cursor_begin,
                 cursor_end,
             } => {
-                state.composing = true;
-                state.ime_pre_edit_range = text.as_deref().and_then(|text| {
-                    utf8_byte_range_to_utf16_range(text, cursor_begin, cursor_end)
+                state.ime_pending.preedit = text.map(|text| {
+                    let range = utf8_byte_range_to_utf16_range(&text, cursor_begin, cursor_end);
+                    (text, range)
                 });
-                state.ime_pre_edit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.ime_pending.delete = Some((before_length as usize, after_length as usize));
             }
             zwp_text_input_v3::Event::Done { serial } => {
-                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
+                let pending = mem::take(&mut state.ime_pending);
+                if state.ime_enabled != Some(true) || is_stale_ime_event(serial, state.ime_session)
+                {
+                    return;
+                }
+                state.composing = pending
+                    .preedit
+                    .as_ref()
+                    .is_some_and(|(text, _)| !text.is_empty());
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                drop(state);
 
-                if let Some(text) = state.ime_pre_edit.take() {
-                    let range = state.ime_pre_edit_range.take();
-                    drop(state);
-                    window.handle_ime(ImeInput::SetMarkedText(text, range));
-                    if let Some(area) = window.get_ime_area() {
-                        let mut state = client.borrow_mut();
-                        set_ime_cursor_rectangle_after_done(
-                            text_input,
-                            &mut state.last_ime_cursor_rectangle,
-                            area,
-                            last_serial.as_raw() == serial,
-                        );
+                let committed = pending.commit.is_some();
+                match (pending.delete, pending.commit) {
+                    (Some((before, after)), commit) => {
+                        window.handle_ime(ImeInput::ReplaceSurrounding {
+                            before,
+                            after,
+                            text: commit.unwrap_or_default(),
+                        });
                     }
-                } else {
-                    state.composing = false;
-                    state.ime_pre_edit_range = None;
-                    drop(state);
+                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
+                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
+                    (None, Some(commit)) if commit.len() == 1 => {
+                        window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke {
+                                modifiers: Modifiers::default(),
+                                key: commit.clone(),
+                                key_char: Some(commit),
+                            },
+                            is_held: false,
+                            prefer_character_input: false,
+                        }));
+                    }
+                    (None, Some(commit)) => window.handle_ime(ImeInput::InsertText(commit)),
+                    (None, None) => {}
+                }
+                if let Some((text, range)) = pending.preedit {
+                    window.handle_ime(ImeInput::SetMarkedText(text, range));
+                } else if !committed {
                     window.handle_ime(ImeInput::DeleteText);
+                }
+
+                // The handler may have ended this session or started another.
+                let mut state = client.borrow_mut();
+                if state.ime_enabled != Some(true) || is_stale_ime_event(serial, state.ime_session)
+                {
+                    return;
+                }
+                let should_commit = state.ime_commits == serial;
+                drop(state);
+                if let Some(area) = window.get_ime_area() {
+                    state = client.borrow_mut();
+                    if set_ime_cursor_rectangle_after_done(
+                        text_input,
+                        &mut state.last_ime_cursor_rectangle,
+                        area,
+                        should_commit,
+                    ) {
+                        state.ime_commits = state.ime_commits.wrapping_add(1);
+                    }
                 }
             }
             _ => {}
@@ -3273,6 +3372,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_ime_events_precede_the_session() {
+        assert!(is_stale_ime_event(3, 4));
+        assert!(!is_stale_ime_event(4, 4));
+        assert!(!is_stale_ime_event(5, 4));
+        assert!(is_stale_ime_event(u32::MAX, 0));
+        assert!(!is_stale_ime_event(0, u32::MAX));
+    }
+
+    #[test]
+    fn ime_cursor_rectangle_covers_fractional_bounds() {
+        let bounds = Bounds::new(point(px(10.6), px(20.4)), size(px(1.0), px(17.2)));
+        assert!(
+            ImeCursorRectangle::from(bounds)
+                == ImeCursorRectangle {
+                    x: 10,
+                    y: 20,
+                    width: 1,
+                    height: 18
+                }
+        );
+    }
+
+    #[test]
     fn ascii_ranges_map_one_to_one() {
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 1, 2), Some(1..2));
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 3), Some(0..3));
@@ -3590,7 +3712,7 @@ mod tests {
         assert_eq!(text_input.commit_count.get(), 1);
         assert_eq!(
             text_input.cursor_rectangles.borrow().as_slice(),
-            &[(10, 20, 1, 18)]
+            &[(10, 20, 1, 19)]
         );
     }
 
