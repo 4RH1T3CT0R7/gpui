@@ -30,6 +30,11 @@ impl MetalRenderer {
         self.headless_render_target.take()
     }
 
+    #[cfg(feature = "headless-renderer")]
+    pub fn set_scene_texture(&mut self, texture: Option<Texture>) {
+        self.headless_render_target = texture;
+    }
+
     pub fn for_device(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
         Self::new_internal(device.retain(), None, false, Default::default())
     }
@@ -53,7 +58,7 @@ impl MetalRenderer {
         self.paint_inputs(scene, pass, inputs)
     }
 
-    fn paint_inputs(
+    pub fn paint_inputs(
         &mut self,
         scene: &mut Scene,
         pass: CustomPass<'_>,
