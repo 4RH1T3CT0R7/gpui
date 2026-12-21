@@ -1,5 +1,6 @@
 use gpui::{Bounds, NativeViewHitbox, NativeViewId, PaintNativeView, Rgba, ScaledPixels, point};
-use std::cell::{Cell, RefCell};
+use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 use wasm_bindgen::JsCast;
@@ -8,18 +9,26 @@ use web_sys::{Document, HtmlCanvasElement, HtmlElement};
 pub(crate) struct NativeViews {
     pub(crate) container: HtmlElement,
     pub(crate) pointer_layer: HtmlElement,
-    hitboxes: RefCell<Vec<NativeViewHitbox>>,
-    resized: Cell<bool>,
-    path: RefCell<String>,
-    css_scale: Cell<(f32, f32)>,
-    views: RefCell<Vec<Weak<Attachment>>>,
+    state: RefCell<NativeViewsState>,
+}
+
+struct NativeViewsState {
+    hitboxes: Vec<NativeViewHitbox>,
+    resized: bool,
+    path: String,
+    css_scale: (f32, f32),
+    views: Vec<AttachedView>,
+}
+
+struct AttachedView {
+    attachment: Weak<Attachment>,
+    placement: Option<Placement>,
 }
 
 struct Attachment {
     id: NativeViewId,
     host: HtmlElement,
     element: HtmlElement,
-    placement: Cell<Option<Placement>>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -55,11 +64,13 @@ impl NativeViews {
         Ok(Self {
             container,
             pointer_layer,
-            hitboxes: RefCell::default(),
-            resized: Cell::new(false),
-            path: RefCell::default(),
-            css_scale: Cell::new((1., 1.)),
-            views: RefCell::default(),
+            state: RefCell::new(NativeViewsState {
+                hitboxes: Vec::new(),
+                resized: false,
+                path: String::new(),
+                css_scale: (1., 1.),
+                views: Vec::new(),
+            }),
         })
     }
 
@@ -78,40 +89,41 @@ impl NativeViews {
         self.container
             .insert_before(&host, self.container.last_child().as_ref())
             .map_err(dom_error)?;
-        let view = Rc::new(Attachment {
-            id,
-            host,
-            element,
-            placement: Cell::new(None),
+        let view = Rc::new(Attachment { id, host, element });
+        self.state.borrow_mut().views.push(AttachedView {
+            attachment: Rc::downgrade(&view),
+            placement: None,
         });
-        self.views.borrow_mut().push(Rc::downgrade(&view));
         Ok(Box::new(view))
     }
 
     // Device pixel ratio alone does not account for rounding, browser
     // emulation, or a backing texture clamped to the device's maximum size.
     pub(super) fn set_canvas_scale(&self, x: f32, y: f32) {
-        self.css_scale.set((x, y));
+        let mut state = self.state.borrow_mut();
+        state.css_scale = (x, y);
         // The outer contour also depends on canvas size, even at the same scale.
-        self.resized.set(true);
+        state.resized = true;
     }
 
     pub(crate) fn focused(&self) -> Option<NativeViewId> {
         let active = self.container.owner_document()?.active_element()?;
-        self.views
+        self.state
             .borrow()
+            .views
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|view| view.attachment.upgrade())
             .find(|view| view.host.contains(Some(&active)))
             .map(|view| view.id)
     }
 
     pub(super) fn focus(&self, id: NativeViewId) {
         let view = self
-            .views
+            .state
             .borrow()
+            .views
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|view| view.attachment.upgrade())
             .find(|view| view.id == id);
         if let Some(view) = view
             && self.focused() != Some(id)
@@ -123,9 +135,11 @@ impl NativeViews {
     }
 
     pub(super) fn place(&self, visible: &[PaintNativeView]) {
-        let mut views = self.views.borrow_mut();
-        views.retain(|weak| {
-            let Some(view) = weak.upgrade() else {
+        let mut changes = SmallVec::<[_; 2]>::new();
+        let mut state = self.state.borrow_mut();
+        let css_scale = state.css_scale;
+        state.views.retain_mut(|entry| {
+            let Some(view) = entry.attachment.upgrade() else {
                 return false;
             };
             let paint = visible
@@ -135,15 +149,21 @@ impl NativeViews {
             let placement = paint.map(|(order, paint)| Placement {
                 bounds: paint.bounds,
                 clip: paint.bounds.intersect(&paint.content_mask.bounds),
-                css_scale: self.css_scale.get(),
+                css_scale,
                 order: visible.len() - order,
                 background: paint.background.into(),
             });
-            if view.placement.replace(placement) != placement {
-                view.place(placement);
+            if entry.placement != placement {
+                entry.placement = placement;
+                changes.push((view, placement));
             }
             true
         });
+        // Hiding a focused element can dispatch events synchronously.
+        drop(state);
+        for (view, placement) in changes {
+            view.place(placement);
+        }
     }
 
     pub(super) fn update_pointer_layer(
@@ -151,11 +171,12 @@ impl NativeViews {
         hitboxes: &[NativeViewHitbox],
         canvas: &HtmlCanvasElement,
     ) {
-        let mut previous = self.hitboxes.borrow_mut();
-        if !self.resized.replace(false) && previous.as_slice() == hitboxes {
+        let mut state = self.state.borrow_mut();
+        if !state.resized && state.hitboxes == hitboxes {
             return;
         }
-        hitboxes.clone_into(&mut previous);
+        state.resized = false;
+        hitboxes.clone_into(&mut state.hitboxes);
         let mut holes = Vec::new();
         for (index, hitbox) in hitboxes.iter().enumerate() {
             let NativeViewHitbox::View(bounds) = hitbox else {
@@ -173,7 +194,7 @@ impl NativeViews {
         }
         let mut path = String::new();
         if !holes.is_empty() {
-            let (x, y) = self.css_scale.get();
+            let (x, y) = state.css_scale;
             write!(
                 &mut path,
                 "path(evenodd, 'M0 0H{}V{}H0Z",
@@ -195,19 +216,20 @@ impl NativeViews {
             }
             path.push_str("')");
         }
-        let mut old = self.path.borrow_mut();
-        if *old != path {
-            let style = self.pointer_layer.style();
-            if path.is_empty() {
-                let _ = style.set_property("display", "none");
-                let _ = canvas.style().remove_property("pointer-events");
-            } else {
-                let _ = style.set_property("clip-path", &path);
-                let _ = style.set_property("display", "block");
-                let _ = canvas.style().set_property("pointer-events", "none");
-            }
-            *old = path;
+        if state.path == path {
+            return;
         }
+        drop(state);
+        let style = self.pointer_layer.style();
+        if path.is_empty() {
+            let _ = style.set_property("display", "none");
+            let _ = canvas.style().remove_property("pointer-events");
+        } else {
+            let _ = style.set_property("clip-path", &path);
+            let _ = style.set_property("display", "block");
+            let _ = canvas.style().set_property("pointer-events", "none");
+        }
+        self.state.borrow_mut().path = path;
     }
 }
 
