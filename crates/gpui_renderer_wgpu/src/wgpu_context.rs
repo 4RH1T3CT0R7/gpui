@@ -202,6 +202,12 @@ impl WgpuContext {
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        #[cfg(target_os = "macos")]
+        let instance = Self::instance_with_backends(
+            None,
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::METAL),
+        );
+        #[cfg(not(target_os = "macos"))]
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
