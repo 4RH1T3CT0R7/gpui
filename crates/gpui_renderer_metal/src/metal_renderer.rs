@@ -118,7 +118,16 @@ impl InstanceBufferPool {
 }
 
 mod custom;
+pub enum FrameEvent {
+    Encoded { waited: f64, encoded: f64 },
+    Completed { started: f64, ended: f64 },
+    Presented(f64),
+}
+
+pub type FrameObserver = Arc<dyn Fn(FrameEvent) + Send + Sync>;
+
 pub struct MetalRenderer {
+    pub observer: Option<FrameObserver>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     custom: custom::Cache,
     layer: Option<Retained<CAMetalLayer>>,
@@ -384,6 +393,7 @@ impl MetalRenderer {
         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
 
         Ok(Self {
+            observer: None,
             device,
             layer,
             custom: Default::default(),
@@ -482,6 +492,8 @@ impl MetalRenderer {
             flush.commit();
             flush.waitUntilCompleted();
         }
+        let observer = self.observer.take();
+        let waiting = std::time::Instant::now();
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
@@ -489,6 +501,8 @@ impl MetalRenderer {
             );
             return;
         };
+        let waited = waiting.elapsed().as_secs_f64();
+        let encoding = std::time::Instant::now();
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
         let texture = drawable.texture();
@@ -505,6 +519,32 @@ impl MetalRenderer {
             }
         };
 
+        if let Some(observer) = &observer {
+            let completed = observer.clone();
+            let block = RcBlock::new(
+                move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal passes the live command buffer to its completion handler.
+                    let buffer = unsafe { buffer.as_ref() };
+                    completed(FrameEvent::Completed {
+                        started: buffer.GPUStartTime(),
+                        ended: buffer.GPUEndTime(),
+                    });
+                },
+            );
+            // SAFETY: Metal copies the block, which owns everything it captures.
+            unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            let presented = observer.clone();
+            let block = RcBlock::new(
+                move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal passes the live drawable to its presented handler.
+                    presented(FrameEvent::Presented(
+                        unsafe { drawable.as_ref() }.presentedTime(),
+                    ));
+                },
+            );
+            // SAFETY: The drawable copies the block, which owns everything it captures.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
+        }
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
@@ -512,6 +552,12 @@ impl MetalRenderer {
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+        if let Some(observer) = observer {
+            observer(FrameEvent::Encoded {
+                waited,
+                encoded: encoding.elapsed().as_secs_f64(),
+            });
         }
     }
 
