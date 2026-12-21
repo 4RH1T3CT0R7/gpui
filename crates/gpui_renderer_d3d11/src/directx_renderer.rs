@@ -543,6 +543,8 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
+                // Custom passes have no D3D11 renderer yet.
+                PrimitiveBatch::Customs(_) => Ok(()),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),

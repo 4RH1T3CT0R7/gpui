@@ -91,6 +91,7 @@ pub struct Scene {
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
+    pub customs: Vec<PaintCustom>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
@@ -110,6 +111,7 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
+        self.customs.clear();
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
@@ -323,6 +325,11 @@ impl Scene {
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
                 .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::Custom(custom) => {
+                let mut custom = custom.clone();
+                custom.order = order;
+                self.customs.push(custom);
+            }
             Primitive::Surface(surface) => {
                 let mut surface = surface.clone();
                 surface.order = order;
@@ -429,6 +436,7 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
+        self.customs.sort_by_key(|custom| custom.order);
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
@@ -495,6 +503,8 @@ impl Scene {
             subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            customs_start: 0,
+            customs_iter: self.customs.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
@@ -571,6 +581,7 @@ enum PrimitiveKind {
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
+    Custom,
     Surface,
     NativeView,
 }
@@ -591,6 +602,7 @@ impl PrimitiveKind {
             | Self::Quad
             | Self::Path
             | Self::Underline
+            | Self::Custom
             | Self::Surface
             | Self::NativeView) => kind,
         }
@@ -622,6 +634,7 @@ pub enum Primitive {
     MonochromeSprite(MonochromeSprite),
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
+    Custom(PaintCustom),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
 }
@@ -637,6 +650,7 @@ impl Primitive {
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+            Primitive::Custom(_) => PrimitiveKind::Custom,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
@@ -651,6 +665,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+            Primitive::Custom(custom) => &custom.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
@@ -665,6 +680,7 @@ impl Primitive {
             | Primitive::Path(_)
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
+            | Primitive::Custom(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
@@ -685,6 +701,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+            Primitive::Custom(custom) => &custom.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
@@ -713,6 +730,8 @@ struct BatchIterator<'a> {
     subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+    customs_start: usize,
+    customs_iter: Peekable<slice::Iter<'a, PaintCustom>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
@@ -748,6 +767,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.polychrome_sprites_iter.peek().map(|s| s.order),
                 PrimitiveKind::PolychromeSprite,
+            ),
+            (
+                self.customs_iter.peek().map(|s| s.order),
+                PrimitiveKind::Custom,
             ),
             (
                 self.surfaces_iter.peek().map(|s| s.order),
@@ -890,6 +913,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     range: sprites_start..sprites_end,
                 })
             }
+            PrimitiveKind::Custom => {
+                let customs_start = self.customs_start;
+                let mut customs_end = customs_start + 1;
+                self.customs_iter.next();
+                while self
+                    .customs_iter
+                    .next_if(|custom| (custom.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    customs_end += 1;
+                }
+                self.customs_start = customs_end;
+                Some(PrimitiveBatch::Customs(customs_start..customs_end))
+            }
             PrimitiveKind::Surface => {
                 let surfaces_start = self.surfaces_start;
                 let mut surfaces_end = surfaces_start + 1;
@@ -951,6 +988,7 @@ pub enum PrimitiveBatch {
         texture_id: AtlasTextureId,
         range: Range<usize>,
     },
+    Customs(Range<usize>),
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
 }
@@ -984,6 +1022,7 @@ impl PrimitiveBatch {
                     texture_id.index
                 )
             }
+            Self::Customs(range) => format!("customs ({})", range.len()),
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
@@ -1166,6 +1205,46 @@ pub struct PolychromeSprite {
 impl From<PolychromeSprite> for Primitive {
     fn from(sprite: PolychromeSprite) -> Self {
         Primitive::PolychromeSprite(sprite)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[allow(missing_docs)]
+pub struct CustomPass<'a> {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub source: &'static str,
+    pub vertex: &'static str,
+    pub fragment: &'static str,
+    pub uniforms: &'a [f32],
+    pub vertices: &'a [f32],
+    pub vertex_count: u32,
+}
+
+#[derive(Clone)]
+#[allow(missing_docs)]
+pub struct PaintCustom {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub data: Rc<dyn std::any::Any>,
+}
+
+#[allow(missing_docs)]
+impl PaintCustom {
+    pub fn scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
+        let clip = self.bounds.intersect(&self.content_mask.bounds);
+        let x = clip.origin.x.0.round() as u32;
+        let y = clip.origin.y.0.round() as u32;
+        let right = (clip.right().0.round() as u32).min(width);
+        let bottom = (clip.bottom().0.round() as u32).min(height);
+        (x < right && y < bottom).then(|| [x, y, right - x, bottom - y])
+    }
+}
+
+impl From<PaintCustom> for Primitive {
+    fn from(custom: PaintCustom) -> Self {
+        Primitive::Custom(custom)
     }
 }
 

@@ -117,8 +117,10 @@ impl InstanceBufferPool {
     }
 }
 
+mod custom;
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    custom: custom::Cache,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
@@ -384,6 +386,7 @@ impl MetalRenderer {
         Ok(Self {
             device,
             layer,
+            custom: Default::default(),
             presents_with_transaction: false,
             is_apple_gpu,
             is_unified_memory,
@@ -815,6 +818,14 @@ impl MetalRenderer {
                         instance_bindings,
                         &command_encoder,
                     ),
+                PrimitiveBatch::Customs(range) => {
+                    custom::draw(
+                        &scene.customs[range],
+                        &command_encoder,
+                        viewport_size,
+                        znear,
+                    );
+                }
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(
                         &scene.surfaces[range.clone()],
@@ -1377,6 +1388,26 @@ fn build_pipeline_state(
     pixel_format: MTLPixelFormat,
     blending: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    pipeline_with_blend(
+        device,
+        library,
+        label,
+        vertex_fn_name,
+        fragment_fn_name,
+        pixel_format,
+        blending.then_some(MTLBlendFactor::SourceAlpha),
+    )
+}
+
+fn pipeline_with_blend(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+    source: Option<MTLBlendFactor>,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
@@ -1391,10 +1422,10 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
+    color_attachment.setBlendingEnabled(source.is_some());
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceRGBBlendFactor(source.unwrap_or(MTLBlendFactor::One));
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
