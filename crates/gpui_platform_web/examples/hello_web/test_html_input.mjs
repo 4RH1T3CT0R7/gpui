@@ -93,9 +93,15 @@ try {
         await page.mouse.click(resized.x + resized.width - 50, resized.y + 32);
         assert.equal(await field.textContent(), "", "resized GPUI overlay");
 
-        await page.goto(new URL(`/html-video?backend=${backend}`, origin).href);
+        if (backend === "webgl") {
+            // Exercise automatic fallback without adding backend selection to the example.
+            await page.addInitScript(() => Object.defineProperty(navigator, "gpu", { value: undefined }));
+        }
+        await page.goto(new URL("/html-video", origin).href);
         const video = page.locator("video");
         await video.waitFor();
+        const context = backend === "webgl" ? "webgl2" : "webgpu";
+        assert.ok(await page.locator("canvas").evaluate((canvas, type) => !!canvas.getContext(type), context));
         assert.match(await video.getAttribute("src"), /\/cc0-videos\/flower\.mp4$/);
         assert.equal(await video.getAttribute("crossorigin"), "anonymous");
         const bounds = await video.boundingBox();

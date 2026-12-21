@@ -1,7 +1,5 @@
 //! A browser-decoded movie with GPUI controls and scroll clipping.
 
-mod backend;
-
 use gpui::{App, Context, NativeView, Window, div, prelude::*, px, rgb};
 use std::borrow::Cow;
 use wasm_bindgen::prelude::*;
@@ -115,8 +113,7 @@ impl Render for Movie {
 fn main() {
     gpui_platform::web_init();
 
-    let application = gpui_platform::application_with_web_backend(backend::requested_backend());
-    application.run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(include_bytes!(
                 "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
