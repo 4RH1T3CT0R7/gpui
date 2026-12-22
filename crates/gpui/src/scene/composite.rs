@@ -102,11 +102,26 @@ impl CompositeState {
             .or(self.viewport)
     }
 
+    pub(super) fn conservative_visible_clip(&self) -> Option<Bounds<ScaledPixels>> {
+        match (self.current_clip(), self.viewport) {
+            (Some(clip), Some(viewport)) => Some(clip.intersect(&viewport)),
+            (clip, viewport) => clip.or(viewport),
+        }
+    }
+
     pub(super) fn current_opacity(&self) -> f32 {
         self.open_groups
             .last()
             .map(|group| group.opacity)
             .unwrap_or(self.root_opacity)
+    }
+
+    pub(super) fn current_group_is_hidden(&self) -> bool {
+        self.path == CompositePath::Optimized
+            && (self.current_opacity() <= 0.0
+                || self
+                    .conservative_visible_clip()
+                    .is_some_and(|clip| clip.is_empty()))
     }
 
     pub(super) fn push_group(&mut self) {
@@ -308,13 +323,16 @@ impl Scene {
     }
 
     pub(super) fn recorded_primitive_is_visible(&self, primitive: &Primitive) -> bool {
-        if self.composite.path == CompositePath::Optimized
-            && self.composite.current_opacity() <= 0.0
-        {
+        if self.composite.current_group_is_hidden() {
             return false;
         }
         let mut mask = primitive.content_mask().bounds;
-        if let Some(clip) = self.composite.current_clip() {
+        let clip = if self.composite.path == CompositePath::Optimized {
+            self.composite.conservative_visible_clip()
+        } else {
+            self.composite.current_clip()
+        };
+        if let Some(clip) = clip {
             mask = mask.intersect(&clip);
         }
         !primitive
@@ -325,9 +343,7 @@ impl Scene {
     }
 
     pub(super) fn apply_nested_clip(&self, primitive: &mut Primitive) -> bool {
-        if self.composite.path == CompositePath::Optimized
-            && self.composite.current_opacity() <= 0.0
-        {
+        if self.composite.current_group_is_hidden() {
             return false;
         }
         if let Some(clip) = self.composite.current_clip() {
@@ -352,14 +368,20 @@ impl Scene {
             }
             bounds
         });
-        for group in &mut self.composite.groups {
-            let mut visible = group.content_bounds;
-            if let Some(clip) = group.clip {
+        for index in 0..self.composite.groups.len() {
+            let mut visible = self.composite.groups[index].content_bounds;
+            if let Some(clip) = self.composite.groups[index].clip {
                 visible = visible.intersect(&clip);
             }
             visible = visible.intersect(&viewport);
+            let mut parent_hidden = false;
+            if let Some(parent) = self.composite.groups[index].parent {
+                visible = visible.intersect(&self.composite.groups[parent].visible_bounds);
+                parent_hidden = self.composite.groups[parent].hidden;
+            }
+            let group = &mut self.composite.groups[index];
             group.visible_bounds = visible;
-            group.hidden = visible.is_empty() || group.opacity <= 0.0;
+            group.hidden = visible.is_empty() || group.opacity <= 0.0 || parent_hidden;
         }
         self.composite.counters =
             count_groups(&self.composite.groups, self.composite.path, viewport);
@@ -962,5 +984,261 @@ mod tests {
         assert!(scene.composite_groups().is_empty());
         assert_eq!(scene.quads.len(), 1);
         assert_eq!(scene.culled_primitives(), 0);
+    }
+
+    fn quad_orders(scene: &Scene) -> Vec<u32> {
+        scene.quads.iter().map(|quad| quad.order).collect()
+    }
+
+    fn insert_visible_quad(scene: &mut Scene, x: f32, y: f32) {
+        scene.insert_primitive(quad(
+            x,
+            y,
+            12.,
+            12.,
+            Hsla {
+                h: 0.2,
+                s: 0.6,
+                l: 0.5,
+                a: 0.7,
+            },
+            mask(0., 0., 64., 48.),
+        ));
+    }
+
+    #[test]
+    fn conservative_visible_bounds_intersect_parent_clips_and_viewport() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(0., 0., 80., 80.));
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(16., 8., 40., 40.));
+        scene.insert_primitive(quad(
+            0.,
+            0.,
+            80.,
+            80.,
+            Hsla {
+                h: 0.0,
+                s: 0.8,
+                l: 0.5,
+                a: 1.0,
+            },
+            mask(0., 0., 80., 80.),
+        ));
+        scene.pop_composite_group();
+        scene.pop_composite_group();
+        scene.set_viewport(viewport());
+        scene.finish();
+
+        let groups = scene.composite_groups();
+        assert_eq!(groups.len(), 2);
+        let outer = &groups[0];
+        let inner = groups.iter().max_by_key(|group| group.depth).unwrap();
+        assert!(!outer.hidden);
+        assert!(!inner.hidden);
+        assert_eq!(inner.visible_bounds.origin.x.0, 16.0);
+        assert_eq!(inner.visible_bounds.origin.y.0, 8.0);
+        assert_eq!(inner.visible_bounds.size.width.0, 40.0);
+        assert_eq!(inner.visible_bounds.size.height.0, 40.0);
+        assert!(inner.visible_bounds.size.width.0 <= 64.0);
+        assert!(inner.visible_bounds.size.height.0 <= 48.0);
+        assert!(outer.visible_bounds.size.width.0 <= 64.0);
+        assert!(outer.visible_bounds.size.height.0 <= 48.0);
+        assert_eq!(scene.quads.len(), 1);
+    }
+
+    #[test]
+    fn disjoint_nested_clips_skip_hidden_child_work() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.set_viewport(viewport());
+        insert_visible_quad(&mut scene, 0., 0.);
+        scene.push_layer();
+        scene.set_open_layer_clip(mask(0., 0., 16., 16.));
+        scene.push_layer();
+        scene.set_open_layer_clip(mask(32., 32., 16., 16.));
+        scene.insert_primitive(quad(
+            32.,
+            32.,
+            16.,
+            16.,
+            Hsla {
+                h: 0.1,
+                s: 0.5,
+                l: 0.5,
+                a: 0.4,
+            },
+            mask(0., 0., 64., 48.),
+        ));
+        scene.pop_layer();
+        scene.pop_layer();
+        insert_visible_quad(&mut scene, 4., 4.);
+        scene.finish();
+
+        let mut reference = Scene::default();
+        reference.set_composite_recording(true);
+        reference.set_composite_path(CompositePath::Optimized);
+        reference.set_viewport(viewport());
+        insert_visible_quad(&mut reference, 0., 0.);
+        insert_visible_quad(&mut reference, 4., 4.);
+        reference.finish();
+
+        assert_eq!(scene.quads.len(), 2);
+        assert_eq!(quad_orders(&scene), quad_orders(&reference));
+        assert_eq!(scene.culled_primitives(), 1);
+        assert!(scene.composite_groups().iter().any(|group| group.hidden));
+        let image = scene.composite_quads(64, 48);
+        let reference_image = reference.composite_quads(64, 48);
+        assert!(max_channel_delta(&image, &reference_image) <= 1);
+    }
+
+    #[test]
+    fn group_outside_the_viewport_is_skipped_without_changing_draw_order() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        insert_visible_quad(&mut scene, 0., 0.);
+        scene.push_layer();
+        scene.set_open_layer_clip(mask(80., 8., 16., 16.));
+        scene.set_viewport(viewport());
+        scene.insert_primitive(quad(
+            80.,
+            8.,
+            16.,
+            16.,
+            Hsla {
+                h: 0.8,
+                s: 0.5,
+                l: 0.5,
+                a: 0.5,
+            },
+            mask(0., 0., 128., 64.),
+        ));
+        scene.pop_layer();
+        insert_visible_quad(&mut scene, 6., 6.);
+        scene.finish();
+
+        let mut reference = Scene::default();
+        reference.set_composite_recording(true);
+        reference.set_composite_path(CompositePath::Optimized);
+        insert_visible_quad(&mut reference, 0., 0.);
+        insert_visible_quad(&mut reference, 6., 6.);
+        reference.set_viewport(viewport());
+        reference.finish();
+
+        assert_eq!(scene.quads.len(), 2);
+        assert_eq!(scene.quads[0].bounds.origin.x.0, 0.0);
+        assert_eq!(scene.quads[1].bounds.origin.x.0, 6.0);
+        assert_eq!(quad_orders(&scene), quad_orders(&reference));
+        assert_eq!(scene.culled_primitives(), 1);
+        assert!(scene.composite_groups()[0].hidden);
+        assert!(scene.composite_groups()[0].visible_bounds.is_empty());
+    }
+
+    #[test]
+    fn partially_visible_nested_clip_keeps_overlapping_content() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.set_viewport(viewport());
+        scene.push_layer();
+        scene.set_open_layer_clip(mask(8., 8., 24., 24.));
+        scene.set_open_layer_opacity(0.5);
+        insert_visible_quad(&mut scene, 4., 4.);
+        insert_visible_quad(&mut scene, 12., 12.);
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(scene.quads.len(), 2);
+        let clip = scene.quads[0].content_mask.bounds;
+        assert_eq!(clip.origin.x.0, 8.0);
+        assert_eq!(clip.origin.y.0, 8.0);
+        assert_eq!(clip.size.width.0, 24.0);
+        assert_eq!(clip.size.height.0, 24.0);
+        assert!(!scene.composite_groups()[0].hidden);
+        assert_eq!(scene.composite_groups()[0].visible_bounds.origin.x.0, 8.0);
+        assert_eq!(scene.composite_groups()[0].visible_bounds.origin.y.0, 8.0);
+
+        let image = scene.composite_quads(64, 48);
+        let overlap = ((16 * 64 + 16) * 4) as usize;
+        assert_ne!(&image.bgra[overlap..overlap + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn overlapping_quads_keep_shared_order_after_a_hidden_group() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.set_viewport(viewport());
+        insert_visible_quad(&mut scene, 4., 4.);
+        insert_visible_quad(&mut scene, 10., 10.);
+        scene.push_layer();
+        scene.set_open_layer_clip(mask(80., 80., 8., 8.));
+        scene.insert_primitive(quad(
+            80.,
+            80.,
+            8.,
+            8.,
+            Hsla {
+                h: 0.4,
+                s: 0.5,
+                l: 0.5,
+                a: 0.3,
+            },
+            mask(0., 0., 64., 48.),
+        ));
+        scene.pop_layer();
+        insert_visible_quad(&mut scene, 8., 8.);
+        scene.finish();
+
+        let mut reference = Scene::default();
+        reference.set_composite_recording(true);
+        reference.set_composite_path(CompositePath::Optimized);
+        reference.set_viewport(viewport());
+        insert_visible_quad(&mut reference, 4., 4.);
+        insert_visible_quad(&mut reference, 10., 10.);
+        insert_visible_quad(&mut reference, 8., 8.);
+        reference.finish();
+
+        assert_eq!(scene.quads.len(), 3);
+        assert_eq!(quad_orders(&scene), quad_orders(&reference));
+        let image = scene.composite_quads(64, 48);
+        let reference_image = reference.composite_quads(64, 48);
+        assert!(max_channel_delta(&image, &reference_image) <= 1);
+    }
+
+    #[test]
+    fn zero_opacity_parent_hides_nested_child_without_changing_draw_order() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.set_viewport(viewport());
+        insert_visible_quad(&mut scene, 0., 0.);
+        scene.push_layer();
+        scene.set_open_layer_opacity(0.0);
+        scene.push_layer();
+        scene.set_open_layer_opacity(0.5);
+        insert_visible_quad(&mut scene, 4., 4.);
+        scene.pop_layer();
+        scene.pop_layer();
+        insert_visible_quad(&mut scene, 8., 8.);
+        scene.finish();
+
+        let mut reference = Scene::default();
+        reference.set_composite_recording(true);
+        reference.set_composite_path(CompositePath::Optimized);
+        reference.set_viewport(viewport());
+        insert_visible_quad(&mut reference, 0., 0.);
+        insert_visible_quad(&mut reference, 8., 8.);
+        reference.finish();
+
+        assert_eq!(scene.quads.len(), 2);
+        assert_eq!(quad_orders(&scene), quad_orders(&reference));
+        assert_eq!(scene.culled_primitives(), 1);
+        assert!(scene.composite_groups().iter().all(|group| group.hidden));
     }
 }
