@@ -650,21 +650,20 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        let wheel_scroll_amount = match modifiers.shift {
-            true => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_chars
-                .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
+        const WHEEL_PAGESCROLL: u32 = u32::MAX;
+        let settings = &self.system_settings().mouse_wheel_settings;
+        let ticks = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = if modifiers.shift {
+            ScrollDelta::Lines(point(ticks * settings.wheel_scroll_chars.get() as f32, 0.0))
+        } else {
+            match settings.wheel_scroll_lines.get() {
+                WHEEL_PAGESCROLL => {
+                    let page = self.state.content_size().height;
+                    ScrollDelta::Pixels(point(px(0.), page * ticks))
+                }
+                lines => ScrollDelta::Lines(point(0.0, ticks * lines as f32)),
+            }
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -672,16 +671,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,

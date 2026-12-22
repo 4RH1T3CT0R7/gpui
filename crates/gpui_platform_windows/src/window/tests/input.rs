@@ -58,6 +58,9 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            let settings = &inner.system_settings().mouse_wheel_settings;
+            settings.wheel_scroll_lines.set(3);
+            settings.wheel_scroll_chars.set(3);
             let events = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let events = events.clone();
@@ -123,6 +126,52 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(other, 0.);
         assert_eq!(axis.signum(), sign);
     }
+    Ok(())
+}
+
+#[test]
+fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
+    let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let lines = &inner
+            .system_settings()
+            .mouse_wheel_settings
+            .wheel_scroll_lines;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                if let PlatformInput::Scroll(event) = event {
+                    events.borrow_mut().push(event.delta);
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        for (setting, delta) in [(u32::MAX, 120i16), (u32::MAX, -60), (3, 60), (0, 120)] {
+            lines.set(setting);
+            let wheel = WPARAM((delta as u16 as usize) << 16);
+            // SAFETY: Only the hidden test window receives the packed wheel delta.
+            unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel), Some(LPARAM(0))) };
+        }
+        (events.take(), window.viewport_size().height)
+    })?;
+    assert!(height > px(0.));
+    let [
+        ScrollDelta::Pixels(up),
+        ScrollDelta::Pixels(down),
+        ScrollDelta::Lines(lines),
+        ScrollDelta::Lines(disabled),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected wheel events: {events:?}")
+    };
+    assert_eq!(*up, point(px(0.), height));
+    assert_eq!(*down, point(px(0.), height * -0.5));
+    assert_eq!(*lines, point(0., 1.5));
+    assert_eq!(*disabled, point(0., 0.));
     Ok(())
 }
 
