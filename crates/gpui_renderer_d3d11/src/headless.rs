@@ -319,7 +319,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bench-support")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
         use gpui::{BorderStyle, Edges, Point, Quad};
 
@@ -602,6 +601,39 @@ mod tests {
     }
 
     #[test]
+    fn distant_changes_leave_the_gap_untouched() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(640, 480))?;
+        let make_scene = |offset: f32, middle| {
+            scene(&[
+                solid_quad(0.0, 0.0, 640.0, 480.0, gpui::black()).into(),
+                solid_quad(8.0 + offset, 8.0, 24.0, 24.0, gpui::red().opacity(0.6)).into(),
+                solid_quad(16.0, 12.0, 22.0, 22.0, gpui::blue().opacity(0.5)).into(),
+                solid_quad(580.0 - offset, 440.0, 24.0, 24.0, gpui::blue()).into(),
+                solid_quad(120.0, 180.0, 400.0, 120.0, middle).into(),
+            ])
+        };
+        renderer.render_changes(&make_scene(0.0, gpui::green()), CLEAR_COLOR, 1)?;
+        // Mark the gap without advancing the history. Painting it again would erase the mark.
+        renderer.render_region(&make_scene(0.0, gpui::red()), CLEAR_COLOR, None)?;
+        renderer.render_changes(&make_scene(12.5, gpui::green()), CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        // Without depth-only ClearView the bounding scissor repaints the middle too.
+        let middle = if renderer.supports_sparse_damage() {
+            gpui::red()
+        } else {
+            gpui::green()
+        };
+        renderer.render_region(&make_scene(12.5, middle), CLEAR_COLOR, None)?;
+        let expected = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        assert!(
+            partial == expected,
+            "unexpected pixels after redrawing two distant corners"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn redrawing_changes_matches_redrawing_everything() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(128, 128))?;
@@ -634,8 +666,8 @@ mod tests {
         renderer.try_resize(device_size(64, 64))?;
         let (kept, replaced) = (image_key(1), image_key(2));
         insert_image(&renderer, &kept, [0, 0, 0, 255])?;
-        let bounds = scaled_bounds(8.0, 8.0, 16.0, 16.0);
-        let sprite = |tile| {
+        let sprite = |tile, offset| {
+            let bounds = scaled_bounds(offset, offset, 16.0, 16.0);
             gpui::Primitive::from(gpui::PolychromeSprite {
                 order: 0,
                 corner_curve: Default::default(),
@@ -650,11 +682,12 @@ mod tests {
         };
 
         let red = insert_image(&renderer, &replaced, [0, 0, 255, 255])?;
-        let (before, _) = partial_and_full(&mut renderer, &scene(&[sprite(red)]))?;
+        let sprites = scene(&[sprite(red, 4.0), sprite(red, 44.0)]);
+        let (before, _) = partial_and_full(&mut renderer, &sprites)?;
         renderer.sprite_atlas().remove(&replaced);
         let blue = insert_image(&renderer, &replaced, [255, 0, 0, 255])?;
         assert_eq!(red.bounds, blue.bounds, "the atlas should reuse the tile");
-        let (partial, full) = partial_and_full(&mut renderer, &scene(&[sprite(red)]))?;
+        let (partial, full) = partial_and_full(&mut renderer, &sprites)?;
         assert!(partial == full);
         assert!(partial != before);
         Ok(())

@@ -35,7 +35,8 @@ use windows::{
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FEATURE_D3D11_OPTIONS1, D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -66,7 +67,7 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
-use crate::damage::{FrameDamage, FrameTarget, Region};
+use crate::damage::{Damage, FrameDamage, FrameTarget, MAX_REGIONS, Region};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
@@ -138,6 +139,7 @@ pub(crate) struct DirectXRendererDevices {
     annotation: Option<ID3DUserDefinedAnnotation>,
     /// Whether the processor draws the frames, as on machines without a GPU.
     is_software: bool,
+    clear_depth_rects: bool,
 }
 
 struct DirectXResources {
@@ -215,6 +217,9 @@ impl DirectXRendererDevices {
         // SAFETY: the adapter is a live COM object.
         let is_software = unsafe { adapter.GetDesc1() }
             .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        let clear_depth_rects = device_context1.is_some()
+            && (is_software || cfg!(test))
+            && supports_depth_clear_view(device);
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -225,7 +230,32 @@ impl DirectXRendererDevices {
             dxgi_device,
             annotation,
             is_software,
+            clear_depth_rects,
         })
+    }
+}
+
+fn supports_depth_clear_view(device: &ID3D11Device) -> bool {
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS1::default();
+    // SAFETY: the feature selects OPTIONS1, and the matching output buffer lives through the call.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS1,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    result.is_ok() && options.ClearViewAlsoSupportsDepthOnlyFormats.as_bool()
+}
+
+impl From<Region> for RECT {
+    fn from(region: Region) -> Self {
+        Self {
+            left: region.left,
+            top: region.top,
+            right: region.right,
+            bottom: region.bottom,
+        }
     }
 }
 
@@ -350,24 +380,25 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
+    pub(crate) fn supports_sparse_damage(&self) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|devices| devices.clear_depth_rects)
+    }
+
     fn pre_draw(
         &self,
         clear_color: &[f32; 4],
         depth_scale: f32,
-        region: Option<Region>,
+        damage: Option<&Damage>,
     ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().expect("devices missing");
         let device_context = &devices.device_context;
         // Clearing part of a target takes Direct3D 11.1.
-        let partial = devices.device_context1.as_ref().zip(region);
+        let partial = devices.device_context1.as_ref().zip(damage);
         let scissor = match partial {
-            Some((_, region)) => RECT {
-                left: region.left,
-                top: region.top,
-                right: region.right,
-                bottom: region.bottom,
-            },
+            Some((_, damage)) => damage.bounds.into(),
             None => RECT {
                 left: 0,
                 top: 0,
@@ -394,28 +425,49 @@ impl D3D11Renderer {
                 _pad: [0; 2],
             }],
         )?;
+        let render_target_view = resources
+            .render_target_view
+            .as_ref()
+            .context("missing render target view")?;
+        let depth_view = resources
+            .depth_stencil_view
+            .as_ref()
+            .context("missing depth stencil view")?;
+        // SAFETY: both views belong to this device. The clipped rectangle slices and
+        // constant buffer references live through their respective D3D calls.
         unsafe {
-            let render_target_view = resources
-                .render_target_view
-                .as_ref()
-                .context("missing render target view")?;
-            match partial {
-                Some((device_context1, _)) => device_context1.ClearView(
-                    render_target_view,
-                    clear_color,
-                    Some(slice::from_ref(&scissor)),
-                ),
-                None => device_context.ClearRenderTargetView(render_target_view, clear_color),
+            if let Some((context, damage)) = partial {
+                let bounds = slice::from_ref(&scissor);
+                let clear_depth_rects = self.supports_sparse_damage();
+                let regions = damage.sparse_regions().filter(|_| clear_depth_rects);
+                // All pipelines test GREATER with depths in [0, 1]. A depth of 1 rejects
+                // every fragment in the gaps, so one submission covers all regions.
+                let depth = if regions.is_some() { 1.0 } else { 0.0 };
+                // WARP clears the whole depth buffer faster than a large subrectangle.
+                // For small updates the scissor protects the pixels we leave uncleared.
+                if clear_depth_rects
+                    && damage.bounds.area() <= i64::from(self.width) * i64::from(self.height) / 2
+                {
+                    context.ClearView(depth_view, &[depth; 4], Some(bounds));
+                } else {
+                    device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, depth, 0);
+                }
+                let mut rects = [RECT::default(); MAX_REGIONS];
+                let rects = if let Some(regions) = regions {
+                    for (rect, region) in rects.iter_mut().zip(regions) {
+                        *rect = (*region).into();
+                    }
+                    let rects = &rects[..regions.len()];
+                    context.ClearView(depth_view, &[0.0; 4], Some(rects));
+                    rects
+                } else {
+                    bounds
+                };
+                context.ClearView(render_target_view, clear_color, Some(rects));
+            } else {
+                device_context.ClearRenderTargetView(render_target_view, clear_color);
+                device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             }
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                0.0,
-                0,
-            );
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
@@ -559,7 +611,7 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         buffer_count: usize,
     ) -> Result<()> {
-        let region = self.damage.advance(
+        let damage = self.damage.advance(
             scene,
             &self.atlas.take_changes(),
             FrameTarget {
@@ -569,26 +621,26 @@ impl D3D11Renderer {
             },
             buffer_count,
         );
-        if region.is_empty() {
+        if damage.bounds.is_empty() {
             return Ok(());
         }
-        let result = self.render_region(scene, clear_color, Some(region));
+        let result = self.render_region(scene, clear_color, Some(&damage));
         if result.is_err() {
             self.damage.reset();
         }
         result
     }
 
-    /// Clear `region` of the render target, or all of it, to `clear_color` and encode
+    /// Clear the damaged regions of the render target, or all of it, to `clear_color` and encode
     /// every primitive batch of `scene` into it.
     pub(crate) fn render_region(
         &mut self,
         scene: &Scene,
         clear_color: [f32; 4],
-        region: Option<Region>,
+        damage: Option<&Damage>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale, region)?;
+        self.pre_draw(&clear_color, depth_scale, damage)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
