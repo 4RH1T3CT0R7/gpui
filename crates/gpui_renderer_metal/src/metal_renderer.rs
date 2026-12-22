@@ -142,6 +142,8 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Holds the offscreen passes encoded since the last frame, for the next one to continue.
+    offscreen: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -155,7 +157,8 @@ pub struct MetalRenderer {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The last used comes first.
+    depth_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -416,6 +419,7 @@ impl MetalRenderer {
             opaque,
             shows_native_views: false,
             command_queue,
+            offscreen: None,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
@@ -429,7 +433,7 @@ impl MetalRenderer {
             library,
             depth_write_state,
             depth_test_state,
-            depth_texture: None,
+            depth_textures: Vec::new(),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -697,12 +701,18 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_buffer = self
-            .command_queue
-            .commandBuffer()
+        let offscreen = self.offscreen.take();
+        let has_offscreen = offscreen.is_some();
+        let command_buffer = offscreen
+            .or_else(|| self.command_queue.commandBuffer())
             .context("creating command buffer")?;
-        self.encode_scene_damaged(scene, texture, viewport_size, &command_buffer, damage)?;
-        Ok(command_buffer)
+        let encoded =
+            self.encode_scene_damaged(scene, texture, viewport_size, &command_buffer, damage);
+        if encoded.is_err() && has_offscreen {
+            // Later frames may sample the offscreen textures without drawing them again.
+            command_buffer.commit();
+        }
+        encoded.map(|()| command_buffer)
     }
 
     pub fn encode_scene(
@@ -1227,11 +1237,11 @@ impl MetalRenderer {
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        if let Some(depth_texture) = &self.depth_texture
-            && depth_texture.width() == target.width()
-            && depth_texture.height() == target.height()
-        {
-            return Ok(depth_texture.clone());
+        if let Some(index) = self.depth_textures.iter().position(|depth_texture| {
+            depth_texture.width() == target.width() && depth_texture.height() == target.height()
+        }) {
+            self.depth_textures[..=index].rotate_right(1);
+            return Ok(self.depth_textures[0].clone());
         }
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: The size is the size of an existing render target, which the device supports.
@@ -1252,7 +1262,10 @@ impl MetalRenderer {
             .device
             .newTextureWithDescriptor(&descriptor)
             .context("allocating depth texture")?;
-        self.depth_texture = Some(depth_texture.clone());
+        // Memoryless textures cost nothing to keep for a frame's offscreen passes.
+        let kept = if self.is_apple_gpu { 4 } else { 1 };
+        self.depth_textures.truncate(kept - 1);
+        self.depth_textures.insert(0, depth_texture.clone());
         Ok(depth_texture)
     }
 
@@ -2761,6 +2774,61 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
             },
             None,
         )
+    }
+
+    #[test]
+    fn offscreen_scenes_share_the_command_buffer_of_the_next_frame() -> Result<()> {
+        const SOURCE: &str = "#include <metal_stdlib>
+            using namespace metal;
+            struct Point { float4 position [[position]]; float2 uv; };
+            vertex Point copy_vertex(uint i [[vertex_id]]) {
+              float2 uv = float2((i << 1) & 2, i & 2);
+              return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};
+            }
+            fragment float4 copy_fragment(Point in [[stage_in]],
+                                          texture2d<float> source [[texture(0)]],
+                                          sampler smooth [[sampler(0)]]) {
+              return source.sample(smooth, in.uv);
+            }";
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(32), DevicePixels(32));
+        for (color, expected) in [(gpui::red(), [255, 0, 0]), (gpui::blue(), [0, 0, 255])] {
+            let first = renderer.new_scene_texture(extent)?;
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid(0., 0., 32., 32., color));
+            scene.finish();
+            renderer.encode_offscreen(&scene, &first)?;
+            let command_buffer = renderer.offscreen.clone().context("no offscreen passes")?;
+            let second = renderer.blur(&first, 2.)?;
+            assert!(ptr::eq(
+                &*command_buffer,
+                &**renderer.offscreen.as_ref().context("no offscreen passes")?
+            ));
+            let mut frame = Scene::default();
+            let bounds = Bounds::new(Default::default(), extent.map(|v| ScaledPixels(v.0 as f32)));
+            let pass = gpui::CustomPass {
+                source: SOURCE,
+                vertex: "copy_vertex",
+                fragment: "copy_fragment",
+                bounds,
+                content_mask: ContentMask { bounds },
+                uniforms: &[0.; 4],
+                vertices: &[],
+                vertex_count: 3,
+            };
+            renderer.paint_custom(&mut frame, pass, Some(&*second))?;
+            frame.finish();
+            let image = renderer.render_scene_to_image(&frame, extent)?;
+            assert!(renderer.offscreen.is_none());
+            assert_eq!(
+                command_buffer.status(),
+                objc2_metal::MTLCommandBufferStatus::Completed
+            );
+            let center = (16 * 32 + 16) * 4;
+            let pixel = &image.as_bytes()[center..center + 3];
+            assert_eq!([pixel[2], pixel[1], pixel[0]], expected);
+        }
+        Ok(())
     }
 
     #[test]

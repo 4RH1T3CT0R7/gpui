@@ -56,14 +56,47 @@ struct Draw {
 }
 
 impl MetalRenderer {
-    #[cfg(feature = "headless-renderer")]
-    pub fn take_scene_texture(&mut self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        self.headless_render_target.take()
+    /// Creates a texture for [`Self::encode_offscreen`].
+    pub fn new_scene_texture(&self, size: Size<DevicePixels>) -> Result<Texture> {
+        check_render_target_size(size)?;
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
+        unsafe {
+            descriptor.setWidth(size.width.0 as usize);
+            descriptor.setHeight(size.height.0 as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        self.device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating scene texture")
     }
 
-    #[cfg(feature = "headless-renderer")]
-    pub fn set_scene_texture(&mut self, texture: Option<Texture>) {
-        self.headless_render_target = texture;
+    /// Draws a scene over all of `texture`, for a later frame to sample.
+    ///
+    /// The passes share one command buffer with the next frame, because every
+    /// command buffer in flight holds almost 2 MB of driver memory.
+    pub fn encode_offscreen(&mut self, scene: &Scene, texture: &Texture) -> Result<()> {
+        objc2::rc::autoreleasepool(|_| {
+            let command_buffer = self.offscreen_command_buffer()?;
+            let extent = size(
+                DevicePixels(texture.width() as i32),
+                DevicePixels(texture.height() as i32),
+            );
+            self.encode_scene(scene, texture, extent, &command_buffer)
+        })
+    }
+
+    fn offscreen_command_buffer(
+        &mut self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        if self.offscreen.is_none() {
+            self.offscreen = self.command_queue.commandBuffer();
+        }
+        self.offscreen
+            .clone()
+            .context("creating offscreen command buffer")
     }
 
     pub fn for_device(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
@@ -292,22 +325,16 @@ impl MetalRenderer {
         Ok(Some(Blurred { texture, area }))
     }
 
-    #[cfg(feature = "headless-renderer")]
+    /// Blurs all of `source` before the next frame, in its command buffer.
     pub fn blur(&mut self, source: &Texture, sigma: f32) -> Result<Texture> {
         objc2::rc::autoreleasepool(|_| {
-            let command_buffer = self
-                .command_queue
-                .commandBuffer()
-                .context("creating blur command buffer")?;
+            let command_buffer = self.offscreen_command_buffer()?;
             let area = [0., 0., source.width() as f32, source.height() as f32];
-            let texture = {
-                let blur = BackdropBlur {
-                    sigma,
-                    linear: false,
-                };
-                self.encode_blur(&command_buffer, source, area, blur)?
+            let blur = BackdropBlur {
+                sigma,
+                linear: false,
             };
-            command_buffer.commit();
+            let texture = self.encode_blur(&command_buffer, source, area, blur)?;
             self.custom.blur_targets.retain(|target| !target.busy);
             Ok(texture)
         })
