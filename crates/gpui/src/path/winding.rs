@@ -123,8 +123,7 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
             return PathTiles::default();
         };
-        binner.find_spans(&grid);
-        binner.fill_cells();
+        binner.list_curves(&grid);
         let (tiles, curves) = binner.merge_cells(&grid, even_odd);
         let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
@@ -250,17 +249,32 @@ impl Binner {
         (min, max, length)
     }
 
-    fn find_spans(&mut self, grid: &Grid) {
+    fn list_curves(&mut self, grid: &Grid) {
         let cells = grid.rows * grid.columns;
-        self.spans.clear();
         self.cell_ends.clear();
-        self.cell_ends.resize(cells, 0);
         self.steps.clear();
         self.steps.resize(cells, 0);
+        if cells == 1 {
+            // A single cell lists every curve and has no backdrop steps.
+            self.cell_ends.push(self.input.len());
+            self.keys.clear();
+            self.keys.extend(
+                self.input
+                    .iter()
+                    .enumerate()
+                    .map(|(index, curve)| curve.key(index)),
+            );
+        } else {
+            self.cell_ends.resize(cells, 0);
+            self.find_spans(grid);
+            self.fill_cells();
+        }
+    }
+
+    fn find_spans(&mut self, grid: &Grid) {
+        self.spans.clear();
         for (index, curve) in self.input.iter().enumerate() {
-            // This key sorts curves by leftmost x, which is used by the shader's early exit;
-            // then by index, so that curves are totally ordered.
-            let key = u64::from(ordered_bits(curve.min_x())) << 32 | index as u64;
+            let key = curve.key(index);
             for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
                 let row_top = grid.y(row);
                 let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
@@ -296,7 +310,6 @@ impl Binner {
             *end = total;
             total += count;
         }
-        self.keys.clear();
         self.keys.resize(total, 0);
         for span in &self.spans {
             for cursor in self
@@ -309,14 +322,6 @@ impl Binner {
                 }
                 *cursor += 1;
             }
-        }
-        let mut start = 0;
-        for &end in &self.cell_ends {
-            self.keys
-                .get_mut(start..end)
-                .unwrap_or_default()
-                .sort_unstable();
-            start = end;
         }
     }
 
@@ -349,6 +354,9 @@ impl Binner {
                 let quad = if list.0 == list.1 {
                     fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
                 } else {
+                    keys.get_mut(list.0..list.1)
+                        .unwrap_or_default()
+                        .sort_unstable();
                     let mut measure = Measure::new(cell, backdrop);
                     for curve in listed(keys, input, list) {
                         measure.add(curve);
@@ -649,6 +657,11 @@ impl PathCurve {
         }
     }
 
+    // The shader exits early on leftmost x. Break ties by input order.
+    fn key(&self, index: usize) -> u64 {
+        u64::from(ordered_bits(self.min_x())) << 32 | index as u64
+    }
+
     fn min_x(&self) -> f32 {
         self.p0.x.fast_min(self.p1.x)
     }
@@ -723,6 +736,17 @@ mod tests {
         ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
     };
     use gpui_util::collections::FxHashMap;
+
+    #[test]
+    fn single_cell_lists_all_curves_in_shader_order() {
+        let path = square(-5., 1., 5., 11.);
+        let tiles = path.bin(1.);
+        let mut expected = path.curves.to_vec();
+        expected.sort_by(|a, b| a.min_x().total_cmp(&b.min_x()));
+        assert_eq!(tiles.tiles().len(), 1);
+        assert_eq!(tiles.tiles()[0].backdrop, 0);
+        assert_eq!(tiles.curves(), expected);
+    }
 
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
