@@ -1495,6 +1495,17 @@ impl WaylandWindowStatePtr {
             _ => return,
         }
 
+        drop(state);
+        self.outputs_changed();
+    }
+
+    /// Applies the properties of the outputs that the window is on.
+    fn outputs_changed(&self) {
+        let mut state = self.state.borrow_mut();
+        let scale_source = SurfaceScaleSource::for_surface(
+            state.surface.version(),
+            state.globals.fractional_scale_manager().is_some(),
+        );
         let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
         let scale = state.primary_output_scale();
         let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
@@ -1698,7 +1709,7 @@ impl WaylandWindowStatePtr {
     }
 
     /// Updates the window's copy of an output it is on after the compositor
-    /// changes the output's properties, such as its mode.
+    /// changes the output's properties, such as its mode or scale.
     pub(crate) fn handle_output_changed(&self, id: &ObjectId, output: &Output) {
         let mut state = self.state.borrow_mut();
         let Some(entered) = state.outputs.get_mut(id) else {
@@ -1710,6 +1721,8 @@ impl WaylandWindowStatePtr {
         {
             *display = output.clone();
         }
+        drop(state);
+        self.outputs_changed();
     }
 
     fn report_visibility(&self, visibility: WindowVisibility) {
@@ -1835,6 +1848,11 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
+        // The compositor chose the size, and xdg-shell requires a maximized window to keep it.
+        if state.maximized || state.fullscreen {
+            return;
+        }
+
         let state_ptr = self.0.clone();
 
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
@@ -1853,6 +1871,9 @@ impl PlatformWindow for WaylandWindow {
             }
             return;
         }
+
+        // The size to restore after the window was maximized or fullscreen.
+        state.window_bounds.size = size;
 
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
@@ -1901,7 +1922,7 @@ impl PlatformWindow for WaylandWindow {
         Some(Rc::new(WaylandDisplay {
             id,
             name: display.name.clone(),
-            bounds: display.bounds.to_pixels(state.scale),
+            bounds: display.bounds(state.scale),
             refresh_interval: display.refresh_interval,
         }))
     }
@@ -1943,13 +1964,14 @@ impl PlatformWindow for WaylandWindow {
 
     fn activate(&self) {
         let state = self.borrow();
-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
-        {
+        if let Some(activation) = &state.globals.activation {
             let token = activation.get_activation_token(
                 &state.globals.qh,
                 PendingActivation::Window(state.surface.id()),
             );
-            token.set_app_id(app_id);
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(app_id);
+            }
             // Without a recent press the compositor won't grant focus, but still request a
             // token: KWin and Mutter mark the window as demanding attention and end their
             // launch feedback once the token is passed to `activate`.
@@ -1972,13 +1994,14 @@ impl PlatformWindow for WaylandWindow {
         // none: KWin and Mutter then mark the window as demanding attention instead of
         // giving it focus. A serial from a recent press could let it take focus away from
         // where the user is typing.
-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
-        {
+        if let Some(activation) = &state.globals.activation {
             let token = activation.get_activation_token(
                 &state.globals.qh,
                 PendingActivation::Window(state.surface.id()),
             );
-            token.set_app_id(app_id);
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(app_id);
+            }
             token.set_surface(&state.surface);
             token.commit();
         }

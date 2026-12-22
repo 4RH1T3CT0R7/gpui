@@ -1,7 +1,6 @@
 use std::{
     cell::{RefCell, RefMut},
     fs::File,
-    hash::Hash,
     mem,
     ops::Range,
     os::{
@@ -334,11 +333,11 @@ impl Globals {
     }
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Default, Debug, Clone, PartialEq)]
 struct InProgressOutput {
     name: Option<String>,
     scale: Option<i32>,
-    position: Option<Point<DevicePixels>>,
+    position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
     /// Whether the output is turned by 90 or 270 degrees.
     on_its_side: bool,
@@ -363,7 +362,7 @@ impl InProgressOutput {
                 transform,
                 ..
             } => {
-                self.position = Some(point(DevicePixels(x), DevicePixels(y)));
+                self.position = Some(point(px(x as f32), px(y as f32)));
                 self.on_its_side = matches!(
                     transform,
                     WEnum::Value(
@@ -410,7 +409,8 @@ impl InProgressOutput {
             Some(Output {
                 name: self.name.clone(),
                 scale,
-                bounds: Bounds::new(position, size),
+                position,
+                size,
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
             })
@@ -420,13 +420,21 @@ impl InProgressOutput {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Output {
     pub(super) name: Option<String>,
     pub(super) scale: i32,
-    pub(super) bounds: Bounds<DevicePixels>,
+    /// In the compositor's logical coordinates, which the scale does not apply to.
+    position: Point<Pixels>,
+    size: Size<DevicePixels>,
     pub(super) subpixel: Option<wl_output::Subpixel>,
     pub(super) refresh_interval: Option<Duration>,
+}
+
+impl Output {
+    pub(super) fn bounds(&self, scale: f32) -> Bounds<Pixels> {
+        Bounds::new(self.position, self.size.to_pixels(scale))
+    }
 }
 
 pub(crate) struct WaylandClientState {
@@ -1468,7 +1476,7 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.bounds(output.scale as f32),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -3118,14 +3126,18 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             zwp_pointer_gesture_pinch_v1::Event::End {
                 serial: _,
                 time: _,
-                cancelled: _,
+                cancelled,
             } => {
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
                     delta: 0.0,
                     modifiers: state.modifiers,
-                    phase: TouchPhase::Ended,
+                    phase: if cancelled == 0 {
+                        TouchPhase::Ended
+                    } else {
+                        TouchPhase::Cancelled
+                    },
                 });
                 drop(state);
                 window.handle_input(input);
@@ -3680,7 +3692,6 @@ mod tests {
             output
                 .handle_event(wl_output::Event::Done)
                 .expect("a complete output")
-                .bounds
                 .size
         };
         let upright = size(DevicePixels(2560), DevicePixels(1440));
@@ -3698,6 +3709,42 @@ mod tests {
         ] {
             assert_eq!(size_with_transform(transform), expected, "{transform:?}");
         }
+    }
+
+    #[test]
+    fn scaled_outputs_keep_their_logical_position() {
+        let client = TestClient::connect();
+        let output = client.state().wl_outputs.values().next().cloned();
+        let output = output.expect("an output");
+        for event in [
+            // To the right of a 1920 pixels wide output.
+            wl_output::Event::Geometry {
+                x: 1920,
+                y: 0,
+                physical_width: 600,
+                physical_height: 340,
+                subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                make: String::new(),
+                model: String::new(),
+                transform: WEnum::Value(wl_output::Transform::Normal),
+            },
+            wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 3840,
+                height: 2160,
+                refresh: 60_000,
+            },
+            wl_output::Event::Scale { factor: 2 },
+            wl_output::Event::Done,
+        ] {
+            client.send(&output, event);
+        }
+
+        let displays = client.wayland.displays();
+        assert_eq!(
+            displays[0].bounds(),
+            Bounds::new(point(px(1920.), px(0.)), size(px(1920.), px(1080.)))
+        );
     }
 
     #[test]
