@@ -11647,6 +11647,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
+        let unrelated = cx.add_window(|_, _| Empty);
+        let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, target) = cx.add_window_view(|_, _| FileDragView {
+            path: std::env::temp_dir().join("target"),
+            observed_drag_moves: moves.clone(),
+            observed_drops: drops.clone(),
+        });
+
+        unrelated
+            .update(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+
+        target
+            .update_window(drag.window, |_, window, _| window.remove_window())
+            .unwrap();
+        let still_dragging = target.update(|_, cx| cx.has_active_drag());
+        let position = point(px(20.), px(20.));
+        target.simulate_mouse_move(position, MouseButton::Left, Default::default());
+        target.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
+        assert!(moves.borrow().is_empty());
+        assert!(!still_dragging);
+    }
+
+    #[gpui::test]
+    fn closing_the_drag_source_in_can_drop_does_not_restore_the_drag(cx: &mut TestAppContext) {
+        struct Target {
+            source: AnyWindowHandle,
+            dropped: Rc<RefCell<Option<PathBuf>>>,
+        }
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let source = self.source;
+                let dropped = self.dropped.clone();
+                div()
+                    .size_full()
+                    .can_drop(move |_, _, cx| {
+                        if cx.windows().contains(&source) {
+                            source
+                                .update(cx, |_, window, _| window.remove_window())
+                                .unwrap();
+                        }
+                        true
+                    })
+                    .on_drop(move |path: &PathBuf, _, _| *dropped.borrow_mut() = Some(path.clone()))
+            }
+        }
+
+        let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
+        let dropped = Rc::new(RefCell::new(None));
+        let (_, target) = cx.add_window_view(|_, _| Target {
+            source: drag.window,
+            dropped: dropped.clone(),
+        });
+        let still_dragging = target.update(|_, cx| {
+            assert!(!cx.windows().contains(&drag.window));
+            cx.has_active_drag()
+        });
+        target.simulate_mouse_up(
+            point(px(20.), px(20.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(*dropped.borrow(), None);
+        assert!(!still_dragging);
+    }
+
+    #[gpui::test]
     fn drag_survives_a_click_of_another_button(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join("drag-with-second-button");
         let drag = start_drag(cx, path.clone(), false);
