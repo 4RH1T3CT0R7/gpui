@@ -1325,6 +1325,14 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// The window's area in device pixels of the root window.
+    pub(crate) fn root_bounds(&self) -> Bounds<i32> {
+        let state = self.state.borrow();
+        state
+            .bounds
+            .map(|value| (f32::from(value) * state.scale_factor).round() as i32)
+    }
+
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let mut state = self.state.borrow_mut();
         let scale_factor = state.scale_factor;
@@ -1950,12 +1958,17 @@ impl PlatformWindow for X11Window {
             return gpui::DrawOutcome::Presented;
         }
 
-        renderer.draw(scene);
+        let presented = renderer.draw(scene);
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
         }
-        gpui::DrawOutcome::Presented
+        if presented {
+            gpui::DrawOutcome::Presented
+        } else {
+            // The surface refused the frame, so the next refresh has to present it again.
+            gpui::DrawOutcome::Deferred
+        }
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
