@@ -146,6 +146,7 @@ impl WgpuRendererCore {
             order: 0,
             bounds: pass.bounds,
             content_mask: pass.content_mask,
+            reads_target: false,
             data,
         });
         Ok(())

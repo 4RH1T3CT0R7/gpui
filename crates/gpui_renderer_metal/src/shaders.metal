@@ -387,11 +387,11 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
       }
     }
 
-    border_color.a *= saturate(antialias_threshold - inner_sdf);
+    border_color.a *= saturate(antialias_threshold - inner_sdf / edge);
     color = over(background, border_color);
   }
 
-  return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+  return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf / edge));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -1366,4 +1366,70 @@ vertex float4 clear_rect_vertex(uint vertex_id [[vertex_id]]) {
 
 fragment float4 clear_rect_fragment(constant float4 &color [[buffer(0)]]) {
   return color;
+}
+
+struct BlurVertex {
+  float4 position [[position]];
+  float2 uv;
+};
+
+vertex BlurVertex blur_vertex(uint vertex_id [[vertex_id]]) {
+  float2 uv = float2(vertex_id == 1 ? 2.0 : 0.0, vertex_id == 2 ? 2.0 : 0.0);
+  return {float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv};
+}
+
+struct BlurUniforms {
+  float4 area;
+  float4 options;
+};
+
+fragment float4 blur_reduce_fragment(BlurVertex in [[stage_in]],
+                                     constant BlurUniforms &uniforms [[buffer(0)]],
+                                     texture2d<float> source [[texture(0)]],
+                                     sampler source_sampler [[sampler(0)]]) {
+  float2 size = float2(source.get_width(), source.get_height());
+  float2 center = uniforms.area.xy + in.uv * uniforms.area.zw;
+  float2 low = uniforms.area.xy + 0.5;
+  float2 high = uniforms.area.xy + uniforms.area.zw - 0.5;
+  int taps = max(1, int(uniforms.options.x) / 2);
+  float4 total = 0.0;
+  for (int row = 0; row < taps; row++) {
+    for (int column = 0; column < taps; column++) {
+      float2 offset = (float2(column, row) - float(taps - 1) * 0.5) * 2.0;
+      total += source.sample(source_sampler, clamp(center + offset, low, high) / size);
+    }
+  }
+  total /= float(taps * taps);
+  if (uniforms.options.y > 0.5 && total.a > 0.0) {
+    float3 color = saturate(total.rgb / total.a);
+    color = select(pow((color + 0.055) / 1.055, 2.4), color / 12.92, color <= 0.04045);
+    total.rgb = color * total.a;
+  }
+  return total;
+}
+
+fragment float4 blur_gauss_fragment(BlurVertex in [[stage_in]],
+                                    constant BlurUniforms &uniforms [[buffer(0)]],
+                                    texture2d<float> source [[texture(0)]],
+                                    sampler source_sampler [[sampler(0)]]) {
+  float2 size = float2(source.get_width(), source.get_height());
+  float2 direction = uniforms.options.yz / size;
+  float sigma = uniforms.area.x;
+  float4 total = source.sample(source_sampler, in.uv);
+  if (sigma <= 0.0) {
+    return total;
+  }
+  float weight = 1.0;
+  float scale = -0.5 / (sigma * sigma);
+  int reach = int(ceil(sigma * 3.0));
+  for (int step = 1; step <= reach; step += 2) {
+    float near = exp(float(step * step) * scale);
+    float far = exp(float((step + 1) * (step + 1)) * scale);
+    float both = near + far;
+    float2 offset = direction * (float(step) + far / both);
+    total += (source.sample(source_sampler, in.uv + offset) +
+              source.sample(source_sampler, in.uv - offset)) * both;
+    weight += 2.0 * both;
+  }
+  return total / weight;
 }

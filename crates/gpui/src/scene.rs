@@ -545,6 +545,16 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
+                if self.customs.iter().any(|custom| {
+                    custom.reads_target
+                        && custom.order < quad.order
+                        && custom
+                            .bounds
+                            .intersect(&custom.content_mask.bounds)
+                            .intersects(&quad.bounds)
+                }) {
+                    continue;
+                }
                 if occluders
                     .iter()
                     .any(|existing| existing.contains(&occluder))
@@ -1565,6 +1575,7 @@ pub struct PaintCustom {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub reads_target: bool,
     pub data: Rc<dyn std::any::Any>,
 }
 
@@ -2213,6 +2224,7 @@ mod tests {
                 order: 0,
                 bounds,
                 content_mask: ContentMask { bounds },
+                reads_target: false,
                 data: Rc::new(()),
             });
             assert_eq!(scene.len(), before + 1);

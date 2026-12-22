@@ -13,9 +13,40 @@ pub(super) struct Cache {
     libraries: HashMap<Source, Retained<ProtocolObject<dyn MTLLibrary>>>,
     pipelines: HashMap<(Source, Source, Source), Pipeline>,
     sampler: Option<Sampler>,
+    blur: [Option<BlurPipelines>; 2],
+    blur_targets: Vec<BlurTarget>,
+    frame: u64,
 }
 
+struct BlurTarget {
+    texture: Texture,
+    used: u64,
+    busy: bool,
+}
+
+struct BlurPipelines {
+    reduce: Pipeline,
+    gauss: Pipeline,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackdropBlur {
+    pub sigma: f32,
+    pub linear: bool,
+}
+
+struct Backdrop {
+    blur: BackdropBlur,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: ContentMask<ScaledPixels>,
+}
+
+const BLUR_REACH: f32 = 3.;
+const REDUCED_SIGMA: f32 = 4.;
+const BLUR_IDLE_FRAMES: u64 = 8;
+
 struct Draw {
+    backdrop: Option<Backdrop>,
     pipeline: Pipeline,
     uniforms: Box<[f32]>,
     vertices: Box<[f32]>,
@@ -64,6 +95,43 @@ impl MetalRenderer {
         pass: CustomPass<'_>,
         inputs: [Option<Texture>; 2],
     ) -> Result<()> {
+        self.paint_pass(scene, pass, inputs, None)
+    }
+
+    pub fn paint_backdrop(
+        &mut self,
+        scene: &mut Scene,
+        pass: CustomPass<'_>,
+        blur: BackdropBlur,
+        input: Option<Texture>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            blur.sigma.is_finite() && (0.0..=512.).contains(&blur.sigma),
+            "invalid blur"
+        );
+        self.paint_pass(scene, pass, [None, input], Some(blur))
+    }
+
+    fn linear_sampler(&mut self) -> Result<Sampler> {
+        if self.custom.sampler.is_none() {
+            let desc = MTLSamplerDescriptor::new();
+            desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            self.custom.sampler = self.device.newSamplerStateWithDescriptor(&desc);
+        }
+        self.custom
+            .sampler
+            .clone()
+            .context("creating custom sampler")
+    }
+
+    fn paint_pass(
+        &mut self,
+        scene: &mut Scene,
+        pass: CustomPass<'_>,
+        inputs: [Option<Texture>; 2],
+        blur: Option<BackdropBlur>,
+    ) -> Result<()> {
         anyhow::ensure!(
             (1..1024).contains(&pass.uniforms.len()) && pass.vertices.len() < 1024,
             "invalid inline data"
@@ -93,46 +161,315 @@ impl MetalRenderer {
                 pipeline
             }
         };
-        if cache.sampler.is_none() {
-            let desc = MTLSamplerDescriptor::new();
-            desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
-            desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
-            cache.sampler = self.device.newSamplerStateWithDescriptor(&desc);
-        }
+        let sampler = self.linear_sampler()?;
+        let mut bounds = pass.bounds;
+        let mut content_mask = pass.content_mask;
+        let backdrop = blur.map(|blur| {
+            let backdrop = Backdrop {
+                blur,
+                bounds,
+                content_mask,
+            };
+            let reach = ScaledPixels(blur.sigma * BLUR_REACH);
+            bounds = bounds.intersect(&content_mask.bounds);
+            if !bounds.is_empty() {
+                bounds = bounds.dilate(reach);
+            }
+            content_mask.bounds = bounds;
+            backdrop
+        });
         let data = Rc::new(Draw {
+            backdrop,
             pipeline,
             uniforms: pass.uniforms.into(),
             vertices: pass.vertices.into(),
             count: pass.vertex_count as usize,
             inputs,
-            sampler: cache.sampler.clone().context("creating custom sampler")?,
+            sampler,
         });
         scene.insert_primitive(PaintCustom {
             order: 0,
-            bounds: pass.bounds,
-            content_mask: pass.content_mask,
+            bounds,
+            content_mask,
+            reads_target: blur.is_some(),
             data,
         });
         Ok(())
     }
 }
 
+fn scissor(
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+    width: u32,
+    height: u32,
+) -> Option<[u32; 4]> {
+    let clip = bounds.intersect(&content_mask.bounds);
+    let x = clip.origin.x.0.round() as u32;
+    let y = clip.origin.y.0.round() as u32;
+    let right = (clip.right().0.round() as u32).min(width);
+    let bottom = (clip.bottom().0.round() as u32).min(height);
+    (x < right && y < bottom).then(|| [x, y, right - x, bottom - y])
+}
+
+fn fullscreen_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    vertex: &str,
+    fragment: &str,
+    format: MTLPixelFormat,
+) -> Result<Pipeline> {
+    let function = |name: &str| {
+        library
+            .newFunctionWithName(&NSString::from_str(name))
+            .with_context(|| format!("locating function {name}"))
+    };
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(fragment)));
+    descriptor.setVertexFunction(Some(function(vertex)?.as_ref()));
+    descriptor.setFragmentFunction(Some(function(fragment)?.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setPixelFormat(format);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {fragment} pipeline"))
+}
+
+pub(super) struct Blurred {
+    texture: Texture,
+    area: [f32; 4],
+}
+
+impl MetalRenderer {
+    pub(super) fn begin_backdrops(&mut self) {
+        let cache = &mut self.custom;
+        cache.frame += 1;
+        let frame = cache.frame;
+        cache
+            .blur_targets
+            .retain(|target| frame - target.used <= BLUR_IDLE_FRAMES);
+        self.end_backdrops();
+    }
+
+    pub(super) fn end_backdrops(&mut self) {
+        for target in &mut self.custom.blur_targets {
+            target.busy = false;
+        }
+    }
+
+    pub(super) fn encode_backdrop(
+        &mut self,
+        item: &PaintCustom,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<Option<Blurred>> {
+        let Some(backdrop) = item
+            .data
+            .downcast_ref::<Draw>()
+            .and_then(|draw| draw.backdrop.as_ref())
+        else {
+            return Ok(None);
+        };
+        let (width, height) = (target.width() as u32, target.height() as u32);
+        let Some([x, y, w, h]) = scissor(backdrop.bounds, &backdrop.content_mask, width, height)
+        else {
+            return Ok(None);
+        };
+        if target.isFramebufferOnly() {
+            return Ok(None);
+        }
+        let reach = (backdrop.blur.sigma * BLUR_REACH).ceil() as u32;
+        let left = x.saturating_sub(reach);
+        let top = y.saturating_sub(reach);
+        let area = [
+            left as f32,
+            top as f32,
+            ((x + w + reach).min(width) - left) as f32,
+            ((y + h + reach).min(height) - top) as f32,
+        ];
+        let texture = self.encode_blur(command_buffer, target, area, backdrop.blur)?;
+        Ok(Some(Blurred { texture, area }))
+    }
+
+    #[cfg(feature = "headless-renderer")]
+    pub fn blur(&mut self, source: &Texture, sigma: f32) -> Result<Texture> {
+        objc2::rc::autoreleasepool(|_| {
+            let command_buffer = self
+                .command_queue
+                .commandBuffer()
+                .context("creating blur command buffer")?;
+            let area = [0., 0., source.width() as f32, source.height() as f32];
+            let texture = {
+                let blur = BackdropBlur {
+                    sigma,
+                    linear: false,
+                };
+                self.encode_blur(&command_buffer, source, area, blur)?
+            };
+            command_buffer.commit();
+            self.custom.blur_targets.retain(|target| !target.busy);
+            Ok(texture)
+        })
+    }
+
+    fn blur_target(
+        &mut self,
+        width: usize,
+        height: usize,
+        format: MTLPixelFormat,
+    ) -> Result<Texture> {
+        let frame = self.custom.frame;
+        if let Some(target) = self.custom.blur_targets.iter_mut().find(|target| {
+            !target.busy
+                && target.texture.width() == width
+                && target.texture.height() == height
+                && target.texture.pixelFormat() == format
+        }) {
+            target.used = frame;
+            target.busy = true;
+            return Ok(target.texture.clone());
+        }
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The dimensions are positive and not larger than an existing texture's.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(format);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating blur target")?;
+        self.custom.blur_targets.push(BlurTarget {
+            texture: texture.clone(),
+            used: frame,
+            busy: true,
+        });
+        Ok(texture)
+    }
+
+    fn encode_blur(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        area: [f32; 4],
+        blur: BackdropBlur,
+    ) -> Result<Texture> {
+        let BackdropBlur { sigma, linear } = blur;
+        let format = if linear {
+            MTLPixelFormat::BGRA8Unorm_sRGB
+        } else {
+            MTLPixelFormat::BGRA8Unorm
+        };
+        if self.custom.blur[linear as usize].is_none() {
+            let pipeline = |fragment: &str| {
+                fullscreen_pipeline(&self.device, &self.library, "blur_vertex", fragment, format)
+            };
+            self.custom.blur[linear as usize] = Some(BlurPipelines {
+                reduce: pipeline("blur_reduce_fragment")?,
+                gauss: pipeline("blur_gauss_fragment")?,
+            });
+        }
+        let sampler = self.linear_sampler()?;
+        let mut factor = 1.;
+        while factor < 16. && sigma / (factor * 2.) >= REDUCED_SIGMA {
+            factor *= 2.;
+        }
+        let width = (area[2] / factor).ceil().max(1.) as usize;
+        let height = (area[3] / factor).ceil().max(1.) as usize;
+        let first = self.blur_target(width, height, format)?;
+        let second = if sigma > 0. {
+            Some(self.blur_target(width, height, format)?)
+        } else {
+            None
+        };
+        let pipelines = self.custom.blur[linear as usize]
+            .as_ref()
+            .context("missing blur pipelines")?;
+        let [x, y, w, h] = area;
+        let reduce = [x, y, w, h, factor, linear as u32 as f32, 0., 0.];
+        let across = [sigma * width as f32 / area[2], 0., 0., 0., 0., 1., 0., 0.];
+        let down = [sigma * height as f32 / area[3], 0., 0., 0., 0., 0., 1., 0.];
+        let gauss = &pipelines.gauss;
+        fill(
+            command_buffer,
+            &pipelines.reduce,
+            &sampler,
+            source,
+            &first,
+            &reduce,
+        )?;
+        if let Some(second) = second {
+            fill(command_buffer, gauss, &sampler, &first, &second, &across)?;
+            fill(command_buffer, gauss, &sampler, &second, &first, &down)?;
+            for target in &mut self.custom.blur_targets {
+                if std::ptr::eq(&*target.texture, &*second) {
+                    target.busy = false;
+                }
+            }
+        }
+        Ok(first)
+    }
+}
+
+fn fill(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    pipeline: &Pipeline,
+    sampler: &Sampler,
+    source: &ProtocolObject<dyn MTLTexture>,
+    target: &Texture,
+    uniforms: &[f32; 8],
+) -> Result<()> {
+    let descriptor = MTLRenderPassDescriptor::new();
+    // SAFETY: Index zero is within the render pass's color attachment array.
+    let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setTexture(Some(target));
+    color.setLoadAction(MTLLoadAction::DontCare);
+    color.setStoreAction(MTLStoreAction::Store);
+    let encoder = command_buffer
+        .renderCommandEncoderWithDescriptor(&descriptor)
+        .context("creating blur encoder")?;
+    encoder.setRenderPipelineState(pipeline);
+    // SAFETY: Metal copies the uniforms, which match the shader's two float4, and
+    // retains the textures. The three vertices need no buffer.
+    unsafe {
+        encoder.setFragmentBytes_length_atIndex(
+            ptr::NonNull::from(uniforms).cast(),
+            mem::size_of_val(uniforms),
+            0,
+        );
+        encoder.setFragmentTexture_atIndex(Some(source), 0);
+        encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+    }
+    encoder.endEncoding();
+    Ok(())
+}
+
 pub(super) fn draw(
     batch: &[PaintCustom],
+    blurred: &[Option<Blurred>],
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     size: Size<DevicePixels>,
     depth: f64,
 ) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
     encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
-    for item in batch {
+    for (index, item) in batch.iter().enumerate() {
+        let blurred = blurred.get(index).and_then(Option::as_ref);
         let Some(draw) = item.data.downcast_ref::<Draw>() else {
             continue;
         };
-        let Some([x, y, w, h]) = item.scissor(width, height) else {
+        let (bounds, content_mask) = match &draw.backdrop {
+            Some(backdrop) => (backdrop.bounds, &backdrop.content_mask),
+            None => (item.bounds, &item.content_mask),
+        };
+        let Some([x, y, w, h]) = scissor(bounds, content_mask, width, height) else {
             continue;
         };
-        let bounds = item.bounds;
         encoder.setScissorRect(MTLScissorRect {
             x: x as _,
             y: y as _,
@@ -162,6 +499,15 @@ pub(super) fn draw(
             }
             for (index, input) in draw.inputs.iter().enumerate() {
                 encoder.setFragmentTexture_atIndex(input.as_deref(), index);
+            }
+            if draw.backdrop.is_some() {
+                let area = blurred.map_or([0.; 4], |blurred| blurred.area);
+                encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&area).cast(),
+                    mem::size_of_val(&area),
+                    6,
+                );
+                encoder.setFragmentTexture_atIndex(blurred.map(|blurred| &*blurred.texture), 0);
             }
             encoder.setFragmentSamplerState_atIndex(Some(&draw.sampler), 0);
             encoder.drawPrimitives_vertexStart_vertexCount(

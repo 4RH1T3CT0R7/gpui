@@ -118,6 +118,7 @@ impl InstanceBufferPool {
 }
 
 mod custom;
+pub use custom::BackdropBlur;
 pub enum FrameEvent {
     Encoded { waited: f64, encoded: f64 },
     Completed { started: f64, ended: f64 },
@@ -149,6 +150,7 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -421,6 +423,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             native_views_pipeline_state,
             clear_pipeline_state,
+            library,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
@@ -596,6 +599,9 @@ impl MetalRenderer {
                 .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
             "drawable must come from this renderer's layer"
         );
+        if layer.framebufferOnly() && scene.customs.iter().any(|custom| custom.reads_target) {
+            layer.setFramebufferOnly(false);
+        }
         let observer = self.observer.take();
         let waiting = std::time::Instant::now();
         let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
@@ -925,6 +931,11 @@ impl MetalRenderer {
             blue: 0.,
             alpha,
         };
+        let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
+        let damage = damage.filter(|_| !reads_target);
+        if reads_target {
+            self.begin_backdrops();
+        }
         let scissor_bounds = damage
             .and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
             .filter(|rect| {
@@ -942,7 +953,7 @@ impl MetalRenderer {
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
         let depth_texture = self.depth_texture_matching(texture)?;
 
-        let command_encoder = new_command_encoder_for_texture(
+        let mut command_encoder = new_command_encoder_for_texture(
             command_buffer,
             texture,
             &depth_texture,
@@ -969,23 +980,21 @@ impl MetalRenderer {
             }
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
+        set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
 
+        let mut backdrops = scene
+            .customs
+            .iter()
+            .filter(|custom| custom.reads_target)
+            .map(|custom| {
+                scene
+                    .quads
+                    .partition_point(|quad| quad.order <= custom.order)
+            });
+        let mut painted = backdrops.next().unwrap_or(scene.quads.len());
         self.draw_opaque_quads(
             &scene.quads,
+            0..painted,
             damage_rect,
             instance_bindings,
             &command_encoder,
@@ -1074,12 +1083,44 @@ impl MetalRenderer {
                         &command_encoder,
                     ),
                 PrimitiveBatch::Customs(range) => {
-                    custom::draw(
-                        &scene.customs[range],
-                        &command_encoder,
-                        viewport_size,
-                        znear,
-                    );
+                    for run in scene.customs[range]
+                        .chunk_by(|a, b| a.reads_target == b.reads_target && a.order == b.order)
+                    {
+                        let mut blurred = Vec::new();
+                        if run[0].reads_target {
+                            command_encoder.endEncoding();
+                            let start = painted;
+                            for custom in run {
+                                blurred.push(self.encode_backdrop(
+                                    custom,
+                                    command_buffer,
+                                    texture,
+                                )?);
+                                painted = backdrops.next().unwrap_or(scene.quads.len());
+                            }
+                            command_encoder = new_command_encoder_for_texture(
+                                command_buffer,
+                                texture,
+                                &depth_texture,
+                                viewport_size,
+                                clear_color,
+                                false,
+                            )?;
+                            set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
+                            self.draw_opaque_quads(
+                                &scene.quads,
+                                start..painted,
+                                None,
+                                instance_bindings,
+                                &command_encoder,
+                            );
+                            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                        }
+                        custom::draw(run, &blurred, &command_encoder, viewport_size, znear);
+                        if !blurred.is_empty() {
+                            self.end_backdrops();
+                        }
+                    }
                     if let Some(scissor) = scissor {
                         command_encoder.setScissorRect(scissor);
                     }
@@ -1150,14 +1191,16 @@ impl MetalRenderer {
     fn draw_opaque_quads(
         &self,
         quads: &[gpui::Quad],
+        range: Range<usize>,
         damage: Option<DamageRect>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         let quad_count = quads.len();
-        if quad_count == 0 {
+        if range.is_empty() {
             return;
         }
+        let instances = quad_count - range.end..quad_count - range.start;
         let quad_count_value = quad_count as u32;
         let mut bound = false;
         let mut emit_run = |run: Range<usize>| {
@@ -1193,8 +1236,7 @@ impl MetalRenderer {
         };
         if let Some(rect) = damage {
             let mut run_start: Option<usize> = None;
-            for instance_id in 0..quad_count {
-                // `opaque_quad_vertex` indexes quads in reverse order for front-to-back early-Z.
+            for instance_id in instances.clone() {
                 let quad = &quads[quad_count - 1 - instance_id];
                 if rect.intersects_clipped(quad.bounds, &quad.content_mask) {
                     run_start.get_or_insert(instance_id);
@@ -1203,10 +1245,10 @@ impl MetalRenderer {
                 }
             }
             if let Some(start) = run_start {
-                emit_run(start..quad_count);
+                emit_run(start..instances.end);
             }
         } else {
-            emit_run(0..quad_count);
+            emit_run(instances);
         }
     }
 
@@ -1857,6 +1899,27 @@ fn union_device_bounds(
     Bounds {
         origin: gpui::point(DevicePixels(left), DevicePixels(top)),
         size: size(DevicePixels(right - left), DevicePixels(bottom - top)),
+    }
+}
+
+fn set_global_inputs(
+    command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    viewport_size: &Size<DevicePixels>,
+    depth_scale: &f32,
+) {
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(viewport_size).cast(),
+            mem::size_of_val(viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(depth_scale).cast(),
+            mem::size_of_val(depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
     }
 }
 
@@ -2530,6 +2593,144 @@ mod tests {
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image
         );
+    }
+
+    const BACKDROP_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Out { float4 position [[position]]; };
+vertex Out backdrop_test_vertex(uint id [[vertex_id]]) {
+    float2 corner = float2((id == 1 || id == 4 || id == 5) ? 1. : 0., (id == 2 || id == 3 || id == 5) ? 1. : 0.);
+    return {float4(corner.x * 2. - 1., 1. - corner.y * 2., 0., 1.)};
+}
+fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &area [[buffer(6)]],
+        texture2d<float> below [[texture(0)]], sampler s [[sampler(0)]]) {
+    return below.sample(s, (in.position.xy - area.xy) / area.zw);
+}
+"#;
+
+    fn solid(x: f32, y: f32, w: f32, h: f32, color: gpui::Hsla) -> gpui::Quad {
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            ..Default::default()
+        }
+    }
+
+    fn insert_backdrop(
+        renderer: &mut MetalRenderer,
+        scene: &mut Scene,
+        [x, y, w, h]: [f32; 4],
+        sigma: f32,
+    ) -> Result<()> {
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        renderer.paint_backdrop(
+            scene,
+            gpui::CustomPass {
+                bounds,
+                content_mask: ContentMask { bounds },
+                source: BACKDROP_SHADER,
+                vertex: "backdrop_test_vertex",
+                fragment: "backdrop_test_fragment",
+                uniforms: &[0.],
+                vertices: &[],
+                vertex_count: 6,
+            },
+            BackdropBlur {
+                sigma,
+                linear: false,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn backdrop_blurs_only_what_is_below_it() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        for sigma in [2., 6., 12., 40.] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid(0., 0., 200., 200., gpui::red()));
+            scene.insert_primitive(solid(200., 0., 200., 200., gpui::blue()));
+            insert_backdrop(&mut renderer, &mut scene, [100., 50., 200., 100.], sigma)?;
+            scene.insert_primitive(solid(180., 80., 100., 90., gpui::green()));
+            scene.finish();
+            let image = renderer
+                .render_scene_to_image(&scene, size(DevicePixels(400), DevicePixels(200)))?;
+            let bytes = image.as_bytes();
+            let at = |x: usize, y: usize| {
+                let i = (y * 400 + x) * 4;
+                [bytes[i + 2], bytes[i + 1], bytes[i]]
+            };
+            assert_eq!(at(20, 100), [255, 0, 0], "outside the backdrop");
+            assert_eq!(at(20, 20), [255, 0, 0]);
+            assert!(at(230, 100)[1] > 120, "painted above the backdrop");
+            for x in (102..298).step_by(7) {
+                let [red, green, blue] = at(x, 60);
+                assert_eq!(green, 0, "a quad above the backdrop leaked into it at {x}");
+                let distance = (x as f32 + 0.5 - 200.) / sigma;
+                let expected = 255. * 0.5 * (1. + erf(distance / std::f32::consts::SQRT_2));
+                assert!(
+                    (blue as f32 - expected).abs() <= 6.,
+                    "sigma {sigma} at {x}: {blue}, expected {expected}"
+                );
+                assert!((red as i32 + blue as i32 - 255).abs() <= 3);
+            }
+        }
+        Ok(())
+    }
+
+    fn erf(x: f32) -> f32 {
+        let t = 1. / (1. + 0.3275911 * x.abs());
+        let y = 1.
+            - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t
+                + 0.254_829_6)
+                * t
+                * (-x * x).exp();
+        y.copysign(x)
+    }
+
+    #[test]
+    fn content_sampled_by_a_backdrop_is_not_culled() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 300., 300., gpui::red()));
+        scene.insert_primitive(solid(110., 110., 60., 60., gpui::blue()));
+        insert_backdrop(&mut renderer, &mut scene, [80., 80., 120., 20.], 10.)?;
+        scene.insert_primitive(solid(100., 102., 100., 100., gpui::green()));
+        scene.finish();
+        assert_eq!(scene.quads.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_backdrops_sample_each_other() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 200., 200., gpui::blue()));
+        insert_backdrop(&mut renderer, &mut scene, [0., 0., 100., 100.], 8.)?;
+        scene.insert_primitive(solid(20., 20., 60., 60., gpui::red()));
+        insert_backdrop(&mut renderer, &mut scene, [30., 30., 40., 40.], 2.)?;
+        insert_backdrop(&mut renderer, &mut scene, [150., 150., 40., 40.], 2.)?;
+        scene.finish();
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(200), DevicePixels(200)))?;
+        let bytes = image.as_bytes();
+        let at = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            [bytes[i + 2], bytes[i + 1], bytes[i]]
+        };
+        assert_eq!(at(50, 50), [255, 0, 0]);
+        assert_eq!(at(170, 170), [0, 0, 255]);
+        assert_eq!(at(10, 10), [0, 0, 255]);
+        Ok(())
     }
 
     fn make_quad_scene(quads: &[(f32, f32, f32, f32, gpui::Hsla)]) -> Scene {
