@@ -951,6 +951,102 @@ fn wrapped_line_visual_movement_crosses_soft_wraps() -> Result<()> {
     assert_eq!(start.origin.y, first.origin.y);
     assert_eq!(end.origin.y, last.origin.y);
     assert_ne!(first.origin.y, last.origin.y);
+
+    let mut expected_stops = arabic_line
+        .runs()
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+        .collect::<Vec<_>>();
+    expected_stops.push(arabic.len());
+    expected_stops.sort_unstable();
+    expected_stops.dedup();
+
+    for affinity in [gpui::WrapAffinity::Upstream, gpui::WrapAffinity::Downstream] {
+        let mut left_walk = vec![0];
+        let mut index = 0;
+        while let Some(next) =
+            arabic_line.visual_index_from(index, gpui::VisualCaretDirection::Left, 1, affinity)
+        {
+            assert!(
+                !left_walk.contains(&next),
+                "wrapped Arabic left walk looped ({affinity:?}): {left_walk:?} -> {next}"
+            );
+            left_walk.push(next);
+            index = next;
+        }
+        assert_eq!(left_walk.first().copied(), Some(0));
+        assert_eq!(left_walk.last().copied(), Some(arabic.len()));
+        let mut sorted_left = left_walk.clone();
+        sorted_left.sort_unstable();
+        assert_eq!(
+            sorted_left, expected_stops,
+            "wrapped Arabic left walk should visit every cluster stop ({affinity:?})"
+        );
+
+        let mut right_walk = vec![arabic.len()];
+        let mut index = arabic.len();
+        while let Some(next) =
+            arabic_line.visual_index_from(index, gpui::VisualCaretDirection::Right, 1, affinity)
+        {
+            assert!(
+                !right_walk.contains(&next),
+                "wrapped Arabic right walk looped ({affinity:?}): {right_walk:?} -> {next}"
+            );
+            right_walk.push(next);
+            index = next;
+        }
+        let mut expected_right = left_walk.clone();
+        expected_right.reverse();
+        assert_eq!(
+            right_walk, expected_right,
+            "wrapped Arabic right walk should reverse left walk ({affinity:?})"
+        );
+        assert_eq!(
+            arabic_line.visual_index_from(
+                0,
+                gpui::VisualCaretDirection::Left,
+                left_walk.len() - 1,
+                affinity,
+            ),
+            Some(arabic.len())
+        );
+        assert_eq!(
+            arabic_line.visual_index_from(
+                arabic.len(),
+                gpui::VisualCaretDirection::Right,
+                right_walk.len() - 1,
+                affinity,
+            ),
+            Some(0)
+        );
+    }
+
+    let unwrapped_end = arabic_line
+        .unwrapped_layout
+        .caret_bounds_for_index(arabic.len(), line_height)
+        .unwrap();
+    let unwrapped_arabic = gpui::WrappedLineLayout {
+        unwrapped_layout: arabic_line.unwrapped_layout.clone(),
+        ..Default::default()
+    };
+    let available = arabic_line.unwrapped_layout.width + px(80.);
+    let center_offset = (available - arabic_line.unwrapped_layout.width) / 2.;
+    let centered_end = unwrapped_arabic
+        .placed(line_height, gpui::TextAlign::Center, available)
+        .position_for_index(arabic.len(), gpui::WrapAffinity::Upstream)
+        .unwrap();
+    assert_eq!(centered_end.x, center_offset + unwrapped_end.origin.x);
+    let right_offset = available - arabic_line.unwrapped_layout.width;
+    let right_end = unwrapped_arabic
+        .placed(line_height, gpui::TextAlign::Right, available)
+        .position_for_index(arabic.len(), gpui::WrapAffinity::Upstream)
+        .unwrap();
+    assert_eq!(right_end.x, right_offset + unwrapped_end.origin.x);
+    assert!(
+        unwrapped_end.origin.x < arabic_line.unwrapped_layout.width / 2.,
+        "unwrapped RTL end-of-line caret should sit on the left edge, got {:?}",
+        unwrapped_end.origin.x
+    );
     Ok(())
 }
 

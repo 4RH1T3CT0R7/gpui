@@ -851,14 +851,6 @@ fn snap_cluster_index(indices: &[usize], index: usize, len: usize) -> Option<usi
         .or(Some(0))
 }
 
-fn logical_cluster_end(indices: &[usize], index: usize, len: usize) -> usize {
-    indices
-        .iter()
-        .copied()
-        .find(|&cluster| cluster > index)
-        .unwrap_or(len)
-}
-
 fn paint_index(clusters: &[ShapedCluster], index: usize) -> Option<usize> {
     clusters.iter().position(|cluster| cluster.index == index)
 }
@@ -934,31 +926,19 @@ fn caret_x(
 ) -> Option<Pixels> {
     if index == len {
         let last = *indices.last()?;
-        let paint_ix =
-            paint_index(paint_clusters, last).or_else(|| paint_index(line_clusters, last))?;
-        let clusters = if paint_index(paint_clusters, last).is_some() {
-            paint_clusters
-        } else {
-            line_clusters
-        };
+        let paint_ix = paint_index(paint_clusters, last)?;
         return Some(match cluster_writing_direction(line_clusters, last)? {
             WritingDirection::LeftToRight => {
-                clusters[paint_ix].x + cluster_advance(clusters, paint_ix, end_x)
+                paint_clusters[paint_ix].x + cluster_advance(paint_clusters, paint_ix, end_x)
             }
-            WritingDirection::RightToLeft => clusters[paint_ix].x,
+            WritingDirection::RightToLeft => paint_clusters[paint_ix].x,
         });
     }
-    let paint_ix =
-        paint_index(paint_clusters, index).or_else(|| paint_index(line_clusters, index))?;
-    let clusters = if paint_index(paint_clusters, index).is_some() {
-        paint_clusters
-    } else {
-        line_clusters
-    };
+    let paint_ix = paint_index(paint_clusters, index)?;
     Some(match cluster_writing_direction(line_clusters, index)? {
-        WritingDirection::LeftToRight => clusters[paint_ix].x,
+        WritingDirection::LeftToRight => paint_clusters[paint_ix].x,
         WritingDirection::RightToLeft => {
-            clusters[paint_ix].x + cluster_advance(clusters, paint_ix, end_x)
+            paint_clusters[paint_ix].x + cluster_advance(paint_clusters, paint_ix, end_x)
         }
     })
 }
@@ -974,8 +954,11 @@ fn visual_caret_stops(
         .iter()
         .map(|cluster| cluster.index)
         .collect::<Vec<_>>();
-    for cluster in paint_clusters {
-        offsets.push(logical_cluster_end(indices, cluster.index, len));
+    if indices
+        .last()
+        .is_some_and(|&last| paint_index(paint_clusters, last).is_some())
+    {
+        offsets.push(len);
     }
     offsets.sort_unstable();
     offsets.dedup();
@@ -1515,38 +1498,39 @@ impl WrappedLineLayout {
         if count == 0 {
             return Some(current);
         }
-        let mut row_ix = self.row_index_for_caret(current, affinity);
+        let row_count = self.row_count();
+        let (mut row_ix, mut stops) =
+            self.row_stops_for_caret(current, affinity, &clusters, &indices)?;
         for _ in 0..count {
-            let stops = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
             if let Some(next) = step_visual_stops(&stops, current, direction) {
                 current = next;
-                row_ix = self.row_index_for_caret(
-                    current,
-                    match direction {
-                        VisualCaretDirection::Right => WrapAffinity::Downstream,
-                        VisualCaretDirection::Left => WrapAffinity::Upstream,
-                    },
-                );
                 continue;
             }
-            let next_row = match direction {
-                VisualCaretDirection::Left => row_ix.checked_sub(1)?,
-                VisualCaretDirection::Right => {
-                    let next = row_ix + 1;
-                    (next < self.row_count()).then_some(next)?
+            current = loop {
+                row_ix = match direction {
+                    VisualCaretDirection::Left => row_ix.checked_sub(1)?,
+                    VisualCaretDirection::Right => {
+                        let next = row_ix + 1;
+                        (next < row_count).then_some(next)?
+                    }
+                };
+                let candidate = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
+                let Some(&entry) = (match direction {
+                    VisualCaretDirection::Left => candidate.last(),
+                    VisualCaretDirection::Right => candidate.first(),
+                }) else {
+                    continue;
+                };
+                let next = if entry == current {
+                    step_visual_stops(&candidate, entry, direction)
+                } else {
+                    Some(entry)
+                };
+                if let Some(next) = next {
+                    stops = candidate;
+                    break next;
                 }
             };
-            let next_stops = self.visual_stops_for_row(next_row, &clusters, &indices)?;
-            let entry = match direction {
-                VisualCaretDirection::Left => *next_stops.last()?,
-                VisualCaretDirection::Right => *next_stops.first()?,
-            };
-            current = if entry == current {
-                step_visual_stops(&next_stops, entry, direction)?
-            } else {
-                entry
-            };
-            row_ix = next_row;
         }
         Some(current)
     }
@@ -1575,15 +1559,25 @@ impl WrappedLineLayout {
             .selection_bounds(range)
     }
 
-    fn row_index_for_caret(&self, index: usize, affinity: WrapAffinity) -> usize {
-        let at = self.unwrapped_layout.glyph_for_index(index);
-        at.map_or(self.wrap_boundaries.len(), |at| {
-            self.wrap_boundaries
-                .partition_point(|&boundary| match affinity {
-                    WrapAffinity::Upstream => boundary < at,
-                    WrapAffinity::Downstream => boundary <= at,
-                })
-        })
+    fn row_stops_for_caret(
+        &self,
+        index: usize,
+        affinity: WrapAffinity,
+        line_clusters: &[ShapedCluster],
+        indices: &[usize],
+    ) -> Option<(usize, Vec<usize>)> {
+        let rows = 0..self.row_count();
+        let rows = match affinity {
+            WrapAffinity::Upstream => itertools::Either::Left(rows),
+            WrapAffinity::Downstream => itertools::Either::Right(rows.rev()),
+        };
+        for row_ix in rows {
+            let stops = self.visual_stops_for_row(row_ix, line_clusters, indices)?;
+            if stops.contains(&index) {
+                return Some((row_ix, stops));
+            }
+        }
+        None
     }
 
     fn visual_stops_for_row(
@@ -1739,7 +1733,10 @@ impl<'a> PlacedLine<'a> {
         if index > self.layout.len {
             return None;
         }
-        if self.boundaries.is_empty() && self.align == TextAlign::Left {
+        if self.boundaries.is_empty()
+            && self.align == TextAlign::Left
+            && (index < self.layout.len || self.layout.is_byte_ordered())
+        {
             return Some(point(
                 self.origin.x + self.layout.x_for_index(index),
                 self.origin.y,
@@ -1768,6 +1765,10 @@ impl<'a> PlacedLine<'a> {
     }
 
     fn row_position_after_last_cluster(self) -> Option<Point<Pixels>> {
+        if self.layout.is_byte_ordered() {
+            let placed = self.placed_row(self.boundaries.len())?;
+            return Some(point(placed.end_x(), placed.origin.y));
+        }
         let mut last = None;
         for (run_ix, run) in self.layout.runs.iter().enumerate() {
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
@@ -3032,6 +3033,487 @@ mod tests {
             }),
             [0, 1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn empty_aligned_line_position_for_index_matches_alignment() {
+        for (len, label) in [(0, "empty"), ("\u{feff}".len(), "glyphless")] {
+            let layout = WrappedLineLayout {
+                unwrapped_layout: Arc::new(LineLayout {
+                    len,
+                    width: px(0.),
+                    ..LineLayout::default()
+                }),
+                ..Default::default()
+            };
+            let origin = point(px(12.), px(7.));
+            let line_height = px(20.);
+            for (align, expected_x) in [
+                (TextAlign::Left, 12.),
+                (TextAlign::Center, 62.),
+                (TextAlign::Right, 112.),
+            ] {
+                let placed = layout.placed(line_height, align, px(100.)).at(origin);
+                let expected = point(px(expected_x), px(7.));
+                for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                    assert_eq!(
+                        placed.position_for_index(0, affinity),
+                        Some(expected),
+                        "{label} {align:?} {affinity:?} index=0"
+                    );
+                    assert_eq!(
+                        placed.position_for_index(len, affinity),
+                        Some(expected),
+                        "{label} {align:?} {affinity:?} index=len"
+                    );
+                    assert_eq!(
+                        placed.caret_bounds(len, affinity),
+                        Some(Bounds::new(expected, size(Pixels::ZERO, line_height))),
+                        "{label} {align:?} {affinity:?} caret_bounds"
+                    );
+                    assert_eq!(
+                        placed.position_for_index(len + 1, affinity),
+                        None,
+                        "{label} {align:?} {affinity:?} past end"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unwrapped_rtl_and_mixed_end_of_line_caret_matches_alignment() {
+        let cases: &[(&str, Vec<ShapedGlyph>, usize, f32, f32)] = &[
+            (
+                "pure rtl",
+                vec![glyph_at(0., 4), glyph_at(10., 2), glyph_at(20., 0)],
+                6,
+                30.,
+                0.,
+            ),
+            (
+                "rtl with combining mark on last logical cluster",
+                vec![
+                    glyph_at(0., 4),
+                    glyph_at(2., 4),
+                    glyph_at(10., 2),
+                    glyph_at(20., 0),
+                ],
+                8,
+                30.,
+                0.,
+            ),
+            (
+                "mixed ending in rtl",
+                vec![
+                    glyph_at(0., 0),
+                    glyph_at(10., 1),
+                    glyph_at(20., 2),
+                    glyph_at(30., 5),
+                    glyph_at(40., 3),
+                ],
+                7,
+                50.,
+                30.,
+            ),
+            (
+                "rtl paragraph ending in ltr digits",
+                vec![
+                    glyph_at(0., 11),
+                    glyph_at(10., 12),
+                    glyph_at(20., 13),
+                    glyph_at(30., 10),
+                    glyph_at(40., 8),
+                    glyph_at(50., 6),
+                    glyph_at(60., 4),
+                    glyph_at(70., 2),
+                    glyph_at(80., 0),
+                ],
+                14,
+                90.,
+                30.,
+            ),
+            (
+                "pure ltr",
+                vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)],
+                3,
+                30.,
+                30.,
+            ),
+        ];
+
+        let line_height = px(16.);
+        let available_width = px(120.);
+        let origin = point(px(10.), px(4.));
+
+        for (label, glyphs, len, width, expected_local_x) in cases {
+            let mut line = make_layout(glyphs.clone());
+            line.len = *len;
+            line.width = px(*width);
+            assert_eq!(
+                line.caret_bounds_for_index(*len, line_height),
+                Some(Bounds::new(
+                    point(px(*expected_local_x), Pixels::ZERO),
+                    size(Pixels::ZERO, line_height),
+                )),
+                "{label} LineLayout::caret_bounds_for_index(len)"
+            );
+            let wrapped = WrappedLineLayout {
+                unwrapped_layout: Arc::new(line),
+                ..Default::default()
+            };
+            for (align, fraction) in [
+                (TextAlign::Left, 0.),
+                (TextAlign::Center, 0.5),
+                (TextAlign::Right, 1.),
+            ] {
+                let row_left = origin.x + (available_width - px(*width)) * fraction;
+                let expected = point(row_left + px(*expected_local_x), origin.y);
+                let placed = wrapped
+                    .placed(line_height, align, available_width)
+                    .at(origin);
+                for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                    assert_eq!(
+                        placed.position_for_index(*len, affinity),
+                        Some(expected),
+                        "{label} {align:?} {affinity:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_rtl_visual_step_crosses_rows() {
+        let right_expected = [13, 11, 9, 7, 6, 4, 2, 0];
+        let left_expected = [0, 2, 4, 6, 7, 9, 11, 13];
+
+        for (wrap_width, expected_rows) in [(40., 2), (20., 4)] {
+            let layout = wrap_fixture("אבג דהו", &[11, 9, 7, 6, 4, 2, 0], wrap_width, None);
+            assert_eq!(layout.row_count(), expected_rows);
+
+            for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                assert_eq!(
+                    layout.visual_index_from(13, VisualCaretDirection::Left, 1, affinity),
+                    None,
+                    "width={wrap_width} {affinity:?} 13 Left"
+                );
+                assert_eq!(
+                    layout.visual_index_from(13, VisualCaretDirection::Right, 1, affinity),
+                    Some(11),
+                    "width={wrap_width} {affinity:?} 13 Right"
+                );
+                assert_eq!(
+                    layout.visual_index_from(6, VisualCaretDirection::Left, 1, affinity),
+                    Some(7),
+                    "width={wrap_width} {affinity:?} 6 Left"
+                );
+                assert_eq!(
+                    layout.visual_index_from(6, VisualCaretDirection::Right, 1, affinity),
+                    Some(4),
+                    "width={wrap_width} {affinity:?} 6 Right"
+                );
+                assert_eq!(
+                    layout.visual_index_from(4, VisualCaretDirection::Left, 1, affinity),
+                    Some(6),
+                    "width={wrap_width} {affinity:?} 4 Left"
+                );
+                assert_eq!(
+                    layout.visual_index_from(4, VisualCaretDirection::Right, 1, affinity),
+                    Some(2),
+                    "width={wrap_width} {affinity:?} 4 Right"
+                );
+                assert_eq!(
+                    layout.visual_index_from(0, VisualCaretDirection::Left, 1, affinity),
+                    Some(2),
+                    "width={wrap_width} {affinity:?} 0 Left"
+                );
+                assert_eq!(
+                    layout.visual_index_from(0, VisualCaretDirection::Right, 1, affinity),
+                    None,
+                    "width={wrap_width} {affinity:?} 0 Right"
+                );
+                assert_eq!(
+                    layout.visual_index_from(5, VisualCaretDirection::Left, 0, affinity),
+                    Some(4)
+                );
+                assert_eq!(
+                    layout.visual_index_from(5, VisualCaretDirection::Left, 1, affinity),
+                    Some(6)
+                );
+                assert_eq!(
+                    layout.visual_index_from(14, VisualCaretDirection::Left, 1, affinity),
+                    None
+                );
+
+                assert_eq!(
+                    walk_visual(0, VisualCaretDirection::Left, |index, direction| {
+                        layout.visual_index_from(index, direction, 1, affinity)
+                    }),
+                    left_expected,
+                    "width={wrap_width} {affinity:?} left walk"
+                );
+                assert_eq!(
+                    walk_visual(13, VisualCaretDirection::Right, |index, direction| {
+                        layout.visual_index_from(index, direction, 1, affinity)
+                    }),
+                    right_expected,
+                    "width={wrap_width} {affinity:?} right walk"
+                );
+
+                for count in 1..right_expected.len() {
+                    assert_eq!(
+                        layout.visual_index_from(13, VisualCaretDirection::Right, count, affinity),
+                        Some(right_expected[count]),
+                        "width={wrap_width} {affinity:?} right count={count}"
+                    );
+                    assert_eq!(
+                        layout.visual_index_from(0, VisualCaretDirection::Left, count, affinity),
+                        Some(left_expected[count]),
+                        "width={wrap_width} {affinity:?} left count={count}"
+                    );
+                }
+                assert_eq!(
+                    layout.visual_index_from(
+                        13,
+                        VisualCaretDirection::Right,
+                        right_expected.len(),
+                        affinity
+                    ),
+                    None
+                );
+                assert_eq!(
+                    layout.visual_index_from(
+                        0,
+                        VisualCaretDirection::Left,
+                        left_expected.len(),
+                        affinity
+                    ),
+                    None
+                );
+                assert_eq!(
+                    layout.visual_index_from(7, VisualCaretDirection::Right, 2, affinity),
+                    Some(4)
+                );
+                assert_eq!(
+                    layout.visual_index_from(2, VisualCaretDirection::Left, 4, affinity),
+                    Some(9)
+                );
+            }
+        }
+
+        // Combining mark clusters on a wrapped RTL line act as single visual stops.
+        let combining_text = "א\u{5b0}ב ג\u{5b0}ד";
+        // Byte offsets: א\u{5b0}=0..4, ב=4..6, ' '=6..7, ג\u{5b0}=7..11, ד=11..13.
+        let combining = wrap_fixture(combining_text, &[11, 7, 7, 6, 4, 0, 0], 40., None);
+        assert!(combining.row_count() > 1);
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                walk_visual(
+                    combining_text.len(),
+                    VisualCaretDirection::Right,
+                    |index, direction| combining.visual_index_from(index, direction, 1, affinity)
+                ),
+                [13, 11, 7, 6, 4, 0]
+            );
+            assert_eq!(
+                walk_visual(0, VisualCaretDirection::Left, |index, direction| {
+                    combining.visual_index_from(index, direction, 1, affinity)
+                }),
+                [0, 4, 6, 7, 11, 13]
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_mixed_bidi_visual_step_crosses_rows() {
+        // Multi-run "a אבג b": LTR "a " (0,1), RTL "אבג" (6,4,2), LTR " b" (8,9).
+        let mixed_line = Arc::new(LineLayout {
+            font_size: px(16.),
+            width: px(70.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(0., 0), glyph_at(10., 1)]),
+                },
+                ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![
+                        glyph_at(20., 6),
+                        glyph_at(30., 4),
+                        glyph_at(40., 2),
+                    ]),
+                },
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(50., 8), glyph_at(60., 9)]),
+                },
+            ],
+            len: "a אבג b".len(),
+        });
+        let expected_right = [0, 1, 6, 4, 2, 8, 9, 10];
+        let expected_left = [10, 9, 8, 2, 4, 6, 1, 0];
+
+        for boundaries in [
+            vec![
+                WrapBoundary {
+                    run_ix: 1,
+                    glyph_ix: 0,
+                },
+                WrapBoundary {
+                    run_ix: 2,
+                    glyph_ix: 0,
+                },
+            ],
+            vec![WrapBoundary {
+                run_ix: 1,
+                glyph_ix: 2,
+            }],
+        ] {
+            let wrapped = WrappedLineLayout {
+                unwrapped_layout: mixed_line.clone(),
+                wrap_boundaries: SmallVec::from_vec(boundaries),
+                wrap_width: Some(px(40.)),
+            };
+            for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                assert_eq!(
+                    walk_visual(0, VisualCaretDirection::Right, |index, direction| {
+                        wrapped.visual_index_from(index, direction, 1, affinity)
+                    }),
+                    expected_right
+                );
+                assert_eq!(
+                    walk_visual(10, VisualCaretDirection::Left, |index, direction| {
+                        wrapped.visual_index_from(index, direction, 1, affinity)
+                    }),
+                    expected_left
+                );
+                for count in 1..expected_right.len() {
+                    assert_eq!(
+                        wrapped.visual_index_from(0, VisualCaretDirection::Right, count, affinity),
+                        Some(expected_right[count])
+                    );
+                    assert_eq!(
+                        wrapped.visual_index_from(10, VisualCaretDirection::Left, count, affinity),
+                        Some(expected_left[count])
+                    );
+                }
+            }
+        }
+
+        // Arabic + LTR digits wrapped between the digits/space and Arabic letters.
+        let arabic_digits = wrap_fixture("مرحبا 123", &[11, 12, 13, 10, 8, 6, 4, 2, 0], 40., None);
+        assert!(arabic_digits.row_count() > 1);
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                walk_visual(11, VisualCaretDirection::Right, |index, direction| {
+                    arabic_digits.visual_index_from(index, direction, 1, affinity)
+                }),
+                [11, 12, 13, 14, 10, 8, 6, 4, 2, 0]
+            );
+            assert_eq!(
+                walk_visual(0, VisualCaretDirection::Left, |index, direction| {
+                    arabic_digits.visual_index_from(index, direction, 1, affinity)
+                }),
+                [0, 2, 4, 6, 8, 10, 14, 13, 12, 11]
+            );
+        }
+
+        // RTL paragraph with leading digits ("12 אב") wrapped between Hebrew and digits.
+        let leading_digits = WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                font_size: px(16.),
+                width: px(50.),
+                ascent: px(12.),
+                descent: px(4.),
+                runs: vec![
+                    ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: ShapedGlyphs::from_vec(vec![
+                            glyph_at(0., 5),
+                            glyph_at(10., 3),
+                            glyph_at(20., 2),
+                        ]),
+                    },
+                    ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(vec![glyph_at(30., 0), glyph_at(40., 1)]),
+                    },
+                ],
+                len: "12 אב".len(),
+            }),
+            wrap_boundaries: SmallVec::from_slice(&[WrapBoundary {
+                run_ix: 1,
+                glyph_ix: 0,
+            }]),
+            wrap_width: Some(px(30.)),
+        };
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                walk_visual(7, VisualCaretDirection::Right, |index, direction| {
+                    leading_digits.visual_index_from(index, direction, 1, affinity)
+                }),
+                [7, 5, 3, 2, 0, 1]
+            );
+            assert_eq!(
+                walk_visual(1, VisualCaretDirection::Left, |index, direction| {
+                    leading_digits.visual_index_from(index, direction, 1, affinity)
+                }),
+                [1, 0, 2, 3, 5, 7]
+            );
+        }
+
+        // RTL paragraph ending in LTR span ("אב 12 cd") wrapped between LTR and RTL runs.
+        let rtl_then_ltr = WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                font_size: px(16.),
+                width: px(80.),
+                ascent: px(12.),
+                descent: px(4.),
+                runs: vec![
+                    ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(vec![
+                            glyph_at(0., 5),
+                            glyph_at(10., 6),
+                            glyph_at(20., 7),
+                            glyph_at(30., 8),
+                            glyph_at(40., 9),
+                        ]),
+                    },
+                    ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: ShapedGlyphs::from_vec(vec![
+                            glyph_at(50., 4),
+                            glyph_at(60., 2),
+                            glyph_at(70., 0),
+                        ]),
+                    },
+                ],
+                len: "אב 12 cd".len(),
+            }),
+            wrap_boundaries: SmallVec::from_slice(&[WrapBoundary {
+                run_ix: 1,
+                glyph_ix: 0,
+            }]),
+            wrap_width: Some(px(50.)),
+        };
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                walk_visual(5, VisualCaretDirection::Right, |index, direction| {
+                    rtl_then_ltr.visual_index_from(index, direction, 1, affinity)
+                }),
+                [5, 6, 7, 8, 9, 10, 4, 2, 0]
+            );
+            assert_eq!(
+                walk_visual(0, VisualCaretDirection::Left, |index, direction| {
+                    rtl_then_ltr.visual_index_from(index, direction, 1, affinity)
+                }),
+                [0, 2, 4, 10, 9, 8, 7, 6, 5]
+            );
+        }
     }
 
     #[test]
