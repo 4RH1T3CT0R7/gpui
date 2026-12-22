@@ -1,4 +1,5 @@
 //! Runs [`gpui::BackdropEffect`]s: copies the frame below each effect, then runs its compute and draw steps.
+//! [`MetalRenderer`] does it for the effects of a scene, and [`EffectRenderer`] for a caller's own texture.
 
 use super::*;
 use gpui::{
@@ -8,11 +9,12 @@ use gpui::{
 use naga::back::msl;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBufferStatus, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLFunction, MTLFunctionType, MTLOrigin, MTLRegion,
+    MTLComputePipelineState, MTLFunction, MTLFunctionType, MTLOrigin, MTLRegion, MTLResource,
     MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerState, MTLScissorRect, MTLSize,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLTextureType,
 };
 use std::{
+    any::Any,
     collections::HashMap,
     rc::{Rc, Weak},
 };
@@ -35,6 +37,8 @@ const MAX_BINDINGS: usize = 31;
 const POOL_BYTES: u64 = 128 << 20;
 /// How many frames of a scene renderer a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
+/// How many [`EffectRenderer::encode`] calls a temporary texture survives without being used.
+const IDLE_ENCODES: u64 = 64;
 
 /// GPU objects for backdrop effects, reused across frames.
 #[derive(Default)]
@@ -46,10 +50,13 @@ pub(super) struct Effects {
     /// Intermediate textures and copies of frames, shared by all effects.
     pool: Vec<PooledTexture>,
     images: HashMap<*const EffectImage, CachedImage>,
-    /// Advances once per frame of a scene.
+    /// Advances once per frame of a scene, or per call of [`EffectRenderer::encode`].
     frame: u64,
     /// Advances once per [`Effects::run`].
     run: u64,
+    /// Everything the current run binds, for command buffers that don't retain their resources. `None` when the
+    /// command buffers are known to retain them.
+    used: Option<Vec<Box<dyn Any>>>,
 }
 
 type DrawKey = (
@@ -177,13 +184,171 @@ fn groups<'a, 'b>(jobs: &'b [Job<'a>]) -> impl Iterator<Item = &'b [Job<'a>]> {
     })
 }
 
+/// Draws [`BackdropEffect`]s over textures of the caller's own, in the caller's command buffers.
+///
+/// Keep one for as long as effects are drawn: it holds the compiled shaders, the [`EffectImage`]s that are still
+/// alive and the intermediate textures.
+///
+/// # Example
+///
+/// ```ignore
+/// let mut effects = EffectRenderer::new(&device);
+/// // Draw the content that is below the effect into `frame` and end that encoder.
+/// effects.encode(&effect, &frame, &command_buffer)?;
+/// // Encode what belongs above the effect, then commit.
+/// command_buffer.commit();
+/// ```
+pub struct EffectRenderer {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    effects: Effects,
+}
+
+impl EffectRenderer {
+    /// Creates a renderer. Everything is allocated on the first [`Self::encode`].
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Self {
+        Self {
+            device: device.retain(),
+            effects: Effects {
+                used: Some(Vec::new()),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Encodes `effect` into `command_buffer`, reading and drawing over `frame`. The effect is clipped only to its
+    /// own bounds, which are in the pixels of `frame`. The result is the same as that of the effect in a scene.
+    ///
+    /// `frame` is a 2D texture with render target usage that isn't framebuffer-only, in `BGRA8Unorm`,
+    /// `BGRA8Unorm_sRGB`, `RGBA8Unorm` or `RGBA16Float`. Private and shared storage both work. It is retained by
+    /// the command buffer's completion handler, as is everything else the effect binds.
+    ///
+    /// The command buffer must not have an open encoder or have been committed. This function neither commits it
+    /// nor waits. Command buffers that use one renderer have to be committed to one queue in the order they were
+    /// encoded. The renderer works on the device of `frame`, and drops what it cached if that device changes.
+    ///
+    /// Shaders are trusted: a shader that reads past the end of a binding it declared is not caught.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a `frame` or command buffer that doesn't meet the above, for an effect that names
+    /// missing textures, mip levels or entry points, and for shaders that don't compile. An error found after
+    /// encoding started leaves the command buffer usable, with part of the effect encoded.
+    pub fn encode(
+        &mut self,
+        effect: &BackdropEffect,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
+        objc2::rc::autoreleasepool(|_| self.encode_in_pool(effect, frame, command_buffer))
+    }
+
+    fn encode_in_pool(
+        &mut self,
+        effect: &BackdropEffect,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        command_buffer: &CommandBuffer,
+    ) -> Result<()> {
+        let device = frame.device();
+        anyhow::ensure!(
+            std::ptr::eq(&*device, &*command_buffer.device()),
+            "the frame and the command buffer belong to different devices"
+        );
+        anyhow::ensure!(
+            matches!(
+                command_buffer.status(),
+                MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued
+            ),
+            "the command buffer was already committed"
+        );
+        anyhow::ensure!(
+            frame.textureType() == MTLTextureType::Type2D && frame.sampleCount() == 1,
+            "the frame must be a 2D texture without multisampling"
+        );
+        anyhow::ensure!(!frame.isFramebufferOnly(), "the frame is framebuffer-only");
+        let usage = frame.usage();
+        anyhow::ensure!(
+            usage == MTLTextureUsage::Unknown || usage.contains(MTLTextureUsage::RenderTarget),
+            "the frame lacks render target usage"
+        );
+        let format = frame.pixelFormat();
+        anyhow::ensure!(
+            matches!(
+                format,
+                MTLPixelFormat::BGRA8Unorm
+                    | MTLPixelFormat::BGRA8Unorm_sRGB
+                    | MTLPixelFormat::RGBA8Unorm
+                    | MTLPixelFormat::RGBA16Float
+            ),
+            "unsupported frame format {format:?}"
+        );
+        if !std::ptr::eq(&*device, &*self.device) {
+            self.device = device;
+            self.effects = Effects {
+                used: Some(Vec::new()),
+                ..Default::default()
+            };
+        }
+
+        let job = Job {
+            effect,
+            clip: ContentMask {
+                bounds: effect.bounds,
+            },
+        };
+        self.effects.begin_frame_keeping(IDLE_ENCODES);
+        // Fail before anything is encoded if the effect can't run.
+        let result = self
+            .effects
+            .prepare(
+                &self.device,
+                command_buffer,
+                frame,
+                &effect.textures,
+                &effect.steps,
+            )
+            .and_then(|()| {
+                self.effects
+                    .run_checked(&self.device, command_buffer, frame, &[job])
+            });
+
+        // Also after an error: the caller may still commit what was encoded.
+        let mut used = self.effects.used.replace(Vec::new()).unwrap_or_default();
+        if !used.is_empty() {
+            used.push(Box::new(frame.retain()));
+            let used = std::cell::Cell::new(Some(used));
+            let block = RcBlock::new(move |_: ptr::NonNull<CommandBuffer>| {
+                drop(used.take());
+            });
+            // SAFETY: Metal copies the block and calls it once, after the command buffer completes. The block only
+            // drops references.
+            unsafe {
+                command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+            }
+        }
+        result
+    }
+
+    /// The number and total size in bytes of the intermediate textures kept for later calls.
+    #[cfg(test)]
+    pub(super) fn pooled(&self) -> (usize, u64) {
+        let pool = &self.effects.pool;
+        (
+            pool.len(),
+            pool.iter().map(|pooled| pooled.key.bytes()).sum(),
+        )
+    }
+}
+
 impl Effects {
     /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
     pub(super) fn begin_frame(&mut self) {
+        self.begin_frame_keeping(IDLE_FRAMES);
+    }
+
+    fn begin_frame_keeping(&mut self, idle: u64) {
         self.frame += 1;
         let frame = self.frame;
-        self.pool
-            .retain(|pooled| frame - pooled.last_frame <= IDLE_FRAMES);
+        self.pool.retain(|pooled| frame - pooled.last_frame <= idle);
         self.release_dead_images();
     }
 
@@ -198,6 +363,12 @@ impl Effects {
             }
             image.owner.strong_count() > 0
         });
+    }
+
+    fn keep<T: Clone + 'static>(&mut self, object: &T) {
+        if let Some(used) = &mut self.used {
+            used.push(Box::new(object.clone()));
+        }
     }
 
     /// Runs effects in order. An effect that can't be prepared is logged and left out.
@@ -336,6 +507,7 @@ impl Effects {
         pooled.last_frame = self.frame;
         pooled.last_run = self.run;
         let texture = pooled.texture.clone();
+        self.keep(&texture);
         Ok(texture)
     }
 
@@ -592,6 +764,7 @@ impl Effects {
             anyhow::bail!("not a compute step");
         };
         let pipeline = self.compute_pipeline(device, shader, entry)?;
+        self.keep(&pipeline);
         encoder.setComputePipelineState(&pipeline);
         for (slot, binding) in bindings.iter().enumerate() {
             match self.resolve(device, binding, *target, snapshot, textures, image)? {
@@ -789,6 +962,7 @@ impl Effects {
             anyhow::bail!("not a draw");
         };
         let pipeline = self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
+        self.keep(&pipeline);
         encoder.setRenderPipelineState(&pipeline);
         encoder.setScissorRect(MTLScissorRect {
             x: x as usize,
@@ -829,7 +1003,7 @@ impl Effects {
     }
 
     fn resolve<'a>(
-        &self,
+        &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         binding: &'a EffectBinding,
         target: EffectTarget,
@@ -880,6 +1054,12 @@ impl Effects {
                 Resource::Buffer(buffer.context("allocating effect buffer")?)
             }
         };
+        match &resource {
+            Resource::Texture(texture) => self.keep(texture),
+            Resource::Sampler(sampler) => self.keep(sampler),
+            Resource::Buffer(buffer) => self.keep(buffer),
+            Resource::Bytes(_) => {}
+        }
         Ok(resource)
     }
 
@@ -1289,4 +1469,356 @@ fn new_texture(
     device
         .newTextureWithDescriptor(&descriptor)
         .context("allocating effect texture")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::test_effects;
+
+    const SIZE: [u32; 2] = [64, 64];
+    const AREA: [f32; 4] = [8., 8., 40., 40.];
+
+    fn frame_texture(renderer: &MetalRenderer, storage: MTLStorageMode) -> Result<Texture> {
+        new_texture(
+            &renderer.device,
+            [64, 64],
+            1,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            storage,
+        )
+    }
+
+    fn quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            ..Default::default()
+        }
+    }
+
+    fn background() -> Scene {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        scene.insert_primitive(quad(16., 4., 16., 56., gpui::blue()));
+        scene
+    }
+
+    fn effect_primitive(effect: BackdropEffect) -> gpui::PaintCustom {
+        let clip = ContentMask {
+            bounds: effect.bounds,
+        };
+        gpui::PaintCustom::backdrop_effect(Rc::new(effect), clip)
+    }
+
+    /// Draws `scene` into `frame`, then calls `after` in the same command buffer, and reads the pixels.
+    fn draw(
+        renderer: &mut MetalRenderer,
+        scene: &mut Scene,
+        frame: &Texture,
+        after: impl FnOnce(&CommandBuffer) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        scene.finish();
+        let command_buffer = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        renderer.encode_scene(
+            scene,
+            frame,
+            gpui::size(DevicePixels(64), DevicePixels(64)),
+            &command_buffer,
+        )?;
+        after(&command_buffer)?;
+        read(renderer, &command_buffer, frame)
+    }
+
+    /// Commits `command_buffer` with a copy of `frame` at its end, and returns the pixels.
+    fn read(
+        renderer: &MetalRenderer,
+        command_buffer: &CommandBuffer,
+        frame: &Texture,
+    ) -> Result<Vec<u8>> {
+        // SAFETY: The buffer holds 64 rows of 64 BGRA pixels.
+        let buffer = renderer
+            .device
+            .newBufferWithLength_options(64 * 64 * 4, MTLResourceOptions::StorageModeShared)
+            .context("read buffer")?;
+        let blit = command_buffer.blitCommandEncoder().context("blit")?;
+        // SAFETY: The region is the whole texture and fits the buffer.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                frame,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: 64, height: 64, depth: 1 },
+                &buffer,
+                0,
+                64 * 4,
+                64 * 64 * 4,
+            );
+        }
+        blit.endEncoding();
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        anyhow::ensure!(
+            command_buffer.status() == MTLCommandBufferStatus::Completed,
+            "{:?}",
+            command_buffer.error()
+        );
+        // SAFETY: The GPU is done with the buffer, which has this length.
+        Ok(unsafe {
+            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), 64 * 64 * 4)
+        }
+        .to_vec())
+    }
+
+    fn bgra(pixels: &[u8], x: usize, y: usize) -> &[u8] {
+        &pixels[(y * 64 + x) * 4..][..4]
+    }
+
+    fn effects() -> [fn() -> BackdropEffect; 3] {
+        [
+            || test_effects::inversion(AREA, SIZE),
+            || test_effects::channel_rotation(AREA, SIZE),
+            || test_effects::image_over(test_effects::green_image(), AREA, SIZE),
+        ]
+    }
+
+    #[test]
+    fn an_effect_encoded_over_a_texture_equals_the_effect_in_a_scene() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut storages = vec![MTLStorageMode::Private];
+        if renderer.is_apple_gpu {
+            storages.push(MTLStorageMode::Shared);
+        }
+        for storage in storages {
+            let mut encoder = EffectRenderer::new(&renderer.device);
+            for effect in effects() {
+                let frame = frame_texture(&renderer, storage)?;
+                let mut scene = background();
+                scene.insert_primitive(effect_primitive(effect()));
+                let in_scene = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+
+                let frame = frame_texture(&renderer, storage)?;
+                let over_texture = draw(&mut renderer, &mut background(), &frame, |commands| {
+                    encoder.encode(&effect(), &frame, commands)
+                })?;
+                let plain = draw(&mut renderer, &mut background(), &frame, |_| Ok(()))?;
+                assert!(in_scene != plain, "the effect drew nothing");
+                assert!(in_scene == over_texture, "{storage:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_buffer_that_retains_nothing_can_run_an_effect() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let clear = draw(&mut renderer, &mut background(), &frame, |_| Ok(()))?;
+        let command_buffer = renderer
+            .command_queue
+            .commandBufferWithUnretainedReferences()
+            .context("command buffer")?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let image = test_effects::green_image();
+        encoder.encode(
+            &test_effects::image_over(image, AREA, SIZE),
+            &frame,
+            &command_buffer,
+        )?;
+        drop(encoder);
+        let pixels = read(&renderer, &command_buffer, &frame)?;
+        assert!(pixels != clear);
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_whose_command_buffer_was_dropped_is_written_again() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let image = test_effects::green_image();
+        let effect = test_effects::image_over(image, AREA, SIZE);
+        let dropped = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        encoder.encode(&effect, &frame, &dropped)?;
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&effect, &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn temporaries_are_reused_and_bounded() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let effect = |side: u32| {
+            let mut effect = test_effects::channel_rotation(AREA, SIZE);
+            effect.textures.push(EffectTexture {
+                size: [side, side],
+                format: EffectFormat::Rgba16Float,
+                mip_levels: 1,
+            });
+            effect
+        };
+        let encode = |encoder: &mut EffectRenderer, side: u32| -> Result<()> {
+            let command_buffer = renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")?;
+            encoder.encode(&effect(side), &frame, &command_buffer)?;
+            command_buffer.commit();
+            Ok(())
+        };
+        for _ in 0..3 {
+            for side in [32, 48, 64] {
+                encode(&mut encoder, side)?;
+            }
+        }
+        // The snapshot, the rotation's texture and one of each of the three sizes.
+        assert_eq!(encoder.pooled().0, 5);
+
+        // Each of these textures is 8 to 32 MiB.
+        for side in 0..40 {
+            encode(&mut encoder, 1024 + side * 25)?;
+            assert!(encoder.pooled().1 <= POOL_BYTES, "{:?}", encoder.pooled());
+        }
+        for _ in 0..=IDLE_ENCODES {
+            encode(&mut encoder, 32)?;
+        }
+        assert_eq!(encoder.pooled().0, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_input_is_an_error() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let command_buffer = || {
+            renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")
+        };
+        let effect = test_effects::inversion(AREA, SIZE);
+
+        let committed = command_buffer()?;
+        committed.commit();
+        assert!(encoder.encode(&effect, &frame, &committed).is_err());
+
+        let read_only = new_texture(
+            &renderer.device,
+            [64, 64],
+            1,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Private,
+        )?;
+        assert!(
+            encoder
+                .encode(&effect, &read_only, &*command_buffer()?)
+                .is_err()
+        );
+
+        let broken: [fn(&mut BackdropEffect); 3] = [
+            |effect| effect.textures[0].mip_levels = 8,
+            |effect| effect.textures.clear(),
+            |effect| {
+                if let Some(EffectStep::Compute { entry, .. }) = effect.steps.first_mut() {
+                    *entry = "missing";
+                }
+            },
+        ];
+        for break_it in broken {
+            let mut effect = test_effects::channel_rotation(AREA, SIZE);
+            break_it(&mut effect);
+            assert!(
+                encoder
+                    .encode(&effect, &frame, &*command_buffer()?)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_and_a_backdrop_blur_share_a_scene() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut scene = background();
+        scene.insert_primitive(effect_primitive(test_effects::inversion(AREA, SIZE)));
+        renderer.paint_backdrop(
+            &mut scene,
+            gpui::CustomPass {
+                bounds: quad(0., 0., 64., 64., gpui::red()).bounds,
+                content_mask: quad(0., 0., 64., 64., gpui::red()).content_mask,
+                source: "#include <metal_stdlib>
+                    using namespace metal;
+                    struct Out { float4 position [[position]]; };
+                    vertex Out test_vertex(uint id [[vertex_id]]) {
+                        float2 corner = float2((id << 1) & 2, id & 2);
+                        return {float4(corner * 2 - 1, 0, 1)};
+                    }
+                    fragment float4 test_fragment(Out in [[stage_in]]) { return float4(0); }",
+                vertex: "test_vertex",
+                fragment: "test_fragment",
+                uniforms: &[0.],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            BackdropBlur {
+                sigma: 2.,
+                linear: false,
+            },
+            None,
+        )?;
+        scene.insert_primitive(quad(40., 40., 8., 8., gpui::rgb(0x00ff00).into()));
+        let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+        // Cyan where the effect inverted red, and the quad above both passes.
+        assert_eq!(bgra(&pixels, 12, 12), [255, 255, 0, 255]);
+        assert_eq!(bgra(&pixels, 44, 44), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_frame_with_an_effect_is_drawn_in_full() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let size = gpui::size(DevicePixels(64), DevicePixels(64));
+        let scene = |color: gpui::Hsla| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., color));
+            scene.insert_primitive(effect_primitive(test_effects::inversion(AREA, SIZE)));
+            scene.finish();
+            scene
+        };
+        renderer
+            .render_scene_damaged(&scene(gpui::red()), size, None)?
+            .waitUntilCompleted();
+        let damage = Bounds {
+            origin: gpui::point(DevicePixels(0), DevicePixels(0)),
+            size: gpui::size(DevicePixels(12), DevicePixels(12)),
+        };
+        renderer
+            .render_scene_damaged(&scene(gpui::blue()), size, Some(damage))?
+            .waitUntilCompleted();
+        let damaged = renderer.read_headless_image()?;
+        let full = renderer.render_scene_to_image(&scene(gpui::blue()), size)?;
+        assert!(damaged == full);
+        Ok(())
+    }
 }

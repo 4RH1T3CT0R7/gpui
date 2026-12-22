@@ -150,6 +150,7 @@ mod custom;
 mod effect;
 mod group_targets;
 pub use custom::BackdropBlur;
+pub use effect::EffectRenderer;
 use group_targets::GroupTargetPool;
 pub enum FrameEvent {
     Encoded { waited: f64, encoded: f64 },
