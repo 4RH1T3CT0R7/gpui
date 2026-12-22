@@ -455,6 +455,7 @@ pub(super) fn draw(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     size: Size<DevicePixels>,
     depth: f64,
+    damage: Option<MTLScissorRect>,
 ) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
     encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
@@ -469,6 +470,18 @@ pub(super) fn draw(
         };
         let Some([x, y, w, h]) = scissor(bounds, content_mask, width, height) else {
             continue;
+        };
+        let (x, y, w, h) = if let Some(damage) = damage {
+            let left = x.max(damage.x as u32);
+            let top = y.max(damage.y as u32);
+            let right = (x + w).min((damage.x + damage.width) as u32);
+            let bottom = (y + h).min((damage.y + damage.height) as u32);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            (left, top, right - left, bottom - top)
+        } else {
+            (x, y, w, h)
         };
         encoder.setScissorRect(MTLScissorRect {
             x: x as _,

@@ -891,7 +891,12 @@ impl MetalRenderer {
                 texture_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
                 texture_descriptor
                     .setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-                texture_descriptor.setStorageMode(MTLStorageMode::Private);
+                let uses_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
+                texture_descriptor.setStorageMode(if uses_shared_storage {
+                    MTLStorageMode::Shared
+                } else {
+                    MTLStorageMode::Managed
+                });
                 self.headless_render_target = Some(
                     self.device
                         .newTextureWithDescriptor(&texture_descriptor)
@@ -911,6 +916,31 @@ impl MetalRenderer {
             // the CPU doesn't block on the GPU.
             command_buffer.commit();
             Ok(command_buffer)
+        })
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn read_headless_image(&self) -> Result<BgraImage> {
+        let texture = self
+            .headless_render_target
+            .as_ref()
+            .context("headless render target was not created")?;
+        let uses_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
+        objc2::rc::autoreleasepool(|_| {
+            if !uses_shared_storage {
+                let command_buffer = self
+                    .command_queue
+                    .commandBuffer()
+                    .context("creating command buffer")?;
+                let blit = command_buffer
+                    .blitCommandEncoder()
+                    .context("creating blit command encoder")?;
+                blit.synchronizeResource(ProtocolObject::from_ref(&**texture));
+                blit.endEncoding();
+                command_buffer.commit();
+                command_buffer.waitUntilCompleted();
+            }
+            read_texture_to_image(texture, self.opaque)
         })
     }
 
@@ -1116,7 +1146,7 @@ impl MetalRenderer {
                             );
                             command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                         }
-                        custom::draw(run, &blurred, &command_encoder, viewport_size, znear);
+                        custom::draw(run, &blurred, &command_encoder, viewport_size, znear, scissor);
                         if !blurred.is_empty() {
                             self.end_backdrops();
                         }
@@ -2768,11 +2798,35 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         }
         descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        descriptor.setStorageMode(MTLStorageMode::Shared);
+        descriptor.setStorageMode(if test_target_uses_shared_storage(renderer) {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
         renderer
             .device
             .newTextureWithDescriptor(&descriptor)
             .unwrap()
+    }
+
+    fn test_target_uses_shared_storage(renderer: &MetalRenderer) -> bool {
+        cfg!(target_os = "ios") || renderer.is_apple_gpu
+    }
+
+    fn read_test_target(
+        renderer: &MetalRenderer,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        opaque: bool,
+    ) -> BgraImage {
+        if !test_target_uses_shared_storage(renderer) {
+            let command_buffer = renderer.command_queue.commandBuffer().unwrap();
+            let blit = command_buffer.blitCommandEncoder().unwrap();
+            blit.synchronizeResource(ProtocolObject::from_ref(texture));
+            blit.endEncoding();
+            command_buffer.commit();
+            command_buffer.waitUntilCompleted();
+        }
+        read_texture_to_image(texture, opaque).unwrap()
     }
 
     #[test]
@@ -2803,7 +2857,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         cb.commit();
         cb.waitUntilCompleted();
 
-        let partial = read_texture_to_image(&target, true).unwrap();
+        let partial = read_test_target(&renderer, &target, true);
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
     }
@@ -2836,7 +2890,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         cb.commit();
         cb.waitUntilCompleted();
 
-        let partial = read_texture_to_image(&target, false).unwrap();
+        let partial = read_test_target(&renderer, &target, false);
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
     }
@@ -3055,7 +3109,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         cb.commit();
         cb.waitUntilCompleted();
 
-        let partial = read_texture_to_image(&target, false).unwrap();
+        let partial = read_test_target(&renderer, &target, false);
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
     }
