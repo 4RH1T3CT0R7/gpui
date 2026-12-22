@@ -1547,7 +1547,8 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
 struct PolychromeSprite {
     order: u32,
-    corner_curve: u32,
+    // The corner curve in the low half, whether the texels are premultiplied in the high half.
+    styles: u32,
     tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
@@ -1568,7 +1569,7 @@ struct PolySpriteVarying {
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
-    // Whether the sprite is drawn in grayscale, and the corner curve.
+    // Whether the sprite is drawn in grayscale, and its corner curve and alpha mode.
     @location(6) @interpolate(flat) styles: vec2<u32>,
 }
 
@@ -1596,7 +1597,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
-    out.styles = vec2<u32>(sprite.grayscale, sprite.corner_curve);
+    out.styles = vec2<u32>(sprite.grayscale, sprite.styles);
     return out;
 }
 
@@ -1606,6 +1607,9 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
+    if ((input.styles.y >> 16u) != 0u && color.a > 0.0) {
+        color = vec4<f32>(color.rgb / color.a, color.a);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
@@ -1614,7 +1618,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
-        vec4_to_corners(input.corner_radii), input.styles.y);
+        vec4_to_corners(input.corner_radii), input.styles.y & 0xffffu);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 

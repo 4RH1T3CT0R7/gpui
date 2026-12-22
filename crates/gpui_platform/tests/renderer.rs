@@ -526,6 +526,72 @@ fn images_draw_their_pixels_in_place() -> Result<()> {
 }
 
 #[test]
+fn scaled_premultiplied_sprites_keep_their_edge_color() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let bytes = [WHITE, [0; 4]].map(bgra).concat();
+    let tile = insert_image(&*atlas, 1, device_size(2, 1), &bytes)?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 65., 65., gpui::black()));
+    let sprite = square_sprite(tile, 65.).with_premultiplied_alpha();
+    scene.insert_primitive(sprite);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(65, 65))?;
+    assert_pixel(&image, 0, 32, WHITE);
+    assert_pixel(&image, 64, 32, BLACK);
+    assert_pixel(&image, 32, 32, [128, 128, 128, 255]);
+    Ok(())
+}
+
+#[test]
+fn alpha_mode_leaves_the_corner_curve_alone() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let tile = insert_image(&*atlas, 1, device_size(1, 1), &bgra(WHITE))?;
+    let mut images = Vec::new();
+    for corner_curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+        for premultiplied in [false, true] {
+            let mut sprite = square_sprite(tile, 64.);
+            sprite.corner_curve = corner_curve;
+            sprite.corner_radii = Corners::all(ScaledPixels(20.));
+            if premultiplied {
+                sprite = sprite.with_premultiplied_alpha();
+            }
+            let mut scene = Scene::default();
+            scene.insert_primitive(sprite);
+            scene.finish();
+            images.push(renderer.render_scene_to_image(&scene, device_size(64, 64))?);
+        }
+    }
+    assert_eq!(images[0], images[1]);
+    assert_eq!(images[2], images[3]);
+    assert_ne!(images[0], images[2]);
+    Ok(())
+}
+
+#[test]
+fn alpha_mode_is_per_sprite_and_precedes_opacity() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let tile = insert_image(&*atlas, 1, device_size(1, 1), &bgra([0, 128, 0, 128]))?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 32., gpui::black()));
+    let straight = square_sprite(tile, 32.);
+    scene.insert_primitive(straight);
+    let mut grayscale = straight.with_premultiplied_alpha();
+    grayscale.bounds.origin.x = ScaledPixels(32.);
+    grayscale.content_mask.bounds = grayscale.bounds;
+    grayscale.opacity = 0.5;
+    grayscale.grayscale = true.into();
+    scene.insert_primitive(grayscale);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+    assert_pixel(&image, 16, 16, [0, 64, 0, 255]);
+    assert_pixel(&image, 48, 16, [46, 46, 46, 255]);
+    Ok(())
+}
+
+#[test]
 fn removing_a_tile_frees_its_space_for_reuse() -> Result<()> {
     let renderer = headless_renderer()?;
     let atlas = renderer.sprite_atlas();
@@ -656,6 +722,13 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
 
 /// A scene drawing `tile` as a square `side` pixels wide at the origin.
 fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
+    let mut scene = Scene::default();
+    scene.insert_primitive(square_sprite(tile, side));
+    scene.finish();
+    scene
+}
+
+fn square_sprite(tile: AtlasTile, side: f32) -> PolychromeSprite {
     let bounds = Bounds {
         origin: Point::default(),
         size: Size {
@@ -663,8 +736,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
             height: ScaledPixels(side),
         },
     };
-    let mut scene = Scene::default();
-    scene.insert_primitive(PolychromeSprite {
+    PolychromeSprite {
         order: 0,
         corner_curve: Default::default(),
         pad: 0,
@@ -674,9 +746,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
         bounds,
         content_mask: ContentMask { bounds },
         corner_radii: Corners::default(),
-    });
-    scene.finish();
-    scene
+    }
 }
 
 /// The bytes the atlas takes for an RGBA pixel.
