@@ -40,6 +40,9 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
                Corners_ScaledPixels corner_radii);
 float quad_sdf_impl(float2 center_to_point, float corner_radius);
+float quad_coverage(float2 point, Bounds_ScaledPixels bounds,
+                    Corners_ScaledPixels corner_radii);
+float edge_width(float2 corner_center_to_point, float corner_radius);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
 
@@ -208,9 +211,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Negative when inside the border
   float border_sdf = max(inner_sdf, outer_sdf);
+  float edge = edge_width(corner_center_to_point, corner_radius);
 
   float4 color = background;
-  if (border_sdf < antialias_threshold) {
+  if (border_sdf < antialias_threshold * edge) {
     float4 border_color = input.border_color;
 
     // Dashed border logic when border_style == 1
@@ -586,9 +590,8 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
 
   float alpha;
   if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
-                              shadow.shape_corner_radii);
-    alpha = saturate(0.5 - distance);
+    alpha = quad_coverage(input.position.xy, shadow.shape_bounds,
+                          shadow.shape_corner_radii);
   } else {
     float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
     float2 size = float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height);
@@ -769,9 +772,8 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
-  float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-  color.a *= input.opacity * saturate(0.5 - distance);
+  color.a *= input.opacity * quad_coverage(input.position.xy, sprite.bounds,
+                                           sprite.corner_radii);
   return color;
 }
 
@@ -1185,6 +1187,26 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
     float2 corner_to_point = fabs(center_to_point) - half_size;
     float2 corner_center_to_point = corner_to_point + corner_radius;
     return quad_sdf_impl(corner_center_to_point, corner_radius);
+}
+
+float quad_coverage(float2 point, Bounds_ScaledPixels bounds,
+                    Corners_ScaledPixels corner_radii) {
+    float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.0;
+    float2 center_to_point =
+        point - float2(bounds.origin.x, bounds.origin.y) - half_size;
+    float corner_radius = pick_corner_radius(center_to_point, corner_radii);
+    float2 corner_center_to_point =
+        fabs(center_to_point) - half_size + corner_radius;
+    return saturate(0.5 - quad_sdf_impl(corner_center_to_point, corner_radius) /
+                              edge_width(corner_center_to_point, corner_radius));
+}
+
+float edge_width(float2 corner_center_to_point, float corner_radius) {
+    if (corner_radius == 0.0 || corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+        return 1.0;
+    }
+    float2 normal = normalize(corner_center_to_point);
+    return normal.x + normal.y;
 }
 
 // Implementation of quad signed distance field
