@@ -696,6 +696,30 @@ impl TextSystem {
         }
     }
 
+    /// The coverage of a glyph painted in `color`, one byte a pixel in rows from the top, and where it lies relative to
+    /// the glyph's origin in device pixels. For callers that compose text into their own textures. `params` must not
+    /// ask for an emoji or for subpixel rendering; its dilation is replaced by the one for `color`.
+    pub fn glyph_coverage(
+        &self,
+        params: &RenderGlyphParams,
+        color: Hsla,
+    ) -> Result<(Bounds<DevicePixels>, Vec<u8>)> {
+        anyhow::ensure!(
+            !params.is_emoji && !params.subpixel_rendering,
+            "only grayscale glyphs have a coverage mask"
+        );
+        let params = RenderGlyphParams {
+            dilation: self.glyph_dilation_for_color(color),
+            ..params.clone()
+        };
+        let bounds = self.raster_bounds(&params)?;
+        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+            return Ok((bounds, Vec::new()));
+        }
+        let (size, bytes) = self.rasterize_glyph_with_bounds(&params, bounds)?;
+        Ok((Bounds::new(bounds.origin, size), bytes))
+    }
+
     pub(crate) fn rasterize_glyph_with_bounds(
         &self,
         params: &RenderGlyphParams,
