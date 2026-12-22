@@ -20,6 +20,11 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(1024),
 };
 
+const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
+
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 256 * 1024;
@@ -512,6 +517,22 @@ impl WgpuAtlasTextures {
         texture.allocate(size)
     }
 
+    fn packed_page_size(&self, kind: AtlasTextureKind, is_image: bool) -> Size<DevicePixels> {
+        if is_image {
+            return DEFAULT_ATLAS_SIZE;
+        }
+        let has_live_non_image_page = self.storage[kind]
+            .textures
+            .iter()
+            .flatten()
+            .any(|texture| !texture.dedicated && !texture.is_image);
+        if has_live_non_image_page {
+            DEFAULT_ATLAS_SIZE
+        } else {
+            INITIAL_NON_IMAGE_ATLAS_SIZE
+        }
+    }
+
     fn push_texture(
         &mut self,
         min_size: Size<DevicePixels>,
@@ -528,7 +549,7 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            self.packed_page_size(kind, is_image).min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
@@ -864,7 +885,7 @@ mod tests {
                     label: Some("wgpu_atlas_test_device"),
                     required_features: wgpu::Features::empty(),
                     required_limits,
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    memory_hints: WgpuContext::device_memory_hints(),
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     default_queue: wgpu::QueueDescriptor::default(),
@@ -1410,6 +1431,151 @@ mod tests {
             atlas.remove(&key);
             assert!(atlas.state.borrow().backend.released_texture_bytes < MAX_STAGED_UPLOAD_BYTES);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn non_image_pages_start_at_512_grow_to_1024_and_reset_after_eviction() -> anyhow::Result<()> {
+        use gpui::{FontId, GlyphId, Pixels, RenderGlyphParams, RenderSvgParams, SharedString};
+
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let subpixel_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: Pixels::from(14.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let emoji_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(2),
+            font_size: Pixels::from(18.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let svg_key = |index: usize| {
+            AtlasKey::Svg(RenderSvgParams {
+                path: SharedString::from(format!("svg-{index}")),
+                size: Size {
+                    width: DevicePixels(256),
+                    height: DevicePixels(256),
+                },
+            })
+        };
+
+        let subpixel_tile = atlas
+            .get_or_insert_with(subpixel_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(12),
+                        height: DevicePixels(18),
+                    },
+                    Cow::Owned(vec![1u8; 12 * 18 * 4]),
+                )))
+            })?
+            .context("subpixel tile")?;
+        let emoji_tile = atlas
+            .get_or_insert_with(emoji_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![2u8; 24 * 24 * 4]),
+                )))
+            })?
+            .context("emoji tile")?;
+        let first_svg_tile = atlas
+            .get_or_insert_with(svg_key(0), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![3u8; 256 * 256]),
+                )))
+            })?
+            .context("first svg tile")?;
+
+        assert_eq!(atlas.texture_bytes(subpixel_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(emoji_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 512 * 512);
+        assert_eq!(
+            atlas.memory_stats().packed_bytes,
+            512 * 512 * 4 + 512 * 512 * 4 + 512 * 512
+        );
+
+        let image_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let image_tile = atlas
+            .get_or_insert_with(image_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(64),
+                        height: DevicePixels(64),
+                    },
+                    Cow::Owned(vec![4u8; 64 * 64 * 4]),
+                )))
+            })?
+            .context("image tile")?;
+        assert_ne!(image_tile.texture_id, emoji_tile.texture_id);
+        assert_eq!(atlas.texture_bytes(image_tile.texture_id), 1024 * 1024 * 4);
+
+        for index in 1..4 {
+            let tile = atlas
+                .get_or_insert_with(svg_key(index), &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(256),
+                            height: DevicePixels(256),
+                        },
+                        Cow::Owned(vec![3u8; 256 * 256]),
+                    )))
+                })?
+                .context("packed 512 page svg tile")?;
+            assert_eq!(tile.texture_id, first_svg_tile.texture_id);
+        }
+
+        let grown_svg_tile = atlas
+            .get_or_insert_with(svg_key(4), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![3u8; 256 * 256]),
+                )))
+            })?
+            .context("second monochrome page svg tile")?;
+        assert_ne!(grown_svg_tile.texture_id, first_svg_tile.texture_id);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 1024 * 1024);
+
+        atlas.remove_where(&mut |key| matches!(key, AtlasKey::Svg(_)));
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 0);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 0);
+
+        let reset_svg_tile = atlas
+            .get_or_insert_with(svg_key(99), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![5u8; 24 * 24]),
+                )))
+            })?
+            .context("reset svg tile")?;
+        assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
         Ok(())
     }
 }
