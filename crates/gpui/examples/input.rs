@@ -461,6 +461,39 @@ impl EntityInputHandler for TextInput {
         let utf8_index = last_layout.closest_index_for_x(line_point.x);
         Some(self.offset_to_utf16(utf8_index))
     }
+
+    fn writing_direction_for_offset(
+        &mut self,
+        offset_utf16: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::WritingDirection> {
+        let last_layout = self.last_layout.as_ref()?;
+        if last_layout.text != self.content {
+            return None;
+        }
+        last_layout.run_direction_for_index(self.offset_from_utf16(offset_utf16))
+    }
+
+    fn offset_for_visual_move(
+        &mut self,
+        offset_utf16: usize,
+        direction: gpui::VisualCaretDirection,
+        count: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let last_layout = self.last_layout.as_ref()?;
+        if last_layout.text != self.content {
+            return None;
+        }
+        let utf8 = last_layout.visual_index_from(
+            self.offset_from_utf16(offset_utf16),
+            direction,
+            count,
+        )?;
+        Some(self.offset_to_utf16(utf8))
+    }
 }
 
 struct TextElement {

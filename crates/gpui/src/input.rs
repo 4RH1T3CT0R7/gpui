@@ -105,6 +105,28 @@ pub trait EntityInputHandler: 'static + Sized {
         cx: &mut Context<Self>,
     ) -> Option<usize>;
 
+    /// See [`InputHandler::writing_direction_for_offset`] for details.
+    fn writing_direction_for_offset(
+        &mut self,
+        _offset_utf16: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<crate::WritingDirection> {
+        None
+    }
+
+    /// See [`InputHandler::offset_for_visual_move`] for details.
+    fn offset_for_visual_move(
+        &mut self,
+        _offset_utf16: usize,
+        _direction: crate::VisualCaretDirection,
+        _count: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
     /// See [`InputHandler::set_selected_text_range`] for details
     fn set_selected_text_range(
         &mut self,
@@ -266,6 +288,30 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
     ) -> Option<usize> {
         self.view.update(cx, |view, cx| {
             view.character_index_for_point(point, window, cx)
+        })
+    }
+
+    fn writing_direction_for_offset(
+        &mut self,
+        offset_utf16: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::WritingDirection> {
+        self.view.update(cx, |view, cx| {
+            view.writing_direction_for_offset(offset_utf16, window, cx)
+        })
+    }
+
+    fn offset_for_visual_move(
+        &mut self,
+        offset_utf16: usize,
+        direction: crate::VisualCaretDirection,
+        count: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.view.update(cx, |view, cx| {
+            view.offset_for_visual_move(offset_utf16, direction, count, window, cx)
         })
     }
 

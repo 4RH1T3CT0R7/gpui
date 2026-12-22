@@ -737,6 +737,201 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     Ok(())
 }
 
+fn layout_with_script_fallbacks(
+    text_system: &dyn PlatformTextSystem,
+    text: &str,
+    fallbacks: &[&str],
+) -> Result<LineLayout> {
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(
+            fallbacks.iter().map(|name| (*name).into()).collect(),
+        )),
+        ..font("IBM Plex Sans")
+    })?;
+    let runs = [FontRun {
+        len: text.len(),
+        font_id,
+    }];
+    Ok(text_system.layout_line(text, px(16.), &runs))
+}
+
+fn walk_layout(
+    layout: &LineLayout,
+    start: usize,
+    direction: gpui::VisualCaretDirection,
+) -> Vec<usize> {
+    let mut seen = vec![start];
+    let mut index = start;
+    while let Some(next) = layout.visual_index_from(index, direction, 1) {
+        assert!(
+            !seen.contains(&next),
+            "visual walk looped: {seen:?} -> {next}"
+        );
+        seen.push(next);
+        index = next;
+    }
+    seen
+}
+
+/// Run direction and visual caret movement come from shaped clusters, including
+/// Arabic mixed with European digits.
+#[test]
+fn shaped_runs_report_direction_for_arabic_digits_hebrew_and_emoji() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC), Cow::Borrowed(NOTO_HEBREW)])?;
+
+    let arabic_digits = "مرحبا 123";
+    let arabic_layout =
+        layout_with_script_fallbacks(&*text_system, arabic_digits, &["Noto Sans Arabic"])?;
+    let digits = arabic_digits.find('1').unwrap();
+    assert_eq!(
+        arabic_layout.run_direction_for_index(0),
+        Some(gpui::WritingDirection::RightToLeft)
+    );
+    for (index, _) in arabic_digits[digits..].char_indices() {
+        assert_eq!(
+            arabic_layout.run_direction_for_index(digits + index),
+            Some(gpui::WritingDirection::LeftToRight),
+            "digit at {}",
+            digits + index
+        );
+    }
+    let mut arabic_stops = walk_layout(&arabic_layout, 0, gpui::VisualCaretDirection::Left);
+    arabic_stops.extend(walk_layout(
+        &arabic_layout,
+        0,
+        gpui::VisualCaretDirection::Right,
+    ));
+    arabic_stops.extend(walk_layout(
+        &arabic_layout,
+        arabic_digits.len(),
+        gpui::VisualCaretDirection::Left,
+    ));
+    arabic_stops.extend(walk_layout(
+        &arabic_layout,
+        arabic_digits.len(),
+        gpui::VisualCaretDirection::Right,
+    ));
+    arabic_stops.sort_unstable();
+    arabic_stops.dedup();
+    for (index, _) in arabic_digits.char_indices() {
+        assert!(
+            arabic_stops.contains(&index),
+            "visual walk missed cluster {index}: {arabic_stops:?}"
+        );
+    }
+    assert!(arabic_stops.contains(&arabic_digits.len()));
+    assert_eq!(
+        arabic_layout.visual_index_from(0, gpui::VisualCaretDirection::Left, 1),
+        Some("م".len())
+    );
+
+    let hebrew = "שלום";
+    let hebrew_layout = layout_with_script_fallbacks(&*text_system, hebrew, &["Noto Sans Hebrew"])?;
+    for (index, _) in hebrew.char_indices() {
+        assert_eq!(
+            hebrew_layout.run_direction_for_index(index),
+            Some(gpui::WritingDirection::RightToLeft),
+            "Hebrew cluster {index}"
+        );
+    }
+    assert_eq!(
+        hebrew_layout.visual_index_from(0, gpui::VisualCaretDirection::Left, 1),
+        Some("ש".len())
+    );
+    assert_eq!(
+        walk_layout(&hebrew_layout, 0, gpui::VisualCaretDirection::Left)
+            .last()
+            .copied(),
+        Some(hebrew.len())
+    );
+
+    let emoji = "👍a";
+    let emoji_layout = layout_text(&*text_system, emoji)?;
+    let after_emoji = "👍".len();
+    assert_eq!(
+        emoji_layout.visual_index_from(0, gpui::VisualCaretDirection::Right, 1),
+        Some(after_emoji)
+    );
+    assert_ne!(
+        emoji_layout.visual_index_from(0, gpui::VisualCaretDirection::Right, 1),
+        Some(1)
+    );
+    Ok(())
+}
+
+/// Visual caret movement follows wrapped rows rather than unwrapped paint order.
+#[test]
+fn wrapped_line_visual_movement_crosses_soft_wraps() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let text = "hello world wrapping";
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+    let lines = system.shape_text(text.into(), px(16.), &runs, Some(px(70.)), None)?;
+    let line = &lines[0];
+    assert!(line.row_count() > 1, "expected a wrapped line");
+    let walked = {
+        let mut seen = vec![0];
+        let mut index = 0;
+        while let Some(next) = line.visual_index_from(
+            index,
+            gpui::VisualCaretDirection::Right,
+            1,
+            gpui::WrapAffinity::Upstream,
+        ) {
+            assert!(
+                !seen.contains(&next),
+                "wrapped walk looped: {seen:?} -> {next}"
+            );
+            seen.push(next);
+            index = next;
+        }
+        seen
+    };
+    assert_eq!(walked.first().copied(), Some(0));
+    assert_eq!(walked.last().copied(), Some(text.len()));
+    let mut reverse = vec![text.len()];
+    let mut index = text.len();
+    while let Some(next) = line.visual_index_from(
+        index,
+        gpui::VisualCaretDirection::Left,
+        1,
+        gpui::WrapAffinity::Downstream,
+    ) {
+        assert!(
+            !reverse.contains(&next),
+            "wrapped reverse walk looped: {reverse:?} -> {next}"
+        );
+        reverse.push(next);
+        index = next;
+    }
+    assert_eq!(reverse.last().copied(), Some(0));
+
+    let arabic = "هذا نص عربي طويل لاختبار التفاف الأسطر";
+    let arabic_runs = [TextRun {
+        len: arabic.len(),
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+            ..font("IBM Plex Sans")
+        },
+        ..Default::default()
+    }];
+    let arabic_lines =
+        system.shape_text(arabic.into(), px(16.), &arabic_runs, Some(px(120.)), None)?;
+    let arabic_line = &arabic_lines[0];
+    assert!(arabic_line.row_count() > 1);
+    assert_eq!(
+        arabic_line.run_direction_for_index(0),
+        Some(gpui::WritingDirection::RightToLeft)
+    );
+    Ok(())
+}
+
 /// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
 /// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
 /// follow it end up on its left, still reading left to right. Each case lists characters in the

@@ -351,6 +351,11 @@ define_class!(
                     direction == UITextLayoutDirection::Left
                 };
                 let count = offset.unsigned_abs();
+                if let Some(next) = self.shaped_visual_offset(current, is_left, count) {
+                    let next = next?;
+                    let range = self.document_range()?;
+                    return (next >= range.start && next <= range.end).then(|| self.new_position(next));
+                }
                 let next = self
                     .with_text_window(current, |text, local| {
                         super::bidi::visual_step_utf16(text, local, is_left, count)
@@ -427,13 +432,16 @@ define_class!(
             let offset = self.validated_offset(position)?;
             if direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Right {
                 let is_left = direction == UITextLayoutDirection::Left;
-                let next = self
-                    .with_text_window(offset, |text, local| {
+                let next = if let Some(next) = self.shaped_visual_offset(offset, is_left, 1) {
+                    next?
+                } else {
+                    self.with_text_window(offset, |text, local| {
                         super::bidi::visual_step_utf16(text, local, is_left, 1)
                             .map(|resolved| offset as isize + (resolved as isize - local as isize))
                     })
                     .flatten()
-                    .and_then(|value| usize::try_from(value).ok())?;
+                    .and_then(|value| usize::try_from(value).ok())?
+                };
                 let start = offset.min(next);
                 let end = offset.max(next);
                 return (start < end).then(|| self.new_range(start..end));
@@ -497,6 +505,16 @@ define_class!(
                     Some((window, text))
                 });
                 let resolve_at = |handler: &mut PlatformInputHandler, offset: usize| {
+                    if let Some(direction) = handler.writing_direction_for_offset(offset) {
+                        return match direction {
+                            gpui::WritingDirection::LeftToRight => {
+                                super::bidi::BaseDirection::LeftToRight
+                            }
+                            gpui::WritingDirection::RightToLeft => {
+                                super::bidi::BaseDirection::RightToLeft
+                            }
+                        };
+                    }
                     if let Some((ref window, ref text)) = text_window
                         && let Some(local) = offset.checked_sub(window.start)
                     {
@@ -517,6 +535,16 @@ define_class!(
                     };
                     if adjusted.is_some_and(|adjusted| adjusted != window) {
                         return super::bidi::BaseDirection::Natural;
+                    }
+                    if let Some(direction) = handler.writing_direction_for_offset(offset) {
+                        return match direction {
+                            gpui::WritingDirection::LeftToRight => {
+                                super::bidi::BaseDirection::LeftToRight
+                            }
+                            gpui::WritingDirection::RightToLeft => {
+                                super::bidi::BaseDirection::RightToLeft
+                            }
+                        };
                     }
                     super::bidi::run_direction(&text, offset - window.start)
                 };
@@ -652,11 +680,25 @@ impl TextInputView {
         *self.ivars().session.borrow_mut() = Rc::new(());
     }
 
-    fn with_text_window<R>(
+    fn shaped_visual_offset(
         &self,
         offset: usize,
-        f: impl FnOnce(&str, usize) -> R,
-    ) -> Option<R> {
+        is_left: bool,
+        count: usize,
+    ) -> Option<Option<usize>> {
+        self.with_handler(|handler| {
+            handler.writing_direction_for_offset(offset)?;
+            let direction = if is_left {
+                gpui::VisualCaretDirection::Left
+            } else {
+                gpui::VisualCaretDirection::Right
+            };
+            Some(handler.offset_for_visual_move(offset, direction, count))
+        })
+        .flatten()
+    }
+
+    fn with_text_window<R>(&self, offset: usize, f: impl FnOnce(&str, usize) -> R) -> Option<R> {
         const WINDOW_UTF16: usize = 4096;
         self.with_handler(|handler| {
             let editable = document_range(handler)?;

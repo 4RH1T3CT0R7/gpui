@@ -344,6 +344,48 @@ impl LineLayout {
             .map(|at| self.runs[at.run_ix].font_id)
     }
 
+    /// Writing direction of the shaped run that paints the cluster at `index`.
+    ///
+    /// `index` is a UTF-8 byte offset. The result comes from the paint order of
+    /// neighboring shaped clusters, so mixed-direction lines keep a separate
+    /// direction for each shaped run. Returns `None` when the line has no
+    /// glyphs or `index` is past the end of the text.
+    pub fn run_direction_for_index(&self, index: usize) -> Option<WritingDirection> {
+        run_direction_from_clusters(&line_clusters(self), index, self.len)
+    }
+
+    /// Move a caret `count` steps in visual order and return the resulting
+    /// UTF-8 byte offset.
+    ///
+    /// Stops sit on shaped cluster boundaries. Returns `None` when the caret
+    /// would leave the line. `count` of zero returns `index` when it is a
+    /// cluster boundary or can be snapped to one.
+    pub fn visual_index_from(
+        &self,
+        index: usize,
+        direction: VisualCaretDirection,
+        count: usize,
+    ) -> Option<usize> {
+        let clusters = line_clusters(self);
+        if clusters.is_empty() {
+            return (index == 0 && count == 0).then_some(0);
+        }
+        let indices = logical_cluster_indices(&clusters);
+        let current = snap_cluster_index(&indices, index, self.len)?;
+        if count == 0 {
+            return Some(current);
+        }
+        let stops = visual_caret_stops(&clusters, &clusters, &indices, self.len, self.width);
+        let current = if stops.contains(&current) {
+            current
+        } else if current == self.len {
+            *stops.last()?
+        } else {
+            current
+        };
+        visual_index_from_stops(&stops, current, direction, count)
+    }
+
     /// Split this layout at a byte index, returning `(prefix, suffix)`.
     ///
     /// - `prefix` contains glyphs for bytes `[0, byte_index)`.
@@ -584,6 +626,295 @@ pub enum WrapAffinity {
     Upstream,
     /// Place the caret at the start of the following row.
     Downstream,
+}
+
+/// Direction of a shaped run, taken from glyph order rather than Unicode
+/// character classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritingDirection {
+    /// Clusters in this run advance toward increasing x.
+    LeftToRight,
+    /// Clusters in this run advance toward decreasing x.
+    RightToLeft,
+}
+
+/// Horizontal caret movement in visual order, independent of logical indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualCaretDirection {
+    /// Move toward decreasing x.
+    Left,
+    /// Move toward increasing x.
+    Right,
+}
+
+#[derive(Clone, Copy)]
+struct ShapedCluster {
+    index: usize,
+    x: Pixels,
+    run_order: GlyphIndexOrder,
+}
+
+fn clusters_in_paint_order<'a>(
+    runs: impl IntoIterator<Item = (GlyphIndexOrder, &'a [ShapedGlyph])>,
+) -> Vec<ShapedCluster> {
+    let mut clusters = Vec::new();
+    for (run_order, glyphs) in runs {
+        for glyph in glyphs {
+            if clusters
+                .iter()
+                .any(|cluster: &ShapedCluster| cluster.index == glyph.index)
+            {
+                continue;
+            }
+            clusters.push(ShapedCluster {
+                index: glyph.index,
+                x: glyph.position.x,
+                run_order,
+            });
+        }
+    }
+    clusters
+}
+
+fn glyph_slice_order(glyphs: &[ShapedGlyph]) -> GlyphIndexOrder {
+    let mut order = GlyphIndexOrder::Constant;
+    for pair in glyphs.windows(2) {
+        order = order.combine(GlyphIndexOrder::between(pair[0].index, pair[1].index));
+        if order == GlyphIndexOrder::Unordered {
+            break;
+        }
+    }
+    order
+}
+
+fn line_clusters(layout: &LineLayout) -> Vec<ShapedCluster> {
+    clusters_in_paint_order(
+        layout
+            .runs
+            .iter()
+            .map(|run| (run.glyphs.order, &run.glyphs[..])),
+    )
+}
+
+fn logical_cluster_indices(clusters: &[ShapedCluster]) -> Vec<usize> {
+    let mut indices = clusters
+        .iter()
+        .map(|cluster| cluster.index)
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+fn snap_cluster_index(indices: &[usize], index: usize, len: usize) -> Option<usize> {
+    if index > len {
+        return None;
+    }
+    if index == len {
+        return Some(len);
+    }
+    indices
+        .iter()
+        .copied()
+        .rev()
+        .find(|&cluster| cluster <= index)
+        .or_else(|| indices.first().copied())
+        .or(Some(0))
+}
+
+fn logical_cluster_end(indices: &[usize], index: usize, len: usize) -> usize {
+    indices
+        .iter()
+        .copied()
+        .find(|&cluster| cluster > index)
+        .unwrap_or(len)
+}
+
+fn paint_index(clusters: &[ShapedCluster], index: usize) -> Option<usize> {
+    clusters.iter().position(|cluster| cluster.index == index)
+}
+
+fn cluster_writing_direction(
+    paint_clusters: &[ShapedCluster],
+    index: usize,
+) -> Option<WritingDirection> {
+    let paint_ix = paint_index(paint_clusters, index)?;
+    let cluster = paint_clusters[paint_ix];
+    match cluster.run_order {
+        GlyphIndexOrder::Descending => Some(WritingDirection::RightToLeft),
+        GlyphIndexOrder::Ascending => Some(WritingDirection::LeftToRight),
+        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {
+            Some(direction_from_paint_neighbors(paint_clusters, paint_ix))
+        }
+    }
+}
+
+/// Direction of a mixed or single-cluster run, taken from neighboring paint-order indices.
+///
+/// A cluster is right-to-left when its logical index decreases toward the next painted
+/// cluster, or when it continues a decreasing sequence. A local peak is left-to-right
+/// only when the drop continues into a longer right-to-left stretch, as with European
+/// digits before Arabic letters. Otherwise the peak is the first painted cluster of a
+/// right-to-left run.
+fn direction_from_paint_neighbors(
+    paint_clusters: &[ShapedCluster],
+    paint_ix: usize,
+) -> WritingDirection {
+    let index = paint_clusters[paint_ix].index;
+    let incoming_decreases = paint_ix
+        .checked_sub(1)
+        .is_some_and(|previous| paint_clusters[previous].index > index);
+    if incoming_decreases {
+        return WritingDirection::RightToLeft;
+    }
+    let Some(next) = paint_clusters.get(paint_ix + 1) else {
+        return WritingDirection::LeftToRight;
+    };
+    if next.index >= index {
+        return WritingDirection::LeftToRight;
+    }
+    if paint_ix == 0 {
+        return WritingDirection::RightToLeft;
+    }
+    let decrease_continues = paint_clusters
+        .get(paint_ix + 2)
+        .is_some_and(|after_next| after_next.index < next.index);
+    if decrease_continues {
+        WritingDirection::LeftToRight
+    } else {
+        WritingDirection::RightToLeft
+    }
+}
+
+fn cluster_advance(paint_clusters: &[ShapedCluster], paint_ix: usize, end_x: Pixels) -> Pixels {
+    (paint_clusters
+        .get(paint_ix + 1)
+        .map(|next| next.x)
+        .unwrap_or(end_x)
+        - paint_clusters[paint_ix].x)
+        .max(Pixels::ZERO)
+}
+
+fn caret_x(
+    paint_clusters: &[ShapedCluster],
+    line_clusters: &[ShapedCluster],
+    indices: &[usize],
+    index: usize,
+    len: usize,
+    end_x: Pixels,
+) -> Option<Pixels> {
+    if index == len {
+        let last = *indices.last()?;
+        let paint_ix =
+            paint_index(paint_clusters, last).or_else(|| paint_index(line_clusters, last))?;
+        let clusters = if paint_index(paint_clusters, last).is_some() {
+            paint_clusters
+        } else {
+            line_clusters
+        };
+        return Some(match cluster_writing_direction(line_clusters, last)? {
+            WritingDirection::LeftToRight => {
+                clusters[paint_ix].x + cluster_advance(clusters, paint_ix, end_x)
+            }
+            WritingDirection::RightToLeft => clusters[paint_ix].x,
+        });
+    }
+    let paint_ix =
+        paint_index(paint_clusters, index).or_else(|| paint_index(line_clusters, index))?;
+    let clusters = if paint_index(paint_clusters, index).is_some() {
+        paint_clusters
+    } else {
+        line_clusters
+    };
+    Some(match cluster_writing_direction(line_clusters, index)? {
+        WritingDirection::LeftToRight => clusters[paint_ix].x,
+        WritingDirection::RightToLeft => {
+            clusters[paint_ix].x + cluster_advance(clusters, paint_ix, end_x)
+        }
+    })
+}
+
+fn visual_caret_stops(
+    paint_clusters: &[ShapedCluster],
+    line_clusters: &[ShapedCluster],
+    indices: &[usize],
+    len: usize,
+    end_x: Pixels,
+) -> Vec<usize> {
+    let mut offsets = paint_clusters
+        .iter()
+        .map(|cluster| cluster.index)
+        .collect::<Vec<_>>();
+    for cluster in paint_clusters {
+        offsets.push(logical_cluster_end(indices, cluster.index, len));
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut points = offsets
+        .into_iter()
+        .filter_map(|offset| {
+            let x = caret_x(paint_clusters, line_clusters, indices, offset, len, end_x)?;
+            Some((x, offset))
+        })
+        .collect::<Vec<_>>();
+    points.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(cmp::Ordering::Equal)
+            .then(left.1.cmp(&right.1))
+    });
+    let mut stops = Vec::new();
+    for (_, offset) in points {
+        if !stops.contains(&offset) {
+            stops.push(offset);
+        }
+    }
+    stops
+}
+
+fn step_visual_stops(
+    stops: &[usize],
+    index: usize,
+    direction: VisualCaretDirection,
+) -> Option<usize> {
+    let position = stops.iter().position(|&stop| stop == index)?;
+    match direction {
+        VisualCaretDirection::Left => position.checked_sub(1).map(|previous| stops[previous]),
+        VisualCaretDirection::Right => stops.get(position + 1).copied(),
+    }
+}
+
+fn run_direction_from_clusters(
+    clusters: &[ShapedCluster],
+    index: usize,
+    len: usize,
+) -> Option<WritingDirection> {
+    if clusters.is_empty() {
+        return None;
+    }
+    let indices = logical_cluster_indices(clusters);
+    let cluster_index = if index == len {
+        *indices.last()?
+    } else {
+        snap_cluster_index(&indices, index, len)?
+    };
+    cluster_writing_direction(clusters, cluster_index)
+}
+
+fn visual_index_from_stops(
+    stops: &[usize],
+    index: usize,
+    direction: VisualCaretDirection,
+    count: usize,
+) -> Option<usize> {
+    let mut current = index;
+    if !stops.contains(&current) {
+        return None;
+    }
+    for _ in 0..count {
+        current = step_visual_stops(stops, current, direction)?;
+    }
+    Some(current)
 }
 
 /// A visual row borrowing its glyphs from the original shaped line.
@@ -857,6 +1188,107 @@ impl WrappedLineLayout {
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         self.placed(line_height, TextAlign::Left, self.width())
             .position_for_index(index, WrapAffinity::Upstream)
+    }
+
+    /// Writing direction of the shaped run that paints the cluster at `index`.
+    ///
+    /// Wrapping does not change run direction; see [`LineLayout::run_direction_for_index`].
+    pub fn run_direction_for_index(&self, index: usize) -> Option<WritingDirection> {
+        self.unwrapped_layout.run_direction_for_index(index)
+    }
+
+    /// Move a caret `count` steps in visual order on this wrapped line.
+    ///
+    /// Soft wraps are visual: stepping past the right edge of a row continues
+    /// on the following row, and stepping past the left edge continues on the
+    /// preceding row. `affinity` selects which side of a wrap the caret starts
+    /// on. The returned offset is a UTF-8 byte index.
+    pub fn visual_index_from(
+        &self,
+        index: usize,
+        direction: VisualCaretDirection,
+        count: usize,
+        affinity: WrapAffinity,
+    ) -> Option<usize> {
+        if self.wrap_boundaries.is_empty() {
+            return self
+                .unwrapped_layout
+                .visual_index_from(index, direction, count);
+        }
+        let clusters = line_clusters(&self.unwrapped_layout);
+        if clusters.is_empty() {
+            return (index == 0 && count == 0).then_some(0);
+        }
+        let indices = logical_cluster_indices(&clusters);
+        let mut current = snap_cluster_index(&indices, index, self.len())?;
+        if count == 0 {
+            return Some(current);
+        }
+        let mut row_ix = self.row_index_for_caret(current, affinity);
+        for _ in 0..count {
+            let stops = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
+            if let Some(next) = step_visual_stops(&stops, current, direction) {
+                current = next;
+                row_ix = self.row_index_for_caret(
+                    current,
+                    match direction {
+                        VisualCaretDirection::Right => WrapAffinity::Downstream,
+                        VisualCaretDirection::Left => WrapAffinity::Upstream,
+                    },
+                );
+                continue;
+            }
+            let next_row = match direction {
+                VisualCaretDirection::Left => row_ix.checked_sub(1)?,
+                VisualCaretDirection::Right => {
+                    let next = row_ix + 1;
+                    (next < self.row_count()).then_some(next)?
+                }
+            };
+            let next_stops = self.visual_stops_for_row(next_row, &clusters, &indices)?;
+            let entry = match direction {
+                VisualCaretDirection::Left => *next_stops.last()?,
+                VisualCaretDirection::Right => *next_stops.first()?,
+            };
+            current = if entry == current {
+                step_visual_stops(&next_stops, entry, direction)?
+            } else {
+                entry
+            };
+            row_ix = next_row;
+        }
+        Some(current)
+    }
+
+    fn row_index_for_caret(&self, index: usize, affinity: WrapAffinity) -> usize {
+        let at = self.unwrapped_layout.glyph_for_index(index);
+        at.map_or(self.wrap_boundaries.len(), |at| {
+            self.wrap_boundaries
+                .partition_point(|&boundary| match affinity {
+                    WrapAffinity::Upstream => boundary < at,
+                    WrapAffinity::Downstream => boundary <= at,
+                })
+        })
+    }
+
+    fn visual_stops_for_row(
+        &self,
+        row_ix: usize,
+        line_clusters: &[ShapedCluster],
+        indices: &[usize],
+    ) -> Option<Vec<usize>> {
+        let row = self.rows().nth(row_ix)?;
+        let paint = clusters_in_paint_order(
+            row.runs()
+                .map(|(_, glyphs)| (glyph_slice_order(glyphs), glyphs)),
+        );
+        Some(visual_caret_stops(
+            &paint,
+            line_clusters,
+            indices,
+            self.len(),
+            row.start_x() + row.width(),
+        ))
     }
 }
 
@@ -1969,6 +2401,216 @@ mod tests {
                 last
             );
         }
+    }
+
+    fn walk_visual(
+        mut index: usize,
+        direction: VisualCaretDirection,
+        step: impl Fn(usize, VisualCaretDirection) -> Option<usize>,
+    ) -> Vec<usize> {
+        let mut seen = vec![index];
+        while let Some(next) = step(index, direction) {
+            assert!(
+                !seen.contains(&next),
+                "visual walk looped: {seen:?} -> {next}"
+            );
+            seen.push(next);
+            index = next;
+        }
+        seen
+    }
+
+    #[test]
+    fn ltr_run_direction_and_visual_steps_follow_increasing_indices() {
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)]);
+        layout.len = 3;
+        layout.width = px(30.);
+        assert_eq!(
+            layout.run_direction_for_index(0),
+            Some(WritingDirection::LeftToRight)
+        );
+        assert_eq!(
+            layout.run_direction_for_index(3),
+            Some(WritingDirection::LeftToRight)
+        );
+        assert_eq!(
+            layout.visual_index_from(1, VisualCaretDirection::Right, 1),
+            Some(2)
+        );
+        assert_eq!(
+            layout.visual_index_from(1, VisualCaretDirection::Left, 1),
+            Some(0)
+        );
+        assert_eq!(
+            layout.visual_index_from(0, VisualCaretDirection::Left, 1),
+            None
+        );
+        assert_eq!(
+            layout.visual_index_from(3, VisualCaretDirection::Right, 1),
+            None
+        );
+        assert_eq!(
+            walk_visual(0, VisualCaretDirection::Right, |index, direction| {
+                layout.visual_index_from(index, direction, 1)
+            }),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn rtl_run_direction_and_visual_steps_follow_paint_order() {
+        let mut layout = make_layout(vec![glyph_at(0., 4), glyph_at(10., 2), glyph_at(20., 0)]);
+        layout.len = 6;
+        layout.width = px(30.);
+        for index in [0, 2, 4, 6] {
+            assert_eq!(
+                layout.run_direction_for_index(index),
+                Some(WritingDirection::RightToLeft),
+                "index {index}"
+            );
+        }
+        // Visual left-to-right caret stops are [6, 4, 2, 0].
+        assert_eq!(
+            layout.visual_index_from(0, VisualCaretDirection::Left, 1),
+            Some(2)
+        );
+        assert_eq!(
+            layout.visual_index_from(0, VisualCaretDirection::Right, 1),
+            None
+        );
+        assert_eq!(
+            layout.visual_index_from(6, VisualCaretDirection::Right, 1),
+            Some(4)
+        );
+        assert_eq!(
+            walk_visual(6, VisualCaretDirection::Right, |index, direction| {
+                layout.visual_index_from(index, direction, 1)
+            }),
+            [6, 4, 2, 0]
+        );
+    }
+
+    #[test]
+    fn mixed_runs_keep_a_direction_per_shaped_cluster() {
+        // Paint order: Latin "ab", then RTL Hebrew letters at 4 and 2, then "c".
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(10., 1),
+            glyph_at(20., 4),
+            glyph_at(30., 2),
+            glyph_at(40., 6),
+        ]);
+        layout.len = 7;
+        layout.width = px(50.);
+        assert_eq!(
+            layout.run_direction_for_index(0),
+            Some(WritingDirection::LeftToRight)
+        );
+        assert_eq!(
+            layout.run_direction_for_index(2),
+            Some(WritingDirection::RightToLeft)
+        );
+        assert_eq!(
+            layout.run_direction_for_index(4),
+            Some(WritingDirection::RightToLeft)
+        );
+        assert_eq!(
+            layout.run_direction_for_index(6),
+            Some(WritingDirection::LeftToRight)
+        );
+        let walk = walk_visual(0, VisualCaretDirection::Right, |index, direction| {
+            layout.visual_index_from(index, direction, 1)
+        });
+        assert_eq!(walk.first().copied(), Some(0));
+        assert_eq!(walk.last().copied(), Some(7));
+        assert_eq!(walk.len(), 6);
+        let mut unique = walk.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique, [0, 1, 2, 4, 6, 7]);
+    }
+
+    #[test]
+    fn arabic_digits_keep_ltr_digits_between_rtl_letters() {
+        // Paint order of "مرحبا 123" in an RTL paragraph: digits, space, then
+        // Arabic letters from the end of the word. Indices are UTF-8 bytes.
+        let mut layout = make_layout(vec![
+            glyph_at(0., 11),
+            glyph_at(10., 12),
+            glyph_at(20., 13),
+            glyph_at(30., 10),
+            glyph_at(40., 8),
+            glyph_at(50., 6),
+            glyph_at(60., 4),
+            glyph_at(70., 2),
+            glyph_at(80., 0),
+        ]);
+        layout.len = 14;
+        layout.width = px(90.);
+        assert_eq!(
+            layout.run_direction_for_index(0),
+            Some(WritingDirection::RightToLeft)
+        );
+        for index in [11, 12, 13] {
+            assert_eq!(
+                layout.run_direction_for_index(index),
+                Some(WritingDirection::LeftToRight),
+                "digit index {index}"
+            );
+        }
+        assert_eq!(
+            layout.run_direction_for_index(10),
+            Some(WritingDirection::RightToLeft)
+        );
+        assert_eq!(
+            walk_visual(11, VisualCaretDirection::Right, |index, direction| {
+                layout.visual_index_from(index, direction, 1)
+            }),
+            [11, 12, 13, 14, 10, 8, 6, 4, 2, 0]
+        );
+    }
+
+    #[test]
+    fn emoji_cluster_is_one_visual_step() {
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(20., 4)]);
+        layout.len = 5;
+        layout.width = px(30.);
+        assert_eq!(
+            layout.visual_index_from(0, VisualCaretDirection::Right, 1),
+            Some(4)
+        );
+        assert_eq!(
+            layout.visual_index_from(2, VisualCaretDirection::Right, 1),
+            Some(4)
+        );
+        assert_eq!(
+            layout.visual_index_from(4, VisualCaretDirection::Right, 1),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn wrapped_line_visual_step_crosses_rows() {
+        let layout = wrap_fixture("abcd", &[0, 1, 2, 3], 20., None);
+        assert!(layout.row_count() > 1);
+        assert_eq!(
+            layout.visual_index_from(1, VisualCaretDirection::Right, 1, WrapAffinity::Upstream),
+            Some(2)
+        );
+        assert_eq!(
+            layout.visual_index_from(2, VisualCaretDirection::Right, 1, WrapAffinity::Upstream),
+            Some(3)
+        );
+        assert_eq!(
+            layout.visual_index_from(2, VisualCaretDirection::Left, 1, WrapAffinity::Downstream),
+            Some(1)
+        );
+        assert_eq!(
+            walk_visual(0, VisualCaretDirection::Right, |index, direction| {
+                layout.visual_index_from(index, direction, 1, WrapAffinity::Upstream)
+            }),
+            [0, 1, 2, 3, 4]
+        );
     }
 
     fn wrap_fixture(

@@ -2732,6 +2732,38 @@ impl PlatformInputHandler {
             .flatten()
     }
 
+    /// See [`InputHandler::writing_direction_for_offset`].
+    #[allow(unused)]
+    pub fn writing_direction_for_offset(
+        &mut self,
+        offset_utf16: usize,
+    ) -> Option<crate::WritingDirection> {
+        self.cx
+            .update(|window, cx| {
+                self.handler
+                    .writing_direction_for_offset(offset_utf16, window, cx)
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// See [`InputHandler::offset_for_visual_move`].
+    #[allow(unused)]
+    pub fn offset_for_visual_move(
+        &mut self,
+        offset_utf16: usize,
+        direction: crate::VisualCaretDirection,
+        count: usize,
+    ) -> Option<usize> {
+        self.cx
+            .update(|window, cx| {
+                self.handler
+                    .offset_for_visual_move(offset_utf16, direction, count, window, cx)
+            })
+            .ok()
+            .flatten()
+    }
+
     /// See [`InputHandler::set_selected_text_range`].
     pub fn set_selected_text_range(&mut self, range_utf16: Range<usize>) {
         self.cx
@@ -2980,6 +3012,37 @@ pub trait InputHandler: 'static {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<usize>;
+
+    /// Writing direction of the shaped run at `offset_utf16`.
+    ///
+    /// Offsets are UTF-16 code units. Return `None` when the handler cannot
+    /// derive a direction from its current shaped layout. Platforms that need
+    /// a run direction should query this instead of inferring direction from
+    /// the source string.
+    fn writing_direction_for_offset(
+        &mut self,
+        _offset_utf16: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<crate::WritingDirection> {
+        None
+    }
+
+    /// Move a caret visually from `offset_utf16` by `count` cluster steps.
+    ///
+    /// The result is a UTF-16 document offset. Return `None` when the handler
+    /// cannot derive visual movement from its current shaped layout, or when
+    /// the caret would leave the document.
+    fn offset_for_visual_move(
+        &mut self,
+        _offset_utf16: usize,
+        _direction: crate::VisualCaretDirection,
+        _count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
 
     /// Set the range of the user's currently selected text.
     ///
