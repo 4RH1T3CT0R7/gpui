@@ -1959,6 +1959,60 @@ mod tests {
     }
 
     #[test]
+    fn test_seek_forward_slice_summary_after_prev_past_start() {
+        fn back_up_before_start(tree: &SumTree<u8>) -> Cursor<'_, 'static, u8, Count> {
+            let mut cursor = tree.cursor::<Count>(());
+            cursor.prev();
+            while cursor.item().is_some() {
+                cursor.prev();
+            }
+            assert_eq!(cursor.item(), None);
+            assert_eq!(cursor.start().0, 0);
+            assert_eq!(cursor.next_item(), tree.first());
+            cursor
+        }
+
+        for items in [vec![1u8, 2, 3, 4], (1u8..=40).collect::<Vec<_>>()] {
+            let tree = SumTree::from_iter(items.iter().copied(), ());
+
+            let mut cursor = back_up_before_start(&tree);
+            assert!(cursor.seek_forward(&Count(1), Bias::Left));
+            assert_eq!(cursor.item(), Some(&1));
+            assert_eq!(cursor.start().0, 0);
+
+            let mut cursor = back_up_before_start(&tree);
+            assert!(cursor.seek_forward(&Count(0), Bias::Right));
+            assert_eq!(cursor.item(), Some(&1));
+            assert_eq!(cursor.start().0, 0);
+
+            let mut cursor = back_up_before_start(&tree);
+            assert_eq!(cursor.slice(&Count(2), Bias::Right).items(()), vec![1, 2]);
+            assert_eq!(cursor.item(), Some(&3));
+
+            let mut cursor = back_up_before_start(&tree);
+            assert_eq!(cursor.suffix().items(()), items);
+            assert_eq!(cursor.item(), None);
+
+            let mut cursor = back_up_before_start(&tree);
+            assert_eq!(cursor.summary::<_, Sum>(&Count(3), Bias::Right).0, 6);
+            assert_eq!(cursor.item(), Some(&4));
+
+            // A cursor genuinely at the end must stay at the end.
+            let mut cursor = tree.cursor::<Count>(());
+            cursor.seek(&Count(items.len()), Bias::Right);
+            assert_eq!(cursor.item(), None);
+            assert_eq!(cursor.suffix().items(()), Vec::<u8>::new());
+            assert_eq!(cursor.item(), None);
+        }
+
+        let empty = SumTree::<u8>::default();
+        let mut cursor = empty.cursor::<Count>(());
+        assert!(cursor.seek_forward(&Count(0), Bias::Right));
+        assert_eq!(cursor.item(), None);
+        assert_eq!(cursor.suffix().items(()), Vec::<u8>::new());
+    }
+
+    #[test]
     fn test_edit() {
         let mut tree = SumTree::<u8>::default();
 

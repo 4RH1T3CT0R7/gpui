@@ -468,15 +468,17 @@ where
             "cannot seek backward",
         );
 
-        if !self.did_seek {
+        if self.stack.is_empty() {
+            if !self.at_end {
+                self.stack
+                    .push(StackEntry {
+                        tree: self.tree,
+                        index: 0,
+                        position: D::zero(self.cx),
+                    })
+                    .unwrap_oob();
+            }
             self.did_seek = true;
-            self.stack
-                .push(StackEntry {
-                    tree: self.tree,
-                    index: 0,
-                    position: D::zero(self.cx),
-                })
-                .unwrap_oob();
         }
 
         let mut ascending = false;
