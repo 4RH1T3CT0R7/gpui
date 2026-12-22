@@ -1106,6 +1106,36 @@ impl<'a> VisualRow<'a> {
             .map_or(self.layout.len, |at| self.layout.glyph(at).index)
     }
 
+    fn unwrapped_rtl_caret_edges(self) -> Option<(usize, usize)> {
+        if self.start.is_some() || self.end.is_some() {
+            return None;
+        }
+        let mut first_index = None;
+        let mut last_index = self.layout.len;
+        let mut last_x = Pixels::ZERO;
+        for run in &self.layout.runs {
+            let Some(first) = run.glyphs.first() else {
+                continue;
+            };
+            if first.index > last_index
+                || first.position.x < last_x
+                || run.glyphs.position_order == GlyphPositionOrder::Unordered
+                || !matches!(
+                    run.glyphs.order,
+                    GlyphIndexOrder::Descending | GlyphIndexOrder::Constant
+                )
+            {
+                return None;
+            }
+            first_index.get_or_insert(first.index);
+            let last = run.glyphs.last()?;
+            last_index = last.index;
+            last_x = last.position.x;
+        }
+        (last_index < first_index? && last_x <= self.layout.width)
+            .then_some((self.layout.len, last_index))
+    }
+
     /// Returns the row's actual advance, independent of the wrapping constraint.
     pub fn width(self) -> Pixels {
         let end = self
@@ -1158,6 +1188,60 @@ impl<'a> PlacedRow<'a> {
 
     pub(super) fn end_x(self) -> Pixels {
         self.origin.x + self.row.width()
+    }
+
+    fn glyph_index_at_edge(self, direction: VisualCaretDirection) -> usize {
+        match direction {
+            VisualCaretDirection::Left => self
+                .row
+                .runs()
+                .next()
+                .map_or(0, |(_, glyphs)| glyphs[0].index),
+            VisualCaretDirection::Right => self.row.end_index(),
+        }
+    }
+
+    fn caret_index_at_edge(self, direction: VisualCaretDirection) -> usize {
+        match self.row.unwrapped_rtl_caret_edges() {
+            Some((left, right)) => match direction {
+                VisualCaretDirection::Left => left,
+                VisualCaretDirection::Right => right,
+            },
+            None => self.glyph_index_at_edge(direction),
+        }
+    }
+
+    fn closest_caret_index_for_x(self, x: Pixels) -> usize {
+        let index = self.closest_index_for_x(x);
+        let Some((mut preceding, right)) = self.row.unwrapped_rtl_caret_edges() else {
+            return index;
+        };
+        if index == preceding {
+            return right;
+        }
+        for (_, glyphs) in self.row.runs() {
+            let Some(last) = glyphs.last() else {
+                continue;
+            };
+            if last.index <= index {
+                let first = glyphs.partition_point(|glyph| glyph.index > index);
+                return first
+                    .checked_sub(1)
+                    .map_or(preceding, |previous| glyphs[previous].index);
+            }
+            preceding = last.index;
+        }
+        index
+    }
+
+    fn rtl_caret_x(self, index: usize) -> Pixels {
+        for (_, glyphs) in self.row.runs() {
+            if glyphs.last().is_some_and(|glyph| glyph.index < index) {
+                let next = glyphs.partition_point(|glyph| glyph.index >= index);
+                return self.glyph_x(&glyphs[next]);
+            }
+        }
+        self.end_x()
     }
 
     #[inline]
@@ -1713,13 +1797,21 @@ impl<'a> PlacedLine<'a> {
     /// Returns the byte index under the point, or the row edge outside the text.
     #[inline]
     pub fn index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
-        self.hit_test(position, PlacedRow::index_for_x)
+        self.hit_test(
+            position,
+            PlacedRow::index_for_x,
+            PlacedRow::glyph_index_at_edge,
+        )
     }
 
     /// Returns the closest caret stop, or the row edge outside the text.
     #[inline]
     pub fn closest_index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
-        self.hit_test(position, PlacedRow::closest_index_for_x)
+        self.hit_test(
+            position,
+            PlacedRow::closest_caret_index_for_x,
+            PlacedRow::caret_index_at_edge,
+        )
     }
 
     #[inline]
@@ -1727,6 +1819,7 @@ impl<'a> PlacedLine<'a> {
         self,
         position: Point<Pixels>,
         lookup: impl FnOnce(PlacedRow<'a>, Pixels) -> usize,
+        edge: impl FnOnce(PlacedRow<'a>, VisualCaretDirection) -> usize,
     ) -> Result<usize, usize> {
         if position.y < self.origin.y {
             return Err(0);
@@ -1746,14 +1839,10 @@ impl<'a> PlacedLine<'a> {
             self.placed_row(ix).ok_or(self.layout.len)?
         };
         if position.x < placed.origin.x {
-            return Err(placed
-                .row
-                .runs()
-                .next()
-                .map_or(0, |(_, glyphs)| glyphs[0].index));
+            return Err(edge(placed, VisualCaretDirection::Left));
         }
         if position.x >= placed.end_x() {
-            return Err(placed.row.end_index());
+            return Err(edge(placed, VisualCaretDirection::Right));
         }
         Ok(lookup(placed, position.x))
     }
@@ -1826,7 +1915,15 @@ impl<'a> PlacedLine<'a> {
         index: usize,
         affinity: WrapAffinity,
     ) -> Option<Bounds<Pixels>> {
-        let origin = self.position_for_index(index, affinity)?;
+        let origin = if self.boundaries.is_empty()
+            && index <= self.layout.len
+            && let Some(row) = self.placed_row(0)
+            && row.row.unwrapped_rtl_caret_edges().is_some()
+        {
+            point(row.rtl_caret_x(index), row.origin.y)
+        } else {
+            self.position_for_index(index, affinity)?
+        };
         Some(Bounds::new(origin, size(Pixels::ZERO, self.line_height)))
     }
 
@@ -3785,6 +3882,130 @@ mod tests {
     }
 
     #[test]
+    fn closest_index_outside_rtl_row_uses_visual_caret_edges() {
+        let layout = wrap_fixture("אבג", &[4, 2, 0], 100., None);
+        let line_height = px(16.);
+        let available_width = px(100.);
+        let origin = point(px(10.), px(4.));
+        for (align, fraction) in [
+            (TextAlign::Left, 0.),
+            (TextAlign::Center, 0.5),
+            (TextAlign::Right, 1.),
+        ] {
+            let placed = layout
+                .placed(line_height, align, available_width)
+                .at(origin);
+            let left = origin.x + (available_width - px(30.)) * fraction;
+            let right = left + px(30.);
+            let y = origin.y + px(1.);
+            assert_eq!(placed.index_for_position(point(left - px(1.), y)), Err(4));
+            assert_eq!(placed.index_for_position(point(left + px(1.), y)), Ok(4));
+            assert_eq!(placed.index_for_position(point(right - px(1.), y)), Ok(0));
+            assert_eq!(placed.index_for_position(point(right, y)), Err(6));
+            for (dx, index) in [
+                (0., 6),
+                (1., 6),
+                (6., 4),
+                (14., 4),
+                (16., 2),
+                (24., 2),
+                (29., 0),
+            ] {
+                assert_eq!(
+                    placed.closest_index_for_position(point(left + px(dx), y)),
+                    Ok(index),
+                    "{align:?} at {dx}px"
+                );
+            }
+            assert_eq!(
+                placed.closest_index_for_position(point(left, origin.y - px(1.))),
+                Err(0)
+            );
+            assert_eq!(
+                placed.closest_index_for_position(point(right, origin.y + line_height)),
+                Err(6)
+            );
+            assert_eq!(
+                [
+                    placed.closest_index_for_position(point(left - px(1.), y)),
+                    placed.closest_index_for_position(point(right, y)),
+                    placed.closest_index_for_position(point(right + px(1.), y)),
+                ],
+                [Err(6), Err(0), Err(0)],
+                "{align:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closest_index_for_rtl_caret_skips_other_glyphs_in_the_cluster() {
+        let layout = wrap_fixture("אבג\u{05b0}", &[4, 4, 2, 0], 100., None);
+        let placed = layout.placed(px(16.), TextAlign::Left, px(100.));
+        for (x, index) in [(9., 8), (11., 4), (29., 2), (39., 0)] {
+            assert_eq!(
+                placed.closest_index_for_position(point(px(x), px(1.))),
+                Ok(index),
+                "at {x}px"
+            );
+        }
+        for (index, x) in [(8, 0.), (4, 20.), (2, 30.), (0, 40.)] {
+            let bounds = placed.caret_bounds(index, WrapAffinity::Upstream).unwrap();
+            assert_eq!(bounds.origin.x, px(x));
+        }
+        assert!(placed.caret_bounds(9, WrapAffinity::Upstream).is_none());
+    }
+
+    #[test]
+    fn rtl_carets_keep_existing_lookup_for_unordered_positions() {
+        for split in [false, true] {
+            let mut line = make_layout(vec![glyph_at(0., 4), glyph_at(20., 2), glyph_at(12., 0)]);
+            line.len = 6;
+            line.width = px(30.);
+            if split {
+                line.runs[0].glyphs =
+                    ShapedGlyphs::from_vec(vec![glyph_at(0., 4), glyph_at(20., 2)]);
+                line.runs.push(ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(12., 0)]),
+                });
+            }
+            let layout = WrappedLineLayout {
+                unwrapped_layout: Arc::new(line),
+                ..Default::default()
+            };
+            let placed = layout.placed(px(16.), TextAlign::Left, px(30.));
+            let caret = placed
+                .caret_bounds(2, WrapAffinity::Upstream)
+                .unwrap()
+                .origin;
+            assert_eq!(caret.x, px(20.));
+            assert_eq!(placed.closest_index_for_position(caret), Ok(2));
+        }
+    }
+
+    #[test]
+    fn closest_index_outside_mixed_and_wrapped_rows_keeps_existing_edges() {
+        let line_height = px(16.);
+        let mixed = wrap_fixture("aאב", &[0, 3, 1], 100., None);
+        let placed = mixed.placed(line_height, TextAlign::Left, px(100.));
+        assert_eq!(
+            placed.closest_index_for_position(point(px(-1.), px(1.))),
+            Err(0)
+        );
+        assert_eq!(
+            placed.closest_index_for_position(point(px(30.), px(1.))),
+            Err(5)
+        );
+
+        let wrapped = wrap_fixture("aaaa", &[0, 1, 2, 3], 20., None);
+        assert_eq!(wrapped.row_count(), 2);
+        let placed = wrapped.placed(line_height, TextAlign::Left, px(20.));
+        let y = line_height + px(1.);
+        assert_eq!(placed.closest_index_for_position(point(px(-1.), y)), Err(2));
+        assert_eq!(placed.closest_index_for_position(point(px(20.), y)), Err(4));
+    }
+
+    #[test]
     fn visual_row_final_caret() {
         for (text, indices, last) in [("é", &[0][..], 0), ("ab", &[0, 1], 1)] {
             let layout = wrap_fixture(text, indices, 100., None);
@@ -4063,6 +4284,8 @@ mod tests {
             let breaks = text.char_indices().skip(1).zip(source_rows.windows(2))
                 .filter_map(|((index, _), pair)| (pair[0] != pair[1]).then_some(index)).collect_vec();
             prop_assert_eq!(layout.source_breaks().collect_vec(), breaks);
+            let unwrapped_rtl = order.len() > 1 && order.len() <= columns
+                && order.windows(2).all(|pair| pair[0].0 > pair[1].0);
             for (align, inset) in [(TextAlign::Left, 0.), (TextAlign::Center, 0.5), (TextAlign::Right, 1.)] {
                 let placed = layout.placed(px(17.), align, px(100.));
                 for (row, chunk) in order.chunks(columns).enumerate() {
@@ -4071,8 +4294,18 @@ mod tests {
                         let pos = point(px(left + column as f32 * 8.), px(17.) * row);
                         prop_assert_eq!(placed.position_for_index(index, WrapAffinity::Downstream), Some(pos));
                         prop_assert_eq!(placed.index_for_position(pos), Ok(index));
-                        let next = order.get(row * columns + column + 1).map_or(text.len(), |&(_, ix)| ix);
-                        for (dx, expected) in [(4., index), (5., next)] {
+                        let (before, after) = if unwrapped_rtl {
+                            let previous = column.checked_sub(1).map_or(text.len(), |i| chunk[i].1);
+                            let caret = placed.caret_bounds(index, WrapAffinity::Downstream).unwrap().origin;
+                            prop_assert_eq!(caret, pos + point(px(8.), px(0.)));
+                            let hit = placed.closest_index_for_position(caret);
+                            prop_assert_eq!(hit, if column + 1 == chunk.len() { Err(index) } else { Ok(index) });
+                            (previous, index)
+                        } else {
+                            let next = order.get(row * columns + column + 1).map_or(text.len(), |&(_, ix)| ix);
+                            (index, next)
+                        };
+                        for (dx, expected) in [(4., before), (5., after)] {
                             prop_assert_eq!(placed.closest_index_for_position(pos + point(px(dx), px(1.))), Ok(expected));
                         }
                     }
