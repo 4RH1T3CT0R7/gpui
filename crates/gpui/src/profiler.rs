@@ -1944,6 +1944,35 @@ mod tests {
     }
 
     #[test]
+    fn longest_polls_are_ranked_by_poll_duration() {
+        let id = std::thread::current().id();
+        let mut timings = ThreadTimings::new(None, id);
+        let start = Instant::now();
+        let mut poll = |age: Duration, duration: Duration| {
+            timings.update_running_task(
+                SpawnTime(start),
+                std::panic::Location::caller(),
+                start + age,
+            );
+            timings.save_task_timing(YieldTime(start + age + duration));
+        };
+        // Short polls of tasks that were spawned long ago.
+        for _ in 0..5 {
+            poll(Duration::from_secs(60), Duration::from_millis(1));
+        }
+        // A task that blocks the thread as soon as it is spawned.
+        poll(Duration::ZERO, Duration::from_secs(2));
+
+        let longest = timings
+            .stats
+            .longest_poll_times
+            .iter()
+            .map(|timing| timing.poll_duration())
+            .max();
+        assert_eq!(longest, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
     fn nested_foreground_dispatch_restores_the_outer_poll() {
         let _guard = TraceTestGuard::new();
         let _trace = trace_scope();
