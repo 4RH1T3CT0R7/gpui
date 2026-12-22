@@ -1,0 +1,1292 @@
+//! Runs [`gpui::BackdropEffect`]s: copies the frame below each effect, then runs its compute and draw steps.
+
+use super::*;
+use gpui::{
+    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
+    EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
+};
+use naga::back::msl;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLCommandBufferStatus, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLFunction, MTLFunctionType, MTLOrigin, MTLRegion,
+    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerState, MTLScissorRect, MTLSize,
+};
+use std::{
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
+
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
+type RenderPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// The largest buffer that Metal copies into the command buffer itself.
+const INLINE_BYTES: usize = 4096;
+/// Threads per threadgroup of every compute entry point.
+const WORKGROUP: usize = 8;
+/// The largest width and height of a texture.
+const MAX_SIZE: u32 = 16384;
+/// Metal has this many texture and buffer slots per stage that a binding number can name.
+const MAX_BINDINGS: usize = 31;
+/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
+const POOL_BYTES: u64 = 128 << 20;
+/// How many frames of a scene renderer a temporary texture survives without being used.
+const IDLE_FRAMES: u64 = 2;
+
+/// GPU objects for backdrop effects, reused across frames.
+#[derive(Default)]
+pub(super) struct Effects {
+    modules: HashMap<*const u8, Result<Module, String>>,
+    draws: HashMap<DrawKey, Result<RenderPipeline, String>>,
+    computes: HashMap<(*const u8, &'static str), Result<ComputePipeline, String>>,
+    sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    /// Intermediate textures and copies of frames, shared by all effects.
+    pool: Vec<PooledTexture>,
+    images: HashMap<*const EffectImage, CachedImage>,
+    /// Advances once per frame of a scene.
+    frame: u64,
+    /// Advances once per [`Effects::run`].
+    run: u64,
+}
+
+type DrawKey = (
+    *const u8,
+    &'static str,
+    &'static str,
+    EffectBlend,
+    MTLPixelFormat,
+);
+
+struct Module {
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    entry_points: HashMap<String, String>,
+}
+
+/// What a pooled texture has to match to be used again.
+#[derive(Clone, Copy, PartialEq)]
+enum PoolKey {
+    /// An [`EffectTexture`].
+    Intermediate(EffectTexture),
+    /// A copy of a frame. Only the parts below effects are kept up to date.
+    Snapshot([usize; 2], MTLPixelFormat),
+}
+
+impl PoolKey {
+    fn bytes(&self) -> u64 {
+        match *self {
+            Self::Intermediate(texture) => (0..texture.mip_levels)
+                .map(|mip| {
+                    let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
+                    width * height * u64::from(texture.format.bytes_per_texel())
+                })
+                .sum(),
+            Self::Snapshot([width, height], format) => {
+                let texel = if format == MTLPixelFormat::RGBA16Float {
+                    8
+                } else {
+                    4
+                };
+                width as u64 * height as u64 * texel
+            }
+        }
+    }
+}
+
+struct PooledTexture {
+    key: PoolKey,
+    texture: Texture,
+    in_use: bool,
+    last_frame: u64,
+    last_run: u64,
+}
+
+struct CachedImage {
+    owner: Weak<EffectImage>,
+    texture: Texture,
+    /// The command buffer that writes the image, until it is known to have completed.
+    written_by: Option<Retained<CommandBuffer>>,
+}
+
+impl CachedImage {
+    /// Whether work encoded into `command_buffer` can read the image.
+    fn readable_in(&self, command_buffer: &CommandBuffer) -> bool {
+        self.written_by.as_deref().is_none_or(|writer| {
+            std::ptr::eq(writer, command_buffer)
+                || matches!(
+                    writer.status(),
+                    MTLCommandBufferStatus::Committed
+                        | MTLCommandBufferStatus::Scheduled
+                        | MTLCommandBufferStatus::Completed
+                )
+        })
+    }
+}
+
+/// An effect to run and where it may draw.
+#[derive(Clone, Copy)]
+pub(super) struct Job<'a> {
+    effect: &'a BackdropEffect,
+    clip: ContentMask<ScaledPixels>,
+}
+
+impl<'a> Job<'a> {
+    pub(super) fn placed(placed: &'a PlacedEffect) -> Self {
+        Self {
+            effect: &placed.effect,
+            clip: placed.clip,
+        }
+    }
+}
+
+/// The state of one effect while a group of effects runs.
+struct Run<'a> {
+    job: Job<'a>,
+    textures: Vec<Texture>,
+    next: usize,
+    /// The part of the frame that changed since it was last copied to the snapshot.
+    stale: Option<Bounds<ScaledPixels>>,
+}
+
+impl Run<'_> {
+    fn step(&self) -> Option<&EffectStep> {
+        self.job.effect.steps.get(self.next)
+    }
+}
+
+/// Splits effects that follow each other into groups in which no effect reads what another draws.
+fn groups<'a, 'b>(jobs: &'b [Job<'a>]) -> impl Iterator<Item = &'b [Job<'a>]> {
+    let mut rest = jobs;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let len = (1..rest.len())
+            .find(|&index| {
+                let bounds = &rest[index].effect.bounds;
+                rest[..index]
+                    .iter()
+                    .any(|other| other.effect.bounds.intersects(bounds))
+            })
+            .unwrap_or(rest.len());
+        let (group, tail) = rest.split_at(len);
+        rest = tail;
+        Some(group)
+    })
+}
+
+impl Effects {
+    /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
+    pub(super) fn begin_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.pool
+            .retain(|pooled| frame - pooled.last_frame <= IDLE_FRAMES);
+        self.release_dead_images();
+    }
+
+    fn release_dead_images(&mut self) {
+        self.images.retain(|_, image| {
+            if image
+                .written_by
+                .as_ref()
+                .is_some_and(|writer| writer.status() == MTLCommandBufferStatus::Completed)
+            {
+                image.written_by = None;
+            }
+            image.owner.strong_count() > 0
+        });
+    }
+
+    /// Runs effects in order. An effect that can't be prepared is logged and left out.
+    pub(super) fn run(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        jobs: &[Job<'_>],
+    ) -> Result<()> {
+        if frame.isFramebufferOnly() {
+            log::error!("the frame can't be read, so backdrop effects are not drawn");
+            return Ok(());
+        }
+        let mut ready = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let effect = job.effect;
+            match self.prepare(
+                device,
+                command_buffer,
+                frame,
+                &effect.textures,
+                &effect.steps,
+            ) {
+                Ok(()) => ready.push(*job),
+                Err(error) => log::error!("skipping a backdrop effect: {error:#}"),
+            }
+        }
+        self.run_checked(device, command_buffer, frame, &ready)
+    }
+
+    /// Runs effects that [`Self::prepare`] accepted.
+    fn run_checked(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        jobs: &[Job<'_>],
+    ) -> Result<()> {
+        self.run += 1;
+        self.release_dead_images();
+        let mut result = Ok(());
+        for group in groups(jobs) {
+            result = self.run_group(device, command_buffer, frame, group);
+            // Metal keeps the order of accesses to a texture, so the next group can use them again.
+            for pooled in &mut self.pool {
+                pooled.in_use = false;
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        self.trim();
+        result
+    }
+
+    /// Drops the textures unused for longest, down to [`POOL_BYTES`], keeping those of the latest run.
+    fn trim(&mut self) {
+        let mut bytes: u64 = self.pool.iter().map(|pooled| pooled.key.bytes()).sum();
+        while bytes > POOL_BYTES {
+            let oldest = self
+                .pool
+                .iter()
+                .enumerate()
+                .filter(|(_, pooled)| pooled.last_run != self.run)
+                .min_by_key(|(_, pooled)| pooled.last_run);
+            let Some((index, _)) = oldest else {
+                break;
+            };
+            bytes -= self.pool.swap_remove(index).key.bytes();
+        }
+    }
+
+    /// Runs effects that don't overlap. Steps of the same kind share an encoder.
+    fn run_group(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        group: &[Job<'_>],
+    ) -> Result<()> {
+        let size = [frame.width(), frame.height()];
+        let format = frame.pixelFormat();
+        let snapshot = self.acquire(PoolKey::Snapshot(size, format), || {
+            new_texture(
+                device,
+                size,
+                1,
+                format,
+                MTLTextureUsage::ShaderRead,
+                MTLStorageMode::Private,
+            )
+        })?;
+        let mut runs = Vec::with_capacity(group.len());
+        for job in group {
+            runs.push(Run {
+                job: *job,
+                textures: self.allocate(device, &job.effect.textures)?,
+                next: 0,
+                stale: Some(job.effect.bounds),
+            });
+        }
+        while runs.iter().any(|run| run.step().is_some()) {
+            copy_stale_areas(command_buffer, frame, &snapshot, &mut runs)?;
+            self.run_computes(device, command_buffer, &snapshot, &mut runs)?;
+            self.run_offscreen_draws(device, command_buffer, &snapshot, &mut runs)?;
+            self.run_frame_draws(device, command_buffer, frame, &snapshot, &mut runs)?;
+        }
+        Ok(())
+    }
+
+    fn acquire(
+        &mut self,
+        key: PoolKey,
+        create: impl FnOnce() -> Result<Texture>,
+    ) -> Result<Texture> {
+        let free = self
+            .pool
+            .iter()
+            .position(|pooled| !pooled.in_use && pooled.key == key);
+        let index = match free {
+            Some(index) => index,
+            None => {
+                self.pool.push(PooledTexture {
+                    key,
+                    texture: create()?,
+                    in_use: false,
+                    last_frame: 0,
+                    last_run: 0,
+                });
+                self.pool.len() - 1
+            }
+        };
+        let pooled = &mut self.pool[index];
+        pooled.in_use = true;
+        pooled.last_frame = self.frame;
+        pooled.last_run = self.run;
+        let texture = pooled.texture.clone();
+        Ok(texture)
+    }
+
+    fn allocate(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        descriptions: &[EffectTexture],
+    ) -> Result<Vec<Texture>> {
+        descriptions
+            .iter()
+            .map(|description| {
+                self.acquire(PoolKey::Intermediate(*description), || {
+                    new_effect_texture(device, description)
+                })
+            })
+            .collect()
+    }
+
+    /// Builds the pipelines and images that `steps` need.
+    fn prepare(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        textures: &[EffectTexture],
+        steps: &[EffectStep],
+    ) -> Result<()> {
+        validate(textures, steps)?;
+        if self.sampler.is_none() {
+            let descriptor = MTLSamplerDescriptor::new();
+            descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            descriptor.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            descriptor.setMipFilter(MTLSamplerMipFilter::Linear);
+            descriptor.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            descriptor.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            self.sampler = device.newSamplerStateWithDescriptor(&descriptor);
+        }
+        for step in steps {
+            match step {
+                EffectStep::Compute { shader, entry, .. } => {
+                    self.compute_pipeline(device, shader, entry)?;
+                }
+                EffectStep::Draw {
+                    shader,
+                    vertex,
+                    fragment,
+                    blend,
+                    target,
+                    ..
+                } => {
+                    // An image's format isn't known here. Its pipelines are built when it is written.
+                    let format = match target {
+                        EffectTarget::Frame => Some(frame.pixelFormat()),
+                        EffectTarget::Texture { index, .. } => textures
+                            .get(*index)
+                            .map(|texture| pixel_format(texture.format)),
+                        EffectTarget::Image => None,
+                    };
+                    if let Some(format) = format {
+                        self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
+                    }
+                }
+            }
+            for binding in step.bindings() {
+                if let EffectBinding::Image(image) = binding {
+                    self.prepare_image(device, command_buffer, frame, image)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_image(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        image: &Rc<EffectImage>,
+    ) -> Result<()> {
+        let key = Rc::as_ptr(image);
+        if self
+            .images
+            .get(&key)
+            .is_some_and(|cached| cached.readable_in(command_buffer))
+        {
+            return Ok(());
+        }
+        let description = &image.texture;
+        validate_texture(description)?;
+        let written_by =
+            matches!(image.contents, EffectContents::Steps { .. }).then(|| command_buffer.retain());
+        let texture = match &image.contents {
+            EffectContents::Pixels(pixels) => {
+                let [width, height] = description.size;
+                let bytes_per_row = width as usize * description.format.bytes_per_texel() as usize;
+                anyhow::ensure!(
+                    width > 0 && pixels.len() == bytes_per_row * height as usize,
+                    "an effect image has {} bytes, but its size is {width}x{height}",
+                    pixels.len()
+                );
+                let storage = if device.supportsFamily(MTLGPUFamily::Apple1) {
+                    MTLStorageMode::Shared
+                } else {
+                    MTLStorageMode::Managed
+                };
+                let texture = new_texture(
+                    device,
+                    [width as usize, height as usize],
+                    1,
+                    pixel_format(description.format),
+                    MTLTextureUsage::ShaderRead,
+                    storage,
+                )?;
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: width as usize,
+                        height: height as usize,
+                        depth: 1,
+                    },
+                };
+                // SAFETY: The length of `pixels` was checked against the region and the row length.
+                unsafe {
+                    texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                        region,
+                        0,
+                        ptr::NonNull::from(pixels.as_slice()).cast(),
+                        bytes_per_row,
+                    );
+                }
+                texture
+            }
+            EffectContents::Steps { textures, steps } => {
+                anyhow::ensure!(
+                    steps
+                        .iter()
+                        .all(|step| !step.reads_frame() && step.target() != EffectTarget::Frame),
+                    "an effect image can't use the frame"
+                );
+                anyhow::ensure!(
+                    steps.iter().all(|step| !matches!(
+                        step.target(),
+                        EffectTarget::Image if description.mip_levels != 1
+                    )),
+                    "steps can only write an effect image with one mip level"
+                );
+                self.prepare(device, command_buffer, frame, textures, steps)?;
+                let texture = new_effect_texture(device, description)?;
+                // Textures that the effect being prepared already holds stay taken.
+                let taken: Vec<_> = self.pool.iter().map(|pooled| pooled.in_use).collect();
+                let textures = self.allocate(device, textures)?;
+                let result = steps.iter().try_for_each(|step| {
+                    self.run_image_step(device, command_buffer, step, &textures, &texture)
+                });
+                for (index, pooled) in self.pool.iter_mut().enumerate() {
+                    pooled.in_use = taken.get(index).copied().unwrap_or(false);
+                }
+                result?;
+                texture
+            }
+        };
+        self.images.insert(
+            key,
+            CachedImage {
+                owner: Rc::downgrade(image),
+                texture,
+                written_by,
+            },
+        );
+        Ok(())
+    }
+
+    fn run_image_step(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        step: &EffectStep,
+        textures: &[Texture],
+        image: &Texture,
+    ) -> Result<()> {
+        match step {
+            EffectStep::Compute { .. } => {
+                let encoder = command_buffer
+                    .computeCommandEncoder()
+                    .context("creating compute encoder")?;
+                let result = self.encode_compute(device, &encoder, step, None, textures, image);
+                encoder.endEncoding();
+                result
+            }
+            EffectStep::Draw { .. } => {
+                self.draw_offscreen(device, command_buffer, step, None, textures, Some(image))
+            }
+        }
+    }
+
+    fn run_computes(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        snapshot: &Texture,
+        runs: &mut [Run<'_>],
+    ) -> Result<()> {
+        let is_ready = |run: &Run<'_>| {
+            run.step().is_some_and(|step| {
+                matches!(step, EffectStep::Compute { .. })
+                    && !(step.reads_frame() && run.stale.is_some())
+            })
+        };
+        if !runs.iter().any(is_ready) {
+            return Ok(());
+        }
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .context("creating compute encoder")?;
+        let mut result = Ok(());
+        'runs: for run in runs {
+            while is_ready(run) {
+                let Some(step) = run.step() else { break };
+                result = self.encode_compute(
+                    device,
+                    &encoder,
+                    step,
+                    Some(snapshot),
+                    &run.textures,
+                    snapshot,
+                );
+                if result.is_err() {
+                    break 'runs;
+                }
+                run.next += 1;
+            }
+        }
+        encoder.endEncoding();
+        result
+    }
+
+    fn encode_compute(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        step: &EffectStep,
+        snapshot: Option<&Texture>,
+        textures: &[Texture],
+        image: &Texture,
+    ) -> Result<()> {
+        let EffectStep::Compute {
+            shader,
+            entry,
+            bindings,
+            target,
+            workgroups,
+        } = step
+        else {
+            anyhow::bail!("not a compute step");
+        };
+        let pipeline = self.compute_pipeline(device, shader, entry)?;
+        encoder.setComputePipelineState(&pipeline);
+        for (slot, binding) in bindings.iter().enumerate() {
+            match self.resolve(device, binding, *target, snapshot, textures, image)? {
+                // SAFETY: Naga assigned each resource the slot of its binding number, and the shader's author
+                // declares the types that the step's bindings document.
+                Resource::Texture(texture) => unsafe {
+                    encoder.setTexture_atIndex(Some(&texture), slot)
+                },
+                Resource::Sampler(sampler) => unsafe {
+                    encoder.setSamplerState_atIndex(Some(&sampler), slot)
+                },
+                Resource::Bytes(values) => unsafe {
+                    encoder.setBytes_length_atIndex(
+                        ptr::NonNull::from(values).cast(),
+                        mem::size_of_val(values),
+                        slot,
+                    )
+                },
+                Resource::Buffer(buffer) => unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&buffer), 0, slot)
+                },
+            }
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: workgroups[0] as usize,
+                height: workgroups[1] as usize,
+                depth: 1,
+            },
+            MTLSize {
+                width: WORKGROUP,
+                height: WORKGROUP,
+                depth: 1,
+            },
+        );
+        Ok(())
+    }
+
+    fn run_offscreen_draws(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        snapshot: &Texture,
+        runs: &mut [Run<'_>],
+    ) -> Result<()> {
+        for run in runs {
+            while let Some(step) = run.step()
+                && matches!(step, EffectStep::Draw { .. })
+                && step.target() != EffectTarget::Frame
+                && !(step.reads_frame() && run.stale.is_some())
+            {
+                self.draw_offscreen(
+                    device,
+                    command_buffer,
+                    step,
+                    Some(snapshot),
+                    &run.textures,
+                    None,
+                )?;
+                run.next += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_offscreen(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        step: &EffectStep,
+        snapshot: Option<&Texture>,
+        textures: &[Texture],
+        image: Option<&Texture>,
+    ) -> Result<()> {
+        let EffectStep::Draw { target, area, .. } = step else {
+            anyhow::bail!("not a draw");
+        };
+        let (texture, mip) = match target {
+            EffectTarget::Texture { index, mip } => (
+                textures.get(*index).context("no such effect texture")?,
+                *mip,
+            ),
+            EffectTarget::Image => (image.context("no image to draw to")?, 0),
+            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
+        };
+        let encoder = effect_render_encoder(command_buffer, texture, mip, area.is_none())?;
+        let size = [
+            (texture.width() >> mip).max(1) as u32,
+            (texture.height() >> mip).max(1) as u32,
+        ];
+        let scissor = match area {
+            Some(area) => effect_scissor(*area, None, size[0], size[1]),
+            None => Some([0, 0, size[0], size[1]]),
+        };
+        let result = match scissor {
+            Some(scissor) => self.encode_draw(
+                device,
+                &encoder,
+                step,
+                texture.pixelFormat(),
+                scissor,
+                snapshot,
+                textures,
+                texture,
+            ),
+            None => Ok(()),
+        };
+        encoder.endEncoding();
+        result
+    }
+
+    fn run_frame_draws(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        snapshot: &Texture,
+        runs: &mut [Run<'_>],
+    ) -> Result<()> {
+        let is_ready = |run: &Run<'_>| {
+            run.step().is_some_and(|step| {
+                step.target() == EffectTarget::Frame && !(step.reads_frame() && run.stale.is_some())
+            })
+        };
+        if !runs.iter().any(is_ready) {
+            return Ok(());
+        }
+        let encoder = effect_render_encoder(command_buffer, frame, 0, false)?;
+        let mut result = Ok(());
+        'runs: for run in runs {
+            while is_ready(run) {
+                let Some(step) = run.step() else { break };
+                let EffectStep::Draw {
+                    area: Some(area), ..
+                } = step
+                else {
+                    result = Err(anyhow::anyhow!(
+                        "only draws with an area can target the frame"
+                    ));
+                    break 'runs;
+                };
+                let area = *area;
+                let scissor = effect_scissor(
+                    area,
+                    Some(&run.job.clip),
+                    frame.width() as u32,
+                    frame.height() as u32,
+                );
+                if let Some(scissor) = scissor {
+                    result = self.encode_draw(
+                        device,
+                        &encoder,
+                        step,
+                        frame.pixelFormat(),
+                        scissor,
+                        Some(snapshot),
+                        &run.textures,
+                        snapshot,
+                    );
+                    if result.is_err() {
+                        break 'runs;
+                    }
+                    run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+                }
+                run.next += 1;
+            }
+        }
+        encoder.endEncoding();
+        result
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn encode_draw(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        step: &EffectStep,
+        format: MTLPixelFormat,
+        [x, y, width, height]: [u32; 4],
+        snapshot: Option<&Texture>,
+        textures: &[Texture],
+        image: &Texture,
+    ) -> Result<()> {
+        let EffectStep::Draw {
+            shader,
+            vertex,
+            fragment,
+            bindings,
+            target,
+            blend,
+            vertices,
+            ..
+        } = step
+        else {
+            anyhow::bail!("not a draw");
+        };
+        let pipeline = self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
+        encoder.setRenderPipelineState(&pipeline);
+        encoder.setScissorRect(MTLScissorRect {
+            x: x as usize,
+            y: y as usize,
+            width: width as usize,
+            height: height as usize,
+        });
+        for (slot, binding) in bindings.iter().enumerate() {
+            match self.resolve(device, binding, *target, snapshot, textures, image)? {
+                // SAFETY: As for compute steps. Both stages were given the same slots.
+                Resource::Texture(texture) => unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(&texture), slot)
+                },
+                Resource::Sampler(sampler) => unsafe {
+                    encoder.setFragmentSamplerState_atIndex(Some(&sampler), slot)
+                },
+                Resource::Bytes(values) => unsafe {
+                    let (bytes, length) =
+                        (ptr::NonNull::from(values).cast(), mem::size_of_val(values));
+                    encoder.setVertexBytes_length_atIndex(bytes, length, slot);
+                    encoder.setFragmentBytes_length_atIndex(bytes, length, slot);
+                },
+                Resource::Buffer(buffer) => unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&buffer), 0, slot);
+                    encoder.setFragmentBuffer_offset_atIndex(Some(&buffer), 0, slot);
+                },
+            }
+        }
+        // SAFETY: The vertex shaders take no vertex buffers.
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount(
+                MTLPrimitiveType::TriangleStrip,
+                vertices.start as usize,
+                vertices.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve<'a>(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        binding: &'a EffectBinding,
+        target: EffectTarget,
+        snapshot: Option<&Texture>,
+        textures: &[Texture],
+        image: &Texture,
+    ) -> Result<Resource<'a>> {
+        let texture = |index: usize| textures.get(index).context("no such effect texture");
+        let resource = match binding {
+            EffectBinding::Frame => {
+                Resource::Texture(snapshot.context("the frame isn't available")?.clone())
+            }
+            EffectBinding::Texture(index) => Resource::Texture(texture(*index)?.clone()),
+            EffectBinding::TextureMip(index, mip) => {
+                Resource::Texture(mip_view(texture(*index)?, *mip)?)
+            }
+            EffectBinding::Image(image) => Resource::Texture(
+                self.images
+                    .get(&Rc::as_ptr(image))
+                    .context("effect image wasn't prepared")?
+                    .texture
+                    .clone(),
+            ),
+            EffectBinding::Target => match target {
+                EffectTarget::Texture { index, mip } => {
+                    Resource::Texture(mip_view(texture(index)?, mip)?)
+                }
+                EffectTarget::Image => Resource::Texture(image.clone()),
+                EffectTarget::Frame => anyhow::bail!("the frame can't be a storage texture"),
+            },
+            EffectBinding::LinearSampler => {
+                Resource::Sampler(self.sampler.clone().context("creating effect sampler")?)
+            }
+            EffectBinding::Uniform(values) | EffectBinding::Storage(values)
+                if mem::size_of_val(&**values) <= INLINE_BYTES =>
+            {
+                Resource::Bytes(values)
+            }
+            EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
+                // SAFETY: Metal copies the values before the call returns.
+                let buffer = unsafe {
+                    device.newBufferWithBytes_length_options(
+                        ptr::NonNull::from(&**values).cast(),
+                        mem::size_of_val(&**values),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                };
+                Resource::Buffer(buffer.context("allocating effect buffer")?)
+            }
+        };
+        Ok(resource)
+    }
+
+    fn compute_pipeline(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        shader: &EffectShader,
+        entry: &'static str,
+    ) -> Result<ComputePipeline> {
+        let key = (shader.source.as_ptr(), entry);
+        if !self.computes.contains_key(&key) {
+            let pipeline = self
+                .function(device, shader, entry, MTLFunctionType::Kernel)
+                .and_then(|function| {
+                    device
+                        .newComputePipelineStateWithFunction_error(&function)
+                        .map_err(|error| anyhow::anyhow!("{error}"))
+                })
+                .map_err(|error| format!("{}: {entry}: {error:#}", shader.label));
+            self.computes.insert(key, pipeline);
+        }
+        self.computes[&key].clone().map_err(anyhow::Error::msg)
+    }
+
+    fn draw_pipeline(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        shader: &EffectShader,
+        vertex: &'static str,
+        fragment: &'static str,
+        blend: EffectBlend,
+        format: MTLPixelFormat,
+    ) -> Result<RenderPipeline> {
+        let key = (shader.source.as_ptr(), vertex, fragment, blend, format);
+        if !self.draws.contains_key(&key) {
+            let pipeline = self
+                .new_draw_pipeline(device, shader, vertex, fragment, blend, format)
+                .map_err(|error| format!("{}: {fragment}: {error:#}", shader.label));
+            self.draws.insert(key, pipeline);
+        }
+        self.draws[&key].clone().map_err(anyhow::Error::msg)
+    }
+
+    fn new_draw_pipeline(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        shader: &EffectShader,
+        vertex: &str,
+        fragment: &str,
+        blend: EffectBlend,
+        format: MTLPixelFormat,
+    ) -> Result<RenderPipeline> {
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setLabel(Some(&NSString::from_str(fragment)));
+        let vertex = self.function(device, shader, vertex, MTLFunctionType::Vertex)?;
+        let fragment_function =
+            self.function(device, shader, fragment, MTLFunctionType::Fragment)?;
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment_function));
+        // SAFETY: Index zero is within the color attachment array.
+        let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setPixelFormat(format);
+        if blend == EffectBlend::SourceOver {
+            attachment.setBlendingEnabled(true);
+            attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+        device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn function(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        shader: &EffectShader,
+        entry: &str,
+        kind: MTLFunctionType,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>> {
+        let module = self
+            .modules
+            .entry(shader.source.as_ptr())
+            .or_insert_with(|| {
+                compile(device, shader).map_err(|error| format!("{}: {error:#}", shader.label))
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let name = module
+            .entry_points
+            .get(entry)
+            .with_context(|| format!("no entry point {entry}"))?;
+        let function = module
+            .library
+            .newFunctionWithName(&NSString::from_str(name))
+            .with_context(|| format!("no function {name}"))?;
+        anyhow::ensure!(
+            function.functionType() == kind,
+            "{entry} is an entry point of another stage"
+        );
+        Ok(function)
+    }
+}
+
+enum Resource<'a> {
+    Texture(Texture),
+    Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>),
+    Bytes(&'a [f32]),
+    Buffer(Buffer),
+}
+
+/// Translates WGSL to Metal's language and compiles it.
+fn compile(device: &ProtocolObject<dyn MTLDevice>, shader: &EffectShader) -> Result<Module> {
+    let source = shader.half_source.unwrap_or(shader.source);
+    let (source, names) = translate(source)?;
+    let library = device
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), None)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(Module {
+        library,
+        entry_points: names,
+    })
+}
+
+fn translate(source: &str) -> Result<(String, HashMap<String, String>)> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SHADER_FLOAT16,
+    )
+    .validate(&module)
+    .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let resources = msl::EntryPointResources {
+        resources: module
+            .global_variables
+            .iter()
+            .filter_map(|(_, variable)| Some((variable.binding?, variable.ty)))
+            .map(|(binding, ty)| {
+                let slot = binding.binding as msl::Slot;
+                let mut target = msl::BindTarget::default();
+                match module.types[ty].inner {
+                    naga::TypeInner::Image { .. } => target.texture = Some(slot),
+                    naga::TypeInner::Sampler { .. } => {
+                        target.sampler = Some(msl::BindSamplerTarget::Resource(slot))
+                    }
+                    _ => target.buffer = Some(slot),
+                }
+                (binding, target)
+            })
+            .collect(),
+        immediates_buffer: None,
+        // Nothing passes the sizes, so a shader that asks for them has to fail here instead of reading garbage.
+        sizes_buffer: None,
+    };
+    let options = msl::Options {
+        lang_version: (3, 0),
+        per_entry_point_map: module
+            .entry_points
+            .iter()
+            .map(|entry| (entry.name.clone(), resources.clone()))
+            .collect(),
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        force_loop_bounding: false,
+        emit_int_div_checks: false,
+        ..Default::default()
+    };
+    let (source, translation) =
+        msl::write_string(&module, &info, &options, &msl::PipelineOptions::default())?;
+    let names = module
+        .entry_points
+        .iter()
+        .zip(translation.entry_point_names)
+        .map(|(entry, name)| {
+            Ok((
+                entry.name.clone(),
+                name.map_err(|error| anyhow::anyhow!("{error}"))?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok((source, names))
+}
+
+fn copy_stale_areas(
+    command_buffer: &CommandBuffer,
+    frame: &ProtocolObject<dyn MTLTexture>,
+    snapshot: &Texture,
+    runs: &mut [Run<'_>],
+) -> Result<()> {
+    let needs_copy = |run: &Run<'_>| {
+        run.stale.is_some()
+            && run.job.effect.steps[run.next..]
+                .iter()
+                .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
+                .any(EffectStep::reads_frame)
+    };
+    if !runs.iter().any(needs_copy) {
+        return Ok(());
+    }
+    let encoder = command_buffer
+        .blitCommandEncoder()
+        .context("creating blit command encoder")?;
+    for run in runs.iter_mut().filter(|run| needs_copy(run)) {
+        let Some(area) = run.stale.take() else {
+            continue;
+        };
+        let Some([x, y, width, height]) =
+            effect_scissor(area, None, frame.width() as u32, frame.height() as u32)
+        else {
+            continue;
+        };
+        let origin = MTLOrigin {
+            x: x as usize,
+            y: y as usize,
+            z: 0,
+        };
+        // SAFETY: The area lies within both textures, which have the same size and format.
+        unsafe {
+            encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                frame,
+                0,
+                0,
+                origin,
+                MTLSize {
+                    width: width as usize,
+                    height: height as usize,
+                    depth: 1,
+                },
+                snapshot,
+                0,
+                0,
+                origin,
+            );
+        }
+    }
+    encoder.endEncoding();
+    Ok(())
+}
+
+fn validate_texture(texture: &EffectTexture) -> Result<()> {
+    let [width, height] = texture.size;
+    anyhow::ensure!(
+        (1..=MAX_SIZE).contains(&width) && (1..=MAX_SIZE).contains(&height),
+        "invalid effect texture size {width}x{height}"
+    );
+    let max_mips = u32::BITS - width.max(height).leading_zeros();
+    anyhow::ensure!(
+        (1..=max_mips).contains(&texture.mip_levels),
+        "a {width}x{height} texture can't have {} mip levels",
+        texture.mip_levels
+    );
+    Ok(())
+}
+
+/// Rejects what Metal would abort the process for, such as a missing mip level.
+fn validate(textures: &[EffectTexture], steps: &[EffectStep]) -> Result<()> {
+    for texture in textures {
+        validate_texture(texture)?;
+    }
+    let level = |index: usize, mip: u32| {
+        let texture = textures.get(index).context("no such effect texture")?;
+        anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
+        anyhow::Ok(())
+    };
+    for step in steps {
+        let bindings = step.bindings();
+        anyhow::ensure!(bindings.len() <= MAX_BINDINGS, "too many bindings");
+        for binding in bindings {
+            match binding {
+                EffectBinding::Texture(index) => level(*index, 0)?,
+                EffectBinding::TextureMip(index, mip) => level(*index, *mip)?,
+                EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
+                    anyhow::ensure!(!values.is_empty(), "an empty buffer can't be bound")
+                }
+                EffectBinding::Frame
+                | EffectBinding::Image(_)
+                | EffectBinding::LinearSampler
+                | EffectBinding::Target => {}
+            }
+        }
+        if let EffectTarget::Texture { index, mip } = step.target() {
+            level(index, mip)?;
+        }
+        match step {
+            EffectStep::Compute {
+                target, workgroups, ..
+            } => {
+                anyhow::ensure!(
+                    *target != EffectTarget::Frame,
+                    "a compute step can't write the frame"
+                );
+                anyhow::ensure!(!workgroups.contains(&0), "a compute step needs workgroups");
+            }
+            EffectStep::Draw {
+                target,
+                area,
+                vertices,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *target != EffectTarget::Frame || area.is_some(),
+                    "a draw to the frame needs an area"
+                );
+                anyhow::ensure!(!vertices.is_empty(), "a draw needs vertices");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn effect_render_encoder(
+    command_buffer: &CommandBuffer,
+    target: &ProtocolObject<dyn MTLTexture>,
+    mip: u32,
+    clear: bool,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    let descriptor = MTLRenderPassDescriptor::new();
+    // SAFETY: Index zero is within the color attachment array.
+    let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    attachment.setTexture(Some(target));
+    attachment.setLevel(mip as usize);
+    attachment.setStoreAction(MTLStoreAction::Store);
+    attachment.setLoadAction(if clear {
+        MTLLoadAction::Clear
+    } else {
+        MTLLoadAction::Load
+    });
+    attachment.setClearColor(MTLClearColor {
+        red: 0.,
+        green: 0.,
+        blue: 0.,
+        alpha: 0.,
+    });
+    command_buffer
+        .renderCommandEncoderWithDescriptor(&descriptor)
+        .context("creating effect render encoder")
+}
+
+fn mip_view(texture: &Texture, mip: u32) -> Result<Texture> {
+    if texture.mipmapLevelCount() == 1 && mip == 0 {
+        return Ok(texture.clone());
+    }
+    // SAFETY: The view keeps the texture's format and type, and Metal checks the level.
+    unsafe {
+        texture.newTextureViewWithPixelFormat_textureType_levels_slices(
+            texture.pixelFormat(),
+            texture.textureType(),
+            NSRange::new(mip as usize, 1),
+            NSRange::new(0, 1),
+        )
+    }
+    .context("creating a view of a mip level")
+}
+
+fn pixel_format(format: EffectFormat) -> MTLPixelFormat {
+    match format {
+        EffectFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
+        EffectFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
+        EffectFormat::R32Float => MTLPixelFormat::R32Float,
+        EffectFormat::R8Unorm => MTLPixelFormat::R8Unorm,
+    }
+}
+
+fn new_effect_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    description: &EffectTexture,
+) -> Result<Texture> {
+    let usage = MTLTextureUsage::ShaderRead
+        | MTLTextureUsage::ShaderWrite
+        | MTLTextureUsage::RenderTarget
+        | MTLTextureUsage::PixelFormatView;
+    new_texture(
+        device,
+        description.size.map(|side| side as usize),
+        description.mip_levels as usize,
+        pixel_format(description.format),
+        usage,
+        MTLStorageMode::Private,
+    )
+}
+
+fn new_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    [width, height]: [usize; 2],
+    mip_levels: usize,
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+    storage: MTLStorageMode,
+) -> Result<Texture> {
+    let limit = MAX_SIZE as usize;
+    anyhow::ensure!(
+        (1..=limit).contains(&width) && (1..=limit).contains(&height) && mip_levels > 0,
+        "invalid effect texture size {width}x{height}"
+    );
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: The dimensions are positive and within the device's limits.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+        descriptor.setMipmapLevelCount(mip_levels);
+    }
+    descriptor.setPixelFormat(format);
+    descriptor.setUsage(usage);
+    descriptor.setStorageMode(storage);
+    device
+        .newTextureWithDescriptor(&descriptor)
+        .context("allocating effect texture")
+}

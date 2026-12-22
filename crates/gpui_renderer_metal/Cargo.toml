@@ -31,6 +31,8 @@ dispatch2 = { workspace = true, features = ["block2"] }
 etagere.workspace = true
 gpui.workspace = true
 log.workspace = true
+# Translates the WGSL of backdrop effects. The same version as wgpu uses.
+naga = { version = "31.0.1", features = ["wgsl-in", "msl-out"] }
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
@@ -47,6 +49,8 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
     "MTLDepthStencil",
     "MTLDevice",
     "MTLDrawable",

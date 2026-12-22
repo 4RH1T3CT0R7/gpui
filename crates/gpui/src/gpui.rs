@@ -40,6 +40,7 @@ mod assets;
 mod atlas;
 mod color;
 mod easing;
+mod effect;
 mod element;
 mod elements;
 mod executor;
@@ -225,6 +226,17 @@ pub struct GroupStyle {
     pub style: Box<StyleRefinement>,
 }
 
+#[cfg(any(
+    test,
+    feature = "test-support",
+    feature = "bench-support",
+    feature = "headless-renderer"
+))]
+pub use effect::test_effects;
+pub use effect::{
+    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
+    EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
+};
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
     FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,

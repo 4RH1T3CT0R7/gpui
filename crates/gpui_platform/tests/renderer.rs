@@ -867,3 +867,145 @@ fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) 
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
     );
 }
+
+/// Backdrop effects, which the Direct3D renderer doesn't draw yet.
+#[cfg(not(target_os = "windows"))]
+mod backdrop_effects {
+    use super::*;
+    use gpui::{BackdropEffect, PaintCustom, test_effects};
+    use std::rc::Rc;
+
+    const SIZE: [u32; 2] = [64, 64];
+    const CYAN: [u8; 4] = [0, 255, 255, 255];
+
+    fn whole_frame() -> ContentMask<ScaledPixels> {
+        clip(0., 0., 64., 64.)
+    }
+
+    fn clip(x: f32, y: f32, width: f32, height: f32) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: solid_quad(x, y, width, height, gpui::black()).bounds,
+        }
+    }
+
+    fn paint(scene: &mut Scene, effect: BackdropEffect, clip: ContentMask<ScaledPixels>) {
+        scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+    }
+
+    fn render(scene: &mut Scene) -> Result<BgraImage> {
+        scene.finish();
+        headless_renderer()?.render_scene_to_image(scene, device_size(64, 64))
+    }
+
+    /// Red below the effect, opaque green above it.
+    fn order_scene(scene: &mut Scene) {
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            scene,
+            test_effects::inversion([8., 8., 48., 48.], SIZE),
+            whole_frame(),
+        );
+        scene.insert_primitive(solid_quad(24., 24., 16., 16., gpui::rgb(0x00ff00).into()));
+    }
+
+    #[test]
+    fn an_effect_sees_what_was_painted_before_it_and_nothing_after() -> Result<()> {
+        let mut scene = Scene::default();
+        order_scene(&mut scene);
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 2, 2, RED);
+        assert_pixel(&image, 12, 12, CYAN);
+        assert_pixel(&image, 32, 32, GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_keeps_its_place_inside_a_layer() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        order_scene(&mut scene);
+        scene.pop_layer();
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 12, 12, CYAN);
+        assert_pixel(&image, 32, 32, GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_effects_see_each_other() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        for area in [[0., 0., 40., 40.], [20., 20., 40., 40.]] {
+            paint(
+                &mut scene,
+                test_effects::inversion(area, SIZE),
+                whole_frame(),
+            );
+        }
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 10, 10, CYAN);
+        assert_pixel(&image, 30, 30, RED);
+        assert_pixel(&image, 50, 50, CYAN);
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_draws_only_inside_its_clip() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            &mut scene,
+            test_effects::inversion([8., 8., 48., 48.], SIZE),
+            clip(0., 0., 32., 64.),
+        );
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 31, 32, CYAN);
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 7, 32, RED);
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_runs_compute_steps_and_keeps_images() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            &mut scene,
+            test_effects::channel_rotation([0., 0., 32., 64.], SIZE),
+            whole_frame(),
+        );
+        let image = test_effects::green_image();
+        paint(
+            &mut scene,
+            test_effects::image_over(image, [32., 0., 32., 64.], SIZE),
+            whole_frame(),
+        );
+        scene.finish();
+        let mut renderer = headless_renderer()?;
+        for _ in 0..2 {
+            let rendered = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            assert_pixel(&rendered, 16, 32, BLUE);
+            assert_pixel(&rendered, 48, 32, GREEN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_scene_without_effects_is_unchanged_by_earlier_effects() -> Result<()> {
+        let mut plain = Scene::default();
+        plain.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        plain.insert_primitive(solid_quad(24., 24., 16., 16., gpui::rgb(0x00ff00).into()));
+        plain.finish();
+        let mut with_effect = Scene::default();
+        order_scene(&mut with_effect);
+        with_effect.finish();
+
+        let mut renderer = headless_renderer()?;
+        let before = renderer.render_scene_to_image(&plain, device_size(64, 64))?;
+        renderer.render_scene_to_image(&with_effect, device_size(64, 64))?;
+        let after = renderer.render_scene_to_image(&plain, device_size(64, 64))?;
+        assert_eq!(before, after);
+        assert_pixel(&after, 12, 12, RED);
+        Ok(())
+    }
+}

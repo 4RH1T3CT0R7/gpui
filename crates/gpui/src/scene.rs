@@ -17,8 +17,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, Hsla, Path,
+    PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels, TimedTransformation,
+    TransformationMatrix, path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -87,9 +88,10 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a native view or a backdrop effect was painted in the layer,
+    /// which then can't be drawn as one: what was painted after it has to stay
+    /// above it.
+    has_barrier: bool,
 }
 
 const SCENE_BUFFER_SHRINK_DIVISOR: usize = 4;
@@ -487,7 +489,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            has_barrier: false,
         });
         if self.composite.recording {
             self.composite.push_group();
@@ -562,8 +564,8 @@ impl Scene {
             self.culled_layers = self.culled_layers.saturating_add(1);
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(runs.flat_map(|range| &layer_primitives[range]));
+        if layer.has_barrier {
+            self.insert_layer_around_barriers(runs.flat_map(|range| &layer_primitives[range]));
             return;
         }
         let order =
@@ -576,19 +578,20 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or a backdrop effect was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views<'a>(
+    /// view erases what is drawn before it, and a backdrop effect reads it, so
+    /// the layer is inserted in parts: what was painted before each of them,
+    /// the view or effect, and what was painted after.
+    fn insert_layer_around_barriers<'a>(
         &mut self,
         primitives: impl Iterator<Item = &'a Primitive>,
     ) {
         let mut part = Vec::new();
         for primitive in primitives {
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.is_barrier() {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -667,7 +670,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_barrier |= primitive.is_barrier();
             self.layer_primitives.push(primitive.into_owned());
             layer.primitives.end = self.layer_primitives.len();
         } else {
@@ -711,7 +714,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_barrier |= primitive.is_barrier();
             self.layer_primitives.push(primitive);
             layer.primitives.end = self.layer_primitives.len();
         } else {
@@ -1122,6 +1125,11 @@ impl Scene {
             .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
     }
 
+    /// Whether any backdrop effect is in the scene.
+    pub fn has_effects(&self) -> bool {
+        self.customs.iter().any(|custom| custom.effect().is_some())
+    }
+
     #[cfg_attr(
         all(
             any(target_os = "linux", target_os = "freebsd"),
@@ -1352,7 +1360,7 @@ impl PrimitiveKind {
 }
 
 /// Precomputed summary for a non-nested layer whose body holds only non-empty,
-/// non-native-view primitives, enabling single-pass replay without re-scanning bounds.
+/// non-barrier primitives, enabling single-pass replay without re-scanning bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatLayerHeader {
     bounds: Bounds<ScaledPixels>,
@@ -1412,7 +1420,7 @@ impl OpenLayer {
             return;
         }
         let kind = primitive.kind();
-        if kind == PrimitiveKind::NativeView {
+        if primitive.is_barrier() {
             self.flat = false;
             return;
         }
@@ -1460,6 +1468,15 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// Whether the primitive depends on exactly what was painted before it.
+    fn is_barrier(&self) -> bool {
+        match self {
+            Primitive::NativeView(_) => true,
+            Primitive::Custom(custom) => custom.effect().is_some(),
+            _ => false,
+        }
+    }
+
     fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
@@ -2117,6 +2134,24 @@ pub struct PaintCustom {
 
 #[allow(missing_docs)]
 impl PaintCustom {
+    /// The primitive that runs `effect`, drawing inside `clip`.
+    pub fn backdrop_effect(effect: Rc<BackdropEffect>, clip: ContentMask<ScaledPixels>) -> Self {
+        let bounds = effect.bounds;
+        Self {
+            order: 0,
+            bounds,
+            // What the effect may read, so that nothing under it is culled.
+            content_mask: ContentMask { bounds },
+            reads_target: true,
+            data: Rc::new(PlacedEffect { effect, clip }),
+        }
+    }
+
+    /// The backdrop effect that this primitive stands for, if it is one.
+    pub fn effect(&self) -> Option<&PlacedEffect> {
+        self.data.downcast_ref()
+    }
+
     pub fn scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
         let clip = self.bounds.intersect(&self.content_mask.bounds);
         let x = clip.origin.x.0.round() as u32;
@@ -3820,5 +3855,58 @@ mod tests {
         scene.finish();
         scene.clear();
         assert_eq!(scene.sort_scratch.keys.capacity(), 0);
+    }
+
+    fn effect_primitive(x: f32) -> PaintCustom {
+        PaintCustom::backdrop_effect(
+            std::rc::Rc::new(crate::test_effects::inversion(
+                [x, 0., 10., 10.],
+                [100, 100],
+            )),
+            ContentMask { bounds: square(x) },
+        )
+    }
+
+    fn quad_at(x: f32) -> Quad {
+        Quad {
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            background: crate::black().into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_layer_with_an_effect_keeps_the_painting_order() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad_at(0.));
+        scene.insert_primitive(effect_primitive(0.));
+        scene.insert_primitive(quad_at(0.));
+        scene.pop_layer();
+        scene.finish();
+
+        let orders: Vec<_> = scene.quads.iter().map(|quad| quad.order).collect();
+        let effect = scene.customs[0].order;
+        assert!(
+            orders[0] <= effect && effect < orders[1],
+            "{orders:?} {effect}"
+        );
+    }
+
+    #[test]
+    fn a_replayed_layer_with_an_effect_is_not_flattened() {
+        let primitives = [
+            Primitive::from(quad_at(0.)),
+            Primitive::from(effect_primitive(0.)),
+        ];
+        let mut layer = OpenLayer::new(0);
+        let mut operations: Vec<PaintOperation<()>> = vec![PaintOperation::StartLayer];
+        for primitive in &primitives {
+            layer.record_primitive(primitive, primitive.clipped_bounds());
+            operations.push(PaintOperation::Primitive(primitive.clone()));
+        }
+        layer.finish(&mut operations);
+        assert!(matches!(operations[0], PaintOperation::StartLayer));
     }
 }

@@ -338,10 +338,12 @@ impl PathScratch {
 }
 
 mod custom;
+mod effect;
 mod group_targets;
 use group_targets::GroupTargetPool;
 struct WgpuRendererCore {
     custom: custom::Cache,
+    effects: effect::Effects,
     resources: WgpuResources,
     atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
@@ -655,7 +657,7 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: surface_usage(&surface_caps),
             format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1450,9 +1452,14 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        if let Err(error) = core.render_frame(
+            scene,
+            &frame.texture,
+            &frame_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+            None,
+        ) {
             log::error!("{error:#}");
             return false;
         }
@@ -1573,6 +1580,7 @@ impl WgpuRendererCore {
 
         Self {
             custom: Default::default(),
+            effects: effect::Effects::new(&context.adapter, &device),
             resources: WgpuResources {
                 device,
                 queue,
@@ -1658,17 +1666,19 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
+        target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
-        self.render_frame_damaged(scene, target_view, size, clear_color, None, queries)
+        self.render_frame_damaged(scene, target, target_view, size, clear_color, None, queries)
     }
 
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
+        target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -1701,16 +1711,26 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame_damaged(scene, target_view, size, clear_color, damage, queries)
-            .inspect_err(|_| {
-                // Queue writes are staged before encoding; flush them even if the frame fails.
-                self.resources.queue.submit(std::iter::empty());
-            })
+        self.record_frame_damaged(
+            scene,
+            target,
+            target_view,
+            size,
+            clear_color,
+            damage,
+            queries,
+        )
+        .inspect_err(|_| {
+            // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.resources.queue.submit(std::iter::empty());
+            self.effects.discard_images();
+        })
     }
 
     fn record_frame_damaged(
         &mut self,
         scene: &Scene,
+        frame_texture: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -1725,6 +1745,7 @@ impl WgpuRendererCore {
         )?;
         let recorded = self.record_prepared_frame_damaged(
             scene,
+            frame_texture,
             frame_view,
             size,
             clear_color,
@@ -1747,6 +1768,7 @@ impl WgpuRendererCore {
     fn record_prepared_frame_damaged(
         &mut self,
         scene: &Scene,
+        frame_texture: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -1787,11 +1809,12 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size, depth_format);
-        let depth_view = &self
+        let depth_view = self
             .depth_texture
             .as_ref()
             .context("depth texture missing")?
-            .view;
+            .view
+            .clone();
         // Quads are written first, so their instance indices are their
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
@@ -1803,6 +1826,24 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+
+        // Each backdrop effect reads the frame, so it splits the frame into another render pass, and the whole
+        // frame has to be drawn.
+        let effects_on = scene.has_effects() && self.effects.usable(frame_texture);
+        self.effects.begin_frame(effects_on);
+        let damage = damage.filter(|_| !effects_on);
+        // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
+        // above it. These are the ends of those ranges, one for each effect.
+        let mut effect_quads = scene
+            .customs
+            .iter()
+            .filter(|custom| effects_on && custom.effect().is_some())
+            .map(|custom| {
+                scene
+                    .quads
+                    .partition_point(|quad| quad.order <= custom.order)
+            });
+        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
 
         let scissor = damage
             .and_then(|rect| clamp_wgpu_scissor(rect, size))
@@ -1817,33 +1858,13 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
-                    .as_deref_mut()
-                    .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: color_load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if let Some(queries) = queries.as_deref_mut() {
-                queries.pass_began(&mut pass);
-            }
+            let mut pass = begin_scene_pass(
+                &mut encoder,
+                frame_view,
+                &depth_view,
+                color_load,
+                &mut queries,
+            );
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
                 let pipeline = if clear_color.a >= 1.0 {
@@ -1855,41 +1876,13 @@ impl WgpuRendererCore {
                 pass.draw(0..4, 0..1);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-
-            let quad_count = scene.quads.len();
-            if quad_count > 0 {
-                let mut bound_opaque = false;
-                let mut emit_opaque_run = |run: Range<usize>| {
-                    if !bound_opaque {
-                        pass.set_pipeline(&self.resources().pipelines.opaque_quads);
-                        pass.set_bind_group(1, instance_bindings.quads.bind_group.as_ref(), &[]);
-                        bound_opaque = true;
-                    }
-                    let range = instance_range(run);
-                    pass.draw(
-                        0..4,
-                        instance_bindings.quads.first_instance + range.start
-                            ..instance_bindings.quads.first_instance + range.end,
-                    );
-                };
-                if let Some(rect) = damage_rect {
-                    let mut run_start: Option<usize> = None;
-                    for instance_id in 0..quad_count {
-                        // `vs_opaque_quad` indexes quads in reverse order for front-to-back early-Z.
-                        let quad = &scene.quads[quad_count - 1 - instance_id];
-                        if rect.intersects_clipped(quad.bounds, &quad.content_mask) {
-                            run_start.get_or_insert(instance_id);
-                        } else if let Some(start) = run_start.take() {
-                            emit_opaque_run(start..instance_id);
-                        }
-                    }
-                    if let Some(start) = run_start {
-                        emit_opaque_run(start..quad_count);
-                    }
-                } else {
-                    emit_opaque_run(0..quad_count);
-                }
-            }
+            self.draw_opaque_quads(
+                &scene.quads,
+                0..painted,
+                damage_rect,
+                &instance_bindings,
+                &mut pass,
+            );
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -2057,13 +2050,52 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::Customs(range) => {
-                        custom::draw(
-                            &scene.customs[range],
-                            &mut pass,
-                            size,
-                            minimum_depth,
-                            scissor,
-                        );
+                        let is_effect =
+                            |custom: &gpui::PaintCustom| effects_on && custom.effect().is_some();
+                        for run in scene.customs[range]
+                            .chunk_by(|a, b| a.order == b.order && is_effect(a) == is_effect(b))
+                        {
+                            if !run.first().is_some_and(is_effect) {
+                                custom::draw(run, &mut pass, size, minimum_depth, scissor);
+                                continue;
+                            }
+                            end_scene_pass(pass, &mut queries);
+                            let start = painted;
+                            let mut effects = Vec::with_capacity(run.len());
+                            for custom in run {
+                                effects.extend(custom.effect());
+                                painted = effect_quads.next().unwrap_or(scene.quads.len());
+                            }
+                            let frame = effect::Frame {
+                                texture: frame_texture,
+                                view: frame_view,
+                                view_format: self.target_format,
+                            };
+                            for group in effect::groups(&effects) {
+                                self.effects.run(
+                                    &self.resources.device,
+                                    &self.resources.queue,
+                                    &mut encoder,
+                                    &frame,
+                                    &group,
+                                )?;
+                            }
+                            pass = begin_scene_pass(
+                                &mut encoder,
+                                frame_view,
+                                &depth_view,
+                                wgpu::LoadOp::Load,
+                                &mut queries,
+                            );
+                            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                            self.draw_opaque_quads(
+                                &scene.quads,
+                                start..painted,
+                                None,
+                                &instance_bindings,
+                                &mut pass,
+                            );
+                        }
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                         if let Some((x, y, w, h)) = scissor {
                             pass.set_scissor_rect(x, y, w, h);
@@ -2077,15 +2109,60 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
-                queries.pass_ending(&mut pass);
-            }
+            end_scene_pass(pass, &mut queries);
         }
 
         Ok(self
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish())))
+    }
+
+    /// Draws the opaque ones of `quads[range]`, front to back.
+    fn draw_opaque_quads(
+        &self,
+        quads: &[gpui::Quad],
+        range: Range<usize>,
+        damage: Option<DamageRect>,
+        instance_bindings: &InstanceBindings,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let quad_count = quads.len();
+        // `vs_opaque_quad` indexes quads in reverse order for front-to-back early-Z.
+        let instances = quad_count - range.end..quad_count - range.start;
+        let mut bound = false;
+        let mut emit_run = |run: Range<usize>| {
+            if !bound {
+                pass.set_pipeline(&self.resources().pipelines.opaque_quads);
+                pass.set_bind_group(1, instance_bindings.quads.bind_group.as_ref(), &[]);
+                bound = true;
+            }
+            let range = instance_range(run);
+            pass.draw(
+                0..4,
+                instance_bindings.quads.first_instance + range.start
+                    ..instance_bindings.quads.first_instance + range.end,
+            );
+        };
+        let Some(rect) = damage else {
+            emit_run(instances);
+            return;
+        };
+        let mut run_start: Option<usize> = None;
+        for instance_id in instances.clone() {
+            let quad = &quads[quad_count - 1 - instance_id];
+            if rect.intersects_clipped(quad.bounds, &quad.content_mask) {
+                run_start.get_or_insert(instance_id);
+            } else if let Some(start) = run_start.take() {
+                emit_run(start..instance_id);
+            }
+        }
+        if let Some(start) = run_start {
+            emit_run(start..instances.end);
+        }
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, format: wgpu::TextureFormat) {
@@ -2724,6 +2801,7 @@ impl WgpuRendererCore {
         self.depth_texture = None;
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
+        self.effects.release_temporaries();
     }
 }
 
@@ -2782,6 +2860,11 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        if let Some(shared) = &self.context
+            && let Some(context) = shared.borrow().as_ref()
+        {
+            self.surface_config.usage = surface_usage(&surface.get_capabilities(&context.adapter));
+        }
         if let Some(mode) = config.preferred_present_mode {
             self.surface_config.present_mode = mode;
         }
@@ -3272,12 +3355,11 @@ impl WgpuHeadlessRenderer {
         }
         self.ensure_render_target(size)?;
         let effective_damage = if had_target { damage } else { None };
-        let view = self
+        let target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let (texture, view) = (target.texture.clone(), target.view.clone());
         #[cfg(feature = "bench-support")]
         let recorded_frame = self.gpu_frame_profiler.is_some() && time_on_gpu;
         #[cfg(feature = "bench-support")]
@@ -3296,6 +3378,7 @@ impl WgpuHeadlessRenderer {
         };
         let result = self.core.render_frame_damaged(
             scene,
+            &texture,
             &view,
             size,
             wgpu::Color::BLACK,
@@ -3456,6 +3539,53 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
+/// Starts a render pass of the scene, with a cleared depth buffer.
+fn begin_scene_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    frame_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+) -> wgpu::RenderPass<'a> {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("main_pass"),
+        timestamp_writes: queries
+            .as_deref_mut()
+            .and_then(|queries| queries.timestamp_writes()),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: frame_view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    if let Some(queries) = queries.as_deref_mut() {
+        queries.pass_began(&mut pass);
+    }
+    pass
+}
+
+fn end_scene_pass(
+    mut pass: wgpu::RenderPass<'_>,
+    queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+) {
+    if let Some(queries) = queries.as_deref_mut() {
+        queries.pass_ending(&mut pass);
+    }
+}
+
 /// GPU queries a benchmark records around each render pass of a frame.
 trait FrameQueries {
     /// Called before each render pass begins, for the pass's timestamp writes.
@@ -3466,6 +3596,11 @@ trait FrameQueries {
 
     /// Called right before each of the frame's render passes ends.
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
+}
+
+/// Backdrop effects copy the frame, which not every surface allows.
+fn surface_usage(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
+    wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & wgpu::TextureUsages::COPY_SRC)
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {

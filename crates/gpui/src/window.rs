@@ -10,22 +10,22 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     AbsoluteLength, Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
-    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
-    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, OperatingSystem, PaintedPath, Path,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render,
-    RenderGlyphParams, RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
-    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropEffect, Background,
+    BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners,
+    CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId,
+    EventEmitter, FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId,
+    GpuSpecs, HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
+    KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
+    OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -5309,6 +5309,28 @@ impl Window {
         let result = f(self);
         self.rendered_frame.pop_layer();
         result
+    }
+
+    /// Paint an effect that reads what was painted below it. See [`BackdropEffect`].
+    ///
+    /// The current content mask limits where the effect draws, not what it reads. The current element opacity isn't
+    /// applied: read it with [`Self::effect_opacity`] and build it into the effect.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_effect(&mut self, effect: Rc<BackdropEffect>) {
+        self.invalidator.debug_assert_paint();
+        let clip = self.snapped_content_mask();
+        let bounds = effect.bounds;
+        if bounds.intersect(&clip.bounds).is_empty() {
+            return;
+        }
+        self.rendered_frame
+            .insert_primitive(PaintCustom::backdrop_effect(effect, clip));
+    }
+
+    /// The opacity to give an effect painted with [`Self::paint_backdrop_effect`].
+    pub fn effect_opacity(&self) -> f32 {
+        self.element_opacity()
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
@@ -13545,6 +13567,54 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn cached_view_replay_keeps_backdrop_effects(cx: &mut TestAppContext) {
+        struct Glass {
+            renders: usize,
+        }
+
+        impl Render for Glass {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                crate::canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        window.paint_backdrop_effect(std::rc::Rc::new(
+                            crate::test_effects::inversion([0., 0., 20., 20.], [100, 100]),
+                        ));
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        struct Root(Entity<Glass>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let glass = cx.new(|_| Glass { renders: 0 });
+        let window = cx.add_window(|_, _| Root(glass.clone()));
+        for _ in 0..2 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let customs = &window.rendered_frame.scene.customs;
+                assert_eq!(customs.len(), 1);
+                assert!(customs[0].effect().is_some() && customs[0].reads_target);
+            })
+            .unwrap();
+        }
+        assert_eq!(glass.read_with(cx, |glass, _| glass.renders), 1);
     }
 
     #[gpui::test]

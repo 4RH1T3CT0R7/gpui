@@ -147,6 +147,7 @@ impl InstanceBufferPool {
 }
 
 mod custom;
+mod effect;
 mod group_targets;
 pub use custom::BackdropBlur;
 use group_targets::GroupTargetPool;
@@ -162,6 +163,7 @@ pub struct MetalRenderer {
     pub observer: Option<FrameObserver>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     custom: custom::Cache,
+    effects: effect::Effects,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
@@ -442,6 +444,7 @@ impl MetalRenderer {
             device,
             layer,
             custom: Default::default(),
+            effects: Default::default(),
             presents_with_transaction: false,
             is_apple_gpu,
             is_unified_memory,
@@ -735,6 +738,7 @@ impl MetalRenderer {
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.begin_blur_frame();
+        self.effects.begin_frame();
         let offscreen = self.offscreen.take();
         let has_offscreen = offscreen.is_some();
         let command_buffer = offscreen
@@ -1195,20 +1199,34 @@ impl MetalRenderer {
                         &command_encoder,
                     ),
                 PrimitiveBatch::Customs(range) => {
-                    for run in scene.customs[range]
-                        .chunk_by(|a, b| a.reads_target == b.reads_target && a.order == b.order)
-                    {
+                    for run in scene.customs[range].chunk_by(|a, b| {
+                        a.reads_target == b.reads_target
+                            && a.order == b.order
+                            && a.effect().is_some() == b.effect().is_some()
+                    }) {
                         let mut blurred = Vec::new();
                         if run[0].reads_target {
                             command_encoder.endEncoding();
                             let start = painted;
+                            let mut effects = Vec::new();
                             for custom in run {
-                                blurred.push(self.encode_backdrop(
-                                    custom,
+                                match custom.effect() {
+                                    Some(placed) => effects.push(effect::Job::placed(placed)),
+                                    None => blurred.push(self.encode_backdrop(
+                                        custom,
+                                        command_buffer,
+                                        texture,
+                                    )?),
+                                }
+                                painted = backdrops.next().unwrap_or(scene.quads.len());
+                            }
+                            if !effects.is_empty() {
+                                self.effects.run(
+                                    &self.device,
                                     command_buffer,
                                     texture,
-                                )?);
-                                painted = backdrops.next().unwrap_or(scene.quads.len());
+                                    &effects,
+                                )?;
                             }
                             command_encoder = new_command_encoder_for_texture(
                                 command_buffer,

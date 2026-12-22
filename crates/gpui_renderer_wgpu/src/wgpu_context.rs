@@ -470,6 +470,8 @@ impl WgpuContext {
             required_features |= adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
         }
+        // Backdrop effects ship shaders in 16-bit floats for GPUs that have them.
+        required_features |= adapter.features() & wgpu::Features::SHADER_F16;
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
         } else {
