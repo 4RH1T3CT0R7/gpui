@@ -2568,7 +2568,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod input;
 
     use super::{
@@ -3156,7 +3156,7 @@ mod tests {
         )?
     }
 
-    fn private_desktop() -> anyhow::Result<impl Drop> {
+    pub(crate) fn private_desktop() -> anyhow::Result<impl Drop> {
         use windows::Win32::System::{
             StationsAndDesktops::{CreateDesktopW, GetThreadDesktop, HDESK, SetThreadDesktop},
             Threading::GetCurrentThreadId,
