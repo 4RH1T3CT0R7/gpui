@@ -16,16 +16,16 @@ use crate::{
     FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
     InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
-    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, OperatingSystem, PaintedPath, Path,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render,
+    RenderGlyphParams, RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -1641,6 +1641,20 @@ struct PendingInput {
     key_flags: SmallVec<[PendingKeyFlags; 4]>,
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
+}
+
+/// Whether pressing a key with these modifiers types its `key_char` into the focused input.
+fn types_key_char(modifiers: Modifiers, os: OperatingSystem) -> bool {
+    match os {
+        // These platforms leave `key_char` empty for shortcuts and type with Option.
+        OperatingSystem::Mac | OperatingSystem::Ios => true,
+        // AltGr arrives as Control and Alt, while either one alone makes a shortcut.
+        OperatingSystem::Windows
+        | OperatingSystem::Linux
+        | OperatingSystem::FreeBsd
+        | OperatingSystem::Android
+        | OperatingSystem::Unknown => !modifiers.platform && modifiers.control == modifiers.alt,
+    }
 }
 
 pub(crate) struct ElementStateBox {
@@ -7631,6 +7645,7 @@ impl Window {
                 self,
             );
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
+                && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
                 && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {
                 input_handler.dispatch_input(&input, self, cx);
