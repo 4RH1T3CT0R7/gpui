@@ -304,11 +304,14 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BorderStyle, ContentMask, CustomPass, DrawOrder, HitboxId, MonochromeSprite, NativeViewId,
-    PaddedBool32, PaintCustom, PaintNativeView, PaintSurface, PaintedPath, PathPaint,
-    PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId,
-    SubpixelSprite, Underline, quad_depth, quad_depth_scale,
+    BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CustomPass,
+    DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom,
+    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use scene::{CompositeImage, max_channel_delta};
 pub use shared_uri::SharedUri;
 pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,

@@ -4281,6 +4281,10 @@ impl Window {
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.scene.set_viewport(Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: self.viewport_size.scale(self.scale_factor()),
+        });
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4765,7 +4769,19 @@ impl Window {
         if let Some(mask) = mask {
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
+            let record_group = self.invalidator.is_paint()
+                && self.rendered_frame.records.is_at_root()
+                && self.rendered_frame.scene.composite_recording();
+            if record_group {
+                self.rendered_frame.scene.push_composite_group();
+                self.rendered_frame
+                    .scene
+                    .set_open_layer_clip(self.snapped_content_mask());
+            }
             let result = f(self);
+            if record_group {
+                self.rendered_frame.scene.pop_composite_group();
+            }
             self.content_mask_stack.pop();
             result
         } else {
@@ -4818,7 +4834,17 @@ impl Window {
 
         let previous_opacity = self.element_opacity;
         self.element_opacity = previous_opacity * opacity;
+        let record_group = self.invalidator.is_paint()
+            && self.rendered_frame.records.is_at_root()
+            && self.rendered_frame.scene.composite_recording();
+        if record_group {
+            self.rendered_frame.scene.push_composite_group();
+            self.rendered_frame.scene.set_open_layer_opacity(opacity);
+        }
         let result = f(self);
+        if record_group {
+            self.rendered_frame.scene.pop_composite_group();
+        }
         self.element_opacity = previous_opacity;
         result
     }
@@ -5150,6 +5176,16 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         self.rendered_frame.push_layer();
+        if self.rendered_frame.records.is_at_root()
+            && self.rendered_frame.scene.composite_recording()
+        {
+            self.rendered_frame
+                .scene
+                .set_open_layer_clip(self.snapped_content_mask());
+            self.rendered_frame
+                .scene
+                .replace_open_layer_opacity(self.element_opacity());
+        }
         let result = f(self);
         self.rendered_frame.pop_layer();
         result
@@ -8277,6 +8313,10 @@ impl Window {
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.scene.set_viewport(Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: self.viewport_size.scale(self.scale_factor()),
+        });
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
         self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);
         self.rendered_frame
@@ -11557,6 +11597,44 @@ mod tests {
             assert_eq!(window.content_mask(), original_mask);
             assert_eq!(window.element_opacity(), original_opacity);
         });
+    }
+
+    #[gpui::test]
+    fn recorded_opacity_is_not_squared_by_paint_layer(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| {
+            PaintTestView(Rc::new(|window| {
+                let bounds = Bounds::new(point(px(4.), px(4.)), size(px(16.), px(16.)));
+                window.with_element_opacity(Some(0.5), |window| {
+                    window.paint_layer(|window| {
+                        window.paint_quad(crate::fill(bounds, crate::red()));
+                    });
+                });
+                window.with_element_opacity(Some(0.5), |window| {
+                    window.with_element_opacity(Some(0.5), |window| {
+                        window.paint_quad(crate::fill(bounds, crate::blue()));
+                    });
+                });
+            }))
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                window.rendered_frame.scene.composite_groups().is_empty(),
+                "a normal frame must not record composite groups"
+            );
+
+            window.rendered_frame.scene.set_composite_recording(true);
+            window.draw(cx).clear(cx);
+            let groups = window.rendered_frame.scene.composite_groups();
+            let opacities = groups.iter().map(|group| group.opacity).collect::<Vec<_>>();
+            assert_eq!(opacities, vec![0.5, 0.5, 0.5, 0.25]);
+            let inner_layer = groups
+                .iter()
+                .find(|group| group.parent.is_some() && group.opacity == 0.5)
+                .expect("paint_layer inside opacity 0.5");
+            assert_eq!(inner_layer.opacity, 0.5);
+        })
+        .unwrap();
     }
 
     #[gpui::test]

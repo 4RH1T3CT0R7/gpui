@@ -2,6 +2,12 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod composite;
+
+use composite::CompositeState;
+pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
+#[cfg(any(test, feature = "test-support"))]
+pub use composite::{CompositeImage, max_channel_delta};
 
 use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
@@ -102,6 +108,7 @@ pub struct Scene {
     culled_layers: usize,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
+    composite: CompositeState,
 }
 
 #[expect(missing_docs)]
@@ -125,6 +132,7 @@ impl Scene {
         self.animations.clear();
         self.culled_primitives = 0;
         self.culled_layers = 0;
+        self.composite.reset_frame();
     }
 
     pub fn culled_primitives(&self) -> usize {
@@ -185,10 +193,23 @@ impl Scene {
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
         });
+        if self.composite.recording {
+            self.composite.push_group();
+        }
+    }
+
+    /// Opens a nested clip or opacity group without starting a new scene layer.
+    pub fn push_composite_group(&mut self) {
+        if self.composite.recording {
+            self.composite.push_group();
+        }
     }
 
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
+        if self.composite.recording {
+            self.composite.pop_group();
+        }
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
             while let Some(layer) = self.layers.pop_front() {
@@ -196,6 +217,13 @@ impl Scene {
             }
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
+        }
+    }
+
+    /// Closes the nested clip or opacity group opened by [`Self::push_composite_group`].
+    pub fn pop_composite_group(&mut self) {
+        if self.composite.recording {
+            self.composite.pop_group();
         }
     }
 
@@ -270,6 +298,10 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
+        if self.composite.recording {
+            return self.try_insert_recorded_primitive(primitive);
+        }
+
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             self.record_culled_primitive();
@@ -294,6 +326,54 @@ impl Scene {
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
             let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
+            match layer.primitives.last_mut() {
+                Some(range) if range.end == index => range.end += 1,
+                _ => layer.primitives.push(index..index + 1),
+            }
+        } else {
+            let order = self
+                .primitive_bounds
+                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            self.push_primitive(&primitive, order);
+        }
+        true
+    }
+
+    fn try_insert_recorded_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
+        if !self.recorded_primitive_is_visible(primitive.as_ref()) {
+            self.record_culled_primitive();
+            return false;
+        }
+        let mut primitive = primitive.into_owned();
+        if !self.apply_nested_clip(&mut primitive) {
+            self.record_culled_primitive();
+            return false;
+        }
+        let clipped_bounds = primitive.clipped_bounds();
+        if clipped_bounds.is_empty() {
+            self.record_culled_primitive();
+            return false;
+        }
+        self.record_composite_content(clipped_bounds);
+
+        let kind = primitive.kind();
+        if let Primitive::NativeView(native_view) = &primitive
+            && !self
+                .native_view_paint_order
+                .iter()
+                .any(|(id, _)| *id == native_view.id)
+        {
+            self.native_view_paint_order
+                .push((native_view.id, native_view.hitbox_id));
+        }
+        if let Some(&layer) = self.layer_stack.last() {
+            let layer = &mut self.layers[layer];
+            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.max_kind = layer.max_kind.max(kind);
+            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            let index = self.layer_primitives.len();
+            self.layer_primitives.push(primitive);
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
                 _ => layer.primitives.push(index..index + 1),
@@ -436,6 +516,9 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
         self.cull_occluded();
+        if self.composite.recording {
+            self.finish_composite();
+        }
 
         // Sorting and culling moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -462,7 +545,10 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
-                if occluders.iter().any(|existing| existing.contains(&occluder)) {
+                if occluders
+                    .iter()
+                    .any(|existing| existing.contains(&occluder))
+                {
                     continue;
                 }
                 if occluders.len() == MAX_OCCLUDERS {
@@ -938,6 +1024,21 @@ impl Primitive {
             Primitive::Custom(custom) => &custom.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+        }
+    }
+
+    pub(crate) fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.paint.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Custom(custom) => &mut custom.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::NativeView(native_view) => &mut native_view.content_mask,
         }
     }
 }

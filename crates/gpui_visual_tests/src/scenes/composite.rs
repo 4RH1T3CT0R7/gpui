@@ -20,6 +20,119 @@ use crate::{
     scenes::images,
 };
 
+/// Nested clips, nested opacity and overlapping translucent panels.
+pub(crate) fn nested_clip_opacity() -> SceneSpec {
+    SceneSpec::new(
+        "nested_clip_opacity",
+        "Three columns of nested layers. The first clips a wide translucent bar to the outer \
+         box, then to an inner box offset by 12 px, so only the overlap is painted. The second \
+         nests two 50% opacity panels whose overlap is darker where they cross. The third clips \
+         a translucent panel; the moved frame shifts that panel by 24 px. Nothing may paint \
+         outside a clip, and overlapping panels must keep painter order.",
+        size(px(420.), px(180.)),
+        |palette, _, cx| {
+            let palette = *palette;
+            cx.new(|_| NestedClipOpacity {
+                palette,
+                panel_left: 8.,
+            })
+            .into()
+        },
+    )
+    .with_frames(vec![
+        Frame::new("rest", |_| Ok(())),
+        Frame::new("moved", |frame| {
+            frame.update_view(|view: &mut NestedClipOpacity, _, cx| {
+                view.panel_left = 32.;
+                cx.notify();
+            })
+        }),
+    ])
+}
+
+struct NestedClipOpacity {
+    palette: Palette,
+    panel_left: f32,
+}
+
+impl Render for NestedClipOpacity {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        scene_root(&palette, "nested clip and opacity").child(
+            div()
+                .flex()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(96.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(12.))
+                                .top(px(12.))
+                                .size(px(96.))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-12.))
+                                        .top(px(-12.))
+                                        .w(px(120.))
+                                        .h(px(40.))
+                                        .bg(palette.accent.opacity(0.7)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size(px(96.))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(8.))
+                                .top(px(16.))
+                                .size(px(56.))
+                                .opacity(0.5)
+                                .bg(palette.accent),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(32.))
+                                .top(px(32.))
+                                .size(px(56.))
+                                .opacity(0.5)
+                                .bg(gpui::red()),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(140.))
+                        .h(px(96.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(self.panel_left))
+                                .top(px(20.))
+                                .w(px(72.))
+                                .h(px(48.))
+                                .opacity(0.55)
+                                .bg(palette.accent),
+                        ),
+                ),
+        )
+    }
+}
+
 pub(crate) fn kitchen_sink() -> SceneSpec {
     SceneSpec::new(
         "kitchen_sink",
