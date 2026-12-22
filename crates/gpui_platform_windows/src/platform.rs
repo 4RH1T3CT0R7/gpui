@@ -325,6 +325,20 @@ impl WindowsPlatform {
         worker
     }
 
+    #[cfg(test)]
+    pub(crate) fn vsync_refresh_is_dirty(&self) -> bool {
+        self.inner
+            .vsync_refresh_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_vsync_refresh_dirty(&self) {
+        self.inner
+            .vsync_refresh_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     fn request_cursor_refresh(&self) {
         // WindowFromPoint can send WM_NCHITTEST and re-enter App during input dispatch.
         // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest cursor state.
@@ -425,6 +439,7 @@ impl WindowsPlatform {
         let refresh_dirty = self.inner.vsync_refresh_dirty.clone();
         refresh_dirty.store(false, Ordering::Release);
         let all_windows = self.inner.windows.vsync_windows();
+        let refresh_windows = all_windows.clone();
 
         self.foreground_executor
             .background_executor()
@@ -436,6 +451,12 @@ impl WindowsPlatform {
                     || {
                         if refresh_dirty.swap(false, Ordering::AcqRel) {
                             vsync_provider.refresh_interval();
+                            if let Some(interval) = refresh_windows
+                                .upgrade()
+                                .and_then(|windows| windows.fastest_presentable_refresh_interval())
+                            {
+                                vsync_provider.set_interval(interval);
+                            }
                         }
                         vsync_provider.wait_for_vsync()
                     },
@@ -1155,6 +1176,11 @@ impl WindowsPlatformInner {
         }
     }
 
+    pub(crate) fn mark_vsync_refresh(&self) {
+        self.vsync_refresh_dirty.store(true, Ordering::Release);
+        self.wake_vsync();
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref())
@@ -1289,8 +1315,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
-        self.vsync_refresh_dirty.store(true, Ordering::Release);
-        self.wake_vsync();
+        self.mark_vsync_refresh();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();

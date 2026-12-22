@@ -2639,6 +2639,144 @@ mod tests {
     }
 
     #[test]
+    fn redundant_frame_requests_invalidate_a_window_once() -> anyhow::Result<()> {
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                handle.update(cx, |_, window, _| {
+                    window.refresh();
+                    window.refresh();
+                })?;
+                let mut invalidations = 0;
+                let active = vsync.request_frames_with(
+                    &worker,
+                    None,
+                    FrameRequestSource::LocalSchedule,
+                    |target| {
+                        if target == hwnd {
+                            invalidations += 1;
+                        }
+                        Ok(())
+                    },
+                );
+                anyhow::ensure!(active, "a refreshed window did not keep vsync active");
+                anyhow::ensure!(
+                    invalidations == 1,
+                    "redundant refreshes invalidated {invalidations} times"
+                );
+                paint(hwnd)?;
+                anyhow::ensure!(!request_frames(&vsync, &worker) && !is_invalidated(hwnd));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn two_windows_share_one_vsync_scan_without_duplicate_invalidation() -> anyhow::Result<()> {
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (first, first_hwnd, vsync) =
+                    open_idle_vsync_window(cx, &platform, &worker).await?;
+                let (_second, second_hwnd, _) =
+                    open_idle_vsync_window(cx, &platform, &worker).await?;
+                first.update(cx, |_, window, _| window.refresh())?;
+                platform
+                    .window_for_test(second_hwnd)
+                    .unwrap()
+                    .request_vsync_frame();
+                platform
+                    .window_for_test(second_hwnd)
+                    .unwrap()
+                    .request_vsync_frame();
+
+                let mut seen = Vec::new();
+                vsync.request_frames_with(
+                    &worker,
+                    None,
+                    FrameRequestSource::NativeCallback,
+                    |target| {
+                        seen.push(target);
+                        Ok(())
+                    },
+                );
+                anyhow::ensure!(
+                    seen.len() == 2 && seen.contains(&first_hwnd) && seen.contains(&second_hwnd),
+                    "vsync scan invalidated {seen:?}"
+                );
+
+                let mut second_scan = 0;
+                vsync.request_frames_with(
+                    &worker,
+                    None,
+                    FrameRequestSource::NativeCallback,
+                    |_| {
+                        second_scan += 1;
+                        Ok(())
+                    },
+                );
+                anyhow::ensure!(
+                    second_scan == 0,
+                    "a coalesced request invalidated a window again"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_display_change_updates_the_vsync_refresh_interval() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let interval = vsync.fastest_presentable_refresh_interval();
+                anyhow::ensure!(
+                    interval.is_some(),
+                    "a presentable window did not report a refresh interval"
+                );
+                platform.clear_vsync_refresh_dirty();
+                // SAFETY: The test owns this live HWND. WM_DISPLAYCHANGE carries only scalars.
+                unsafe {
+                    SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                }
+                anyhow::ensure!(
+                    platform.vsync_refresh_is_dirty(),
+                    "a window display change did not mark vsync refresh dirty"
+                );
+                anyhow::ensure!(
+                    vsync.fastest_presentable_refresh_interval() == interval,
+                    "the stored refresh interval changed without a monitor change"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn showing_and_restoring_a_window_wake_idle_vsync() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::rc::Rc;

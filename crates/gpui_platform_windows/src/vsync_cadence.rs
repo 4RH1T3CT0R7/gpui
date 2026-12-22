@@ -11,6 +11,11 @@ pub(crate) enum WaitDecision {
     FallbackSleep(Duration),
 }
 
+pub(crate) trait WaitClock {
+    fn now(&self) -> Duration;
+    fn sleep(&self, duration: Duration);
+}
+
 pub(crate) fn duration_from_qpc(counts: u64, ticks_per_second: u64) -> Option<Duration> {
     if ticks_per_second == 0 {
         return None;
@@ -69,16 +74,40 @@ impl VSyncCadence {
         // If the target deadline is still in the future (for instance, on the first
         // early return after a native callback), sleep until that deadline instead of
         // adding another full interval on top of it.
-        let target = match self.next_deadline {
+        let mut target = match self.next_deadline {
             Some(prev) if prev > now => prev,
             Some(prev) if prev.saturating_add(self.interval) >= now => {
                 prev.saturating_add(self.interval)
             }
             _ => now.saturating_add(self.interval),
         };
-        let sleep = target.saturating_sub(now);
+        let mut sleep = target.saturating_sub(now);
+        // A wait that returns at the deadline would otherwise report a zero
+        // sleep. The vsync thread would then poll the compositor in a tight loop.
+        if sleep.is_zero() {
+            target = now.saturating_add(self.interval);
+            sleep = self.interval;
+        }
         self.next_deadline = Some(target);
         WaitDecision::FallbackSleep(sleep)
+    }
+}
+
+pub(crate) fn wait_for_cadence(
+    cadence: &mut VSyncCadence,
+    clock: &dyn WaitClock,
+    wait_for_compositor: impl FnOnce() -> bool,
+) -> WaitDecision {
+    let start = clock.now();
+    let wait_succeeded = wait_for_compositor();
+    let now = clock.now();
+    let elapsed = now.saturating_sub(start);
+    match cadence.on_wait_finished(now, wait_succeeded, elapsed) {
+        WaitDecision::NativeCallback => WaitDecision::NativeCallback,
+        WaitDecision::FallbackSleep(sleep) => {
+            clock.sleep(sleep);
+            WaitDecision::FallbackSleep(sleep)
+        }
     }
 }
 
@@ -87,6 +116,59 @@ fn clamp_interval(interval: Duration) -> Duration {
         DEFAULT_VSYNC_INTERVAL
     } else {
         interval
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FakeClock {
+    now: std::cell::Cell<Duration>,
+    sleeps: std::cell::RefCell<Vec<Duration>>,
+    overshoot: Duration,
+}
+
+#[cfg(test)]
+impl FakeClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            now: std::cell::Cell::new(Duration::ZERO),
+            sleeps: std::cell::RefCell::new(Vec::new()),
+            overshoot: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn with_overshoot(overshoot: Duration) -> Self {
+        Self {
+            overshoot,
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn advance(&self, duration: Duration) {
+        self.now.set(self.now.get().saturating_add(duration));
+    }
+
+    pub(crate) fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.borrow().clone()
+    }
+
+    pub(crate) fn total_slept(&self) -> Duration {
+        self.sleeps
+            .borrow()
+            .iter()
+            .copied()
+            .fold(Duration::ZERO, Duration::saturating_add)
+    }
+}
+
+#[cfg(test)]
+impl WaitClock for FakeClock {
+    fn now(&self) -> Duration {
+        self.now.get()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.borrow_mut().push(duration);
+        self.advance(duration.saturating_add(self.overshoot));
     }
 }
 
@@ -142,7 +224,6 @@ mod tests {
             else {
                 panic!("expected FallbackSleep");
             };
-            // Simulate 1.2ms sleep overshoot on every frame.
             now = now + sleep + Duration::from_micros(1_200);
         }
 
@@ -151,6 +232,52 @@ mod tests {
         assert!(
             drift <= Duration::from_millis(2),
             "expected drift <= 2ms, got {drift:?}"
+        );
+    }
+
+    #[test]
+    fn injected_clock_fallback_does_not_accumulate_sleep_overshoot() {
+        let interval = Duration::from_nanos(16_666_667);
+        let clock = FakeClock::with_overshoot(Duration::from_micros(1_200));
+        let mut cadence = VSyncCadence::new(interval);
+
+        for _ in 0..60 {
+            let sleep = clock.sleeps().len();
+            match wait_for_cadence(&mut cadence, &clock, || false) {
+                WaitDecision::FallbackSleep(duration) => {
+                    assert_eq!(clock.sleeps().get(sleep).copied(), Some(duration));
+                }
+                WaitDecision::NativeCallback => panic!("failed wait must use fallback timing"),
+            }
+        }
+
+        let expected = interval * 60;
+        let drift = clock.now().abs_diff(expected);
+        assert!(
+            drift <= Duration::from_millis(2),
+            "expected drift <= 2ms, got {drift:?} at {:?}",
+            clock.now()
+        );
+        assert!(clock.sleeps().iter().all(|sleep| !sleep.is_zero()));
+    }
+
+    #[test]
+    fn identical_refresh_interval_keeps_the_deadline() {
+        let interval = Duration::from_nanos(16_666_667);
+        let mut cadence = VSyncCadence::new(interval);
+        assert_eq!(
+            cadence.on_wait_finished(Duration::ZERO, true, Duration::from_millis(16)),
+            WaitDecision::NativeCallback
+        );
+        cadence.set_interval(interval);
+        let fallback = cadence.on_wait_finished(
+            Duration::from_micros(100),
+            true,
+            Duration::from_micros(100),
+        );
+        assert_eq!(
+            fallback,
+            WaitDecision::FallbackSleep(Duration::from_nanos(16_566_667))
         );
     }
 
@@ -174,8 +301,81 @@ mod tests {
         let interval = Duration::from_nanos(8_333_333);
         let mut cadence = VSyncCadence::new(interval);
         let _ = cadence.on_wait_finished(Duration::ZERO, true, Duration::from_millis(8));
-        // Simulate a 200ms stall; next fallback should pace cleanly from `now`.
         let res = cadence.on_wait_finished(Duration::from_millis(200), false, Duration::ZERO);
         assert_eq!(res, WaitDecision::FallbackSleep(interval));
+    }
+
+    #[test]
+    fn injected_clock_covers_native_fallback_failed_and_delayed_waits() {
+        let interval = Duration::from_nanos(16_666_667);
+        let clock = FakeClock::new();
+        let mut cadence = VSyncCadence::new(interval);
+
+        let native = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(Duration::from_millis(16));
+            true
+        });
+        assert_eq!(native, WaitDecision::NativeCallback);
+        assert!(clock.sleeps().is_empty());
+
+        let early = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(Duration::from_micros(200));
+            true
+        });
+        match early {
+            WaitDecision::FallbackSleep(sleep) => {
+                assert!(!sleep.is_zero());
+                assert!(sleep <= interval);
+            }
+            WaitDecision::NativeCallback => panic!("early compositor return must use fallback"),
+        }
+
+        let failed = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(Duration::from_millis(16));
+            false
+        });
+        match failed {
+            WaitDecision::FallbackSleep(sleep) => assert!(!sleep.is_zero()),
+            WaitDecision::NativeCallback => panic!("failed wait must not report a native callback"),
+        }
+
+        clock.advance(Duration::from_millis(200));
+        let delayed = wait_for_cadence(&mut cadence, &clock, || false);
+        assert_eq!(delayed, WaitDecision::FallbackSleep(interval));
+        assert!(clock.sleeps().iter().all(|sleep| !sleep.is_zero()));
+    }
+
+    #[test]
+    fn instant_failed_waits_park_for_a_full_interval() {
+        let interval = Duration::from_nanos(8_333_333);
+        let clock = FakeClock::new();
+        let mut cadence = VSyncCadence::new(interval);
+
+        for _ in 0..8 {
+            let decision = wait_for_cadence(&mut cadence, &clock, || false);
+            assert_eq!(decision, WaitDecision::FallbackSleep(interval));
+        }
+
+        assert_eq!(clock.sleeps(), vec![interval; 8]);
+        assert_eq!(clock.now(), interval * 8);
+        assert_eq!(clock.total_slept(), interval * 8);
+    }
+
+    #[test]
+    fn failed_wait_after_threshold_still_uses_fallback_timing() {
+        let interval = DEFAULT_VSYNC_INTERVAL;
+        let clock = FakeClock::new();
+        let mut cadence = VSyncCadence::new(interval);
+
+        let decision = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(VSYNC_INTERVAL_THRESHOLD * 2);
+            false
+        });
+        match decision {
+            WaitDecision::FallbackSleep(sleep) => assert!(!sleep.is_zero()),
+            WaitDecision::NativeCallback => {
+                panic!("a failed wait is fallback timing even after the threshold")
+            }
+        }
     }
 }

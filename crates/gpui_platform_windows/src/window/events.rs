@@ -1087,6 +1087,12 @@ impl WindowsWindowInner {
     // messages), so report the change after that update completes.
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
+        self.resources
+            .registry
+            .set_refresh_interval(self.hwnd, display.refresh_interval());
+        if let Some(platform) = self.resources.platform.upgrade() {
+            platform.mark_vsync_refresh();
+        }
         let this = self.clone();
         self.resources
             .executor

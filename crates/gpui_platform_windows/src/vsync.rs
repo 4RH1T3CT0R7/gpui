@@ -22,13 +22,30 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 });
 
 use crate::vsync_cadence::{
-    DEFAULT_VSYNC_INTERVAL, VSYNC_INTERVAL_THRESHOLD, VSyncCadence, WaitDecision, duration_from_qpc,
+    DEFAULT_VSYNC_INTERVAL, VSYNC_INTERVAL_THRESHOLD, VSyncCadence, WaitClock, WaitDecision,
+    duration_from_qpc, wait_for_cadence,
 };
 
-pub(crate) struct VSyncProvider {
+struct SystemWaitClock {
     epoch: Instant,
+}
+
+impl WaitClock for SystemWaitClock {
+    fn now(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+    }
+}
+
+pub(crate) struct VSyncProvider {
     cadence: VSyncCadence,
-    f: Box<dyn Fn() -> bool>,
+    clock: Box<dyn WaitClock>,
+    wait: Box<dyn Fn() -> bool>,
 }
 
 impl VSyncProvider {
@@ -37,26 +54,23 @@ impl VSyncProvider {
             .context("Failed to get DWM interval")
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
-        let f = Box::new(|| unsafe { DwmFlush().is_ok() });
         Self {
-            epoch: Instant::now(),
             cadence: VSyncCadence::new(interval),
-            f,
+            clock: Box::new(SystemWaitClock {
+                epoch: Instant::now(),
+            }),
+            wait: Box::new(|| {
+                // SAFETY: DwmFlush takes no pointers and waits for the compositor.
+                unsafe { DwmFlush().is_ok() }
+            }),
         }
     }
 
     pub(crate) fn wait_for_vsync(&mut self) -> FrameRequestSource {
-        let vsync_start = Instant::now();
-        let wait_succeeded = (self.f)();
-        let elapsed = vsync_start.elapsed();
-        let now = vsync_start.saturating_duration_since(self.epoch) + elapsed;
-        match self.cadence.on_wait_finished(now, wait_succeeded, elapsed) {
+        match wait_for_cadence(&mut self.cadence, self.clock.as_ref(), || (self.wait)()) {
             WaitDecision::NativeCallback => FrameRequestSource::NativeCallback,
-            WaitDecision::FallbackSleep(sleep) => {
+            WaitDecision::FallbackSleep(_) => {
                 log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
-                if !sleep.is_zero() {
-                    std::thread::sleep(sleep);
-                }
                 FrameRequestSource::LocalSchedule
             }
         }
@@ -80,6 +94,7 @@ fn get_dwm_interval() -> Result<Duration> {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: The timing structure is fully initialized, including cbSize.
     unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing_info) }?;
     Ok(refresh_interval(&timing_info, *QPC_TICKS_PER_SECOND))
 }
@@ -109,6 +124,8 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vsync_cadence::FakeClock;
+    use std::rc::Rc;
 
     fn timing(period: u64, numerator: u32, denominator: u32) -> DWM_TIMING_INFO {
         let mut timing = DWM_TIMING_INFO {
@@ -118,6 +135,30 @@ mod tests {
         timing.rateRefresh.uiNumerator = numerator;
         timing.rateRefresh.uiDenominator = denominator;
         timing
+    }
+
+    struct SharedClock(Rc<FakeClock>);
+
+    impl WaitClock for SharedClock {
+        fn now(&self) -> Duration {
+            self.0.now()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0.sleep(duration);
+        }
+    }
+
+    fn provider_with(
+        interval: Duration,
+        clock: Rc<FakeClock>,
+        wait: impl Fn() -> bool + 'static,
+    ) -> VSyncProvider {
+        VSyncProvider {
+            cadence: VSyncCadence::new(interval),
+            clock: Box::new(SharedClock(clock)),
+            wait: Box::new(wait),
+        }
     }
 
     #[test]
@@ -152,44 +193,82 @@ mod tests {
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {
-        let mut provider = VSyncProvider {
-            epoch: Instant::now(),
-            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
-            f: Box::new(|| {
-                std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
-                true
-            }),
-        };
+        let clock = Rc::new(FakeClock::new());
+        let wait_clock = clock.clone();
+        let mut provider = provider_with(DEFAULT_VSYNC_INTERVAL, clock.clone(), move || {
+            wait_clock.advance(VSYNC_INTERVAL_THRESHOLD * 2);
+            true
+        });
 
         assert_eq!(
             provider.wait_for_vsync(),
             FrameRequestSource::NativeCallback
         );
+        assert!(clock.sleeps().is_empty());
     }
 
     #[test]
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
-        let mut provider = VSyncProvider {
-            epoch: Instant::now(),
-            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
-            f: Box::new(|| {
-                std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
-                false
-            }),
-        };
+        let clock = Rc::new(FakeClock::new());
+        let wait_clock = clock.clone();
+        let mut provider = provider_with(DEFAULT_VSYNC_INTERVAL, clock.clone(), move || {
+            wait_clock.advance(VSYNC_INTERVAL_THRESHOLD * 2);
+            false
+        });
 
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        assert!(clock.sleeps().iter().all(|sleep| !sleep.is_zero()));
+    }
+
+    #[test]
+    fn delayed_wait_recovers_without_a_zero_sleep_burst() {
+        let interval = Duration::from_nanos(8_333_333);
+        let clock = Rc::new(FakeClock::new());
+        let wait_clock = clock.clone();
+        let mut provider = provider_with(interval, clock.clone(), move || {
+            wait_clock.advance(Duration::from_millis(8));
+            true
+        });
+        assert_eq!(
+            provider.wait_for_vsync(),
+            FrameRequestSource::NativeCallback
+        );
+
+        clock.advance(Duration::from_millis(200));
+        let wait_clock = clock.clone();
+        provider.wait = Box::new(move || {
+            wait_clock.advance(Duration::ZERO);
+            false
+        });
+        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        assert_eq!(clock.sleeps().last().copied(), Some(interval));
+    }
+
+    #[test]
+    fn fallback_deadlines_follow_the_injected_clock_without_wall_sleep() {
+        let interval = DEFAULT_VSYNC_INTERVAL;
+        let clock = Rc::new(FakeClock::with_overshoot(Duration::from_micros(1_200)));
+        let mut provider = provider_with(interval, clock.clone(), || false);
+
+        for _ in 0..60 {
+            assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        }
+
+        let drift = clock.now().abs_diff(interval * 60);
+        assert!(
+            drift <= Duration::from_millis(2),
+            "expected drift <= 2ms, got {drift:?}"
+        );
+        assert_eq!(clock.sleeps().len(), 60);
     }
 
     #[test]
     fn set_interval_updates_cadence_for_subsequent_fallback() {
         let hz120 = Duration::from_nanos(8_333_333);
-        let mut provider = VSyncProvider {
-            epoch: Instant::now(),
-            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
-            f: Box::new(|| false),
-        };
+        let clock = Rc::new(FakeClock::new());
+        let mut provider = provider_with(DEFAULT_VSYNC_INTERVAL, clock.clone(), || false);
         provider.set_interval(hz120);
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        assert_eq!(clock.sleeps(), vec![hz120]);
     }
 }

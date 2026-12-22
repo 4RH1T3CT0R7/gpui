@@ -3,11 +3,12 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use gpui::{FrameRequestSource, PlatformFrameSignal};
+use gpui::{FrameRequestSource, PlatformDisplay, PlatformFrameSignal};
 use gpui_util::ResultExt;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -55,6 +56,9 @@ impl WindowRegistry {
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
+            refresh_interval_nanos: AtomicU64::new(refresh_interval_nanos(
+                window.state.display.get().refresh_interval(),
+            )),
         });
         Ok(())
     }
@@ -149,6 +153,20 @@ impl WindowRegistry {
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
     }
+
+    pub(super) fn set_refresh_interval(&self, hwnd: HWND, interval: Option<Duration>) {
+        if let Some(window) = self
+            .vsync
+            .windows
+            .read()
+            .iter()
+            .find(|window| window.handle.as_raw() == hwnd)
+        {
+            window
+                .refresh_interval_nanos
+                .store(refresh_interval_nanos(interval), Ordering::Release);
+        }
+    }
 }
 
 fn thread_windows() -> Option<Vec<HWND>> {
@@ -177,6 +195,13 @@ struct VsyncWindow {
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
+    refresh_interval_nanos: AtomicU64,
+}
+
+fn refresh_interval_nanos(interval: Option<Duration>) -> u64 {
+    interval
+        .map(|interval| interval.as_nanos().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 impl VsyncWindows {
@@ -255,5 +280,25 @@ impl VsyncWindows {
             }
         }
         needs_vsync
+    }
+
+    /// Shortest refresh among presentable windows. A mixed 60 Hz and 120 Hz
+    /// desktop paces at the faster display so the 120 Hz window is not capped.
+    pub(crate) fn fastest_presentable_refresh_interval(&self) -> Option<Duration> {
+        let windows = self.windows.read();
+        let mut fastest = None;
+        for window in windows.iter() {
+            let hwnd = window.handle.as_raw();
+            if !is_shown_and_not_minimized(hwnd) || is_cloaked(hwnd) {
+                continue;
+            }
+            let nanos = window.refresh_interval_nanos.load(Ordering::Acquire);
+            if nanos == 0 {
+                continue;
+            }
+            let interval = Duration::from_nanos(nanos);
+            fastest = Some(fastest.map_or(interval, |current: Duration| current.min(interval)));
+        }
+        fastest
     }
 }
