@@ -1,6 +1,8 @@
 use std::{
     cell::RefCell,
     env,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -988,8 +990,7 @@ impl Platform for LinuxPlatform {
 
     fn app_path(&self) -> Result<PathBuf> {
         // get the path of the executable of the current process
-        let app_path = env::current_exe()?;
-        Ok(app_path)
+        Ok(strip_deleted_suffix(env::current_exe()?, Path::exists))
     }
 
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
@@ -1122,6 +1123,15 @@ impl Platform for LinuxPlatform {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+/// Linux appends ` (deleted)` to the path of the running executable once it has been removed, for
+/// example by an update that replaced it.
+fn strip_deleted_suffix(path: PathBuf, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(original) if !exists(&path) => PathBuf::from(OsStr::from_bytes(original)),
+        Some(_) | None => path,
+    }
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
@@ -1847,6 +1857,22 @@ mod tests {
             zero,
             Point::new(px(5.0), px(5.1))
         ),);
+    }
+
+    #[test]
+    fn deleted_suffix_is_stripped_only_when_nothing_has_that_path() {
+        for (reported, exists, expected) in [
+            ("/opt/app/app (deleted)", false, "/opt/app/app"),
+            // A file whose name really ends that way.
+            ("/opt/app/app (deleted)", true, "/opt/app/app (deleted)"),
+            ("/opt/app/app", false, "/opt/app/app"),
+        ] {
+            assert_eq!(
+                strip_deleted_suffix(PathBuf::from(reported), |_| exists),
+                PathBuf::from(expected),
+                "{reported}, exists: {exists}"
+            );
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
