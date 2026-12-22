@@ -1628,9 +1628,17 @@ impl PendingInputTimeout {
     }
 }
 
+#[derive(Debug)]
+struct PendingKeyFlags {
+    is_held: bool,
+    prefer_character_input: bool,
+}
+
 #[derive(Default, Debug)]
 struct PendingInput {
     keystrokes: SmallVec<[Keystroke; 1]>,
+    // Preserve the original platform flags, even if focus or the input handler changes.
+    key_flags: SmallVec<[PendingKeyFlags; 4]>,
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
 }
@@ -7121,10 +7129,7 @@ impl Window {
 
     // If modifiers are not excessive (e.g. AltGr), and the input handler is accepting text input,
     // we prefer the text input over bindings.
-    fn input_preference(&mut self, event: &dyn Any, cx: &mut App) -> InputPreference {
-        let prefer_character_input = event
-            .downcast_ref::<KeyDownEvent>()
-            .is_some_and(|key_down_event| key_down_event.prefer_character_input);
+    fn input_preference(&mut self, prefer_character_input: bool, cx: &mut App) -> InputPreference {
         if !prefer_character_input {
             return InputPreference::KeyBindings;
         }
@@ -7209,7 +7214,9 @@ impl Window {
             return;
         };
 
-        let input_preference = self.input_preference(event, cx);
+        let key_down = event.downcast_ref::<KeyDownEvent>();
+        let prefer_character_input = key_down.is_some_and(|event| event.prefer_character_input);
+        let input_preference = self.input_preference(prefer_character_input, cx);
 
         cx.propagate();
         cx.dispatch_keystroke_interceptors(
@@ -7234,13 +7241,17 @@ impl Window {
         );
 
         if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, cx);
+            self.replay_pending_input(match_result.to_replay, &mut currently_pending.key_flags, cx);
             cx.propagate();
         }
 
         if !match_result.pending.is_empty() {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
+            currently_pending.key_flags.push(PendingKeyFlags {
+                is_held: key_down.is_some_and(|event| event.is_held),
+                prefer_character_input,
+            });
             currently_pending.focus = self.focus;
 
             let text_input_requires_timeout = event
@@ -7283,7 +7294,7 @@ impl Window {
         }
 
         // Interceptors or replayed actions may have changed whether the input handler accepts text.
-        let input_preference = self.input_preference(event, cx);
+        let input_preference = self.input_preference(prefer_character_input, cx);
         if input_preference == InputPreference::KeyBindings {
             for binding in match_result.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
@@ -7344,7 +7355,7 @@ impl Window {
     /// Ends a pending multi-key binding as its timeout does, dispatching what
     /// the keys pressed so far are bound to on their own.
     fn flush_pending_input(&mut self, cx: &mut App) {
-        let Some(currently_pending) = self
+        let Some(mut currently_pending) = self
             .pending_input
             .take()
             .filter(|pending| pending.focus == self.focus)
@@ -7361,7 +7372,7 @@ impl Window {
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, cx)
+        self.replay_pending_input(to_replay, &mut currently_pending.key_flags, cx)
     }
 
     fn finish_dispatch_key_event(
@@ -7571,29 +7582,40 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes())
     }
 
-    fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+    fn replay_pending_input(
+        &mut self,
+        replays: SmallVec<[Replay; 1]>,
+        key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
+        cx: &mut App,
+    ) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
+        let mut consumed = 0;
         'replay: for replay in replays {
+            consumed += replay.keystroke_count;
+            let flags = &key_flags[consumed - 1];
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
-                is_held: false,
-                prefer_character_input: true,
+                is_held: flags.is_held,
+                prefer_character_input: flags.prefer_character_input,
             };
 
             cx.propagate();
-            for binding in replay.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.is_propagating() {
-                    cx.dispatch_keystroke_observers(
-                        &replay.keystroke,
-                        InputPreference::KeyBindings,
-                        Some(binding.action.as_ref()),
-                        Vec::default(),
-                        self,
-                    );
-                    continue 'replay;
+            let input_preference = self.input_preference(event.prefer_character_input, cx);
+            if input_preference == InputPreference::KeyBindings {
+                for binding in replay.bindings {
+                    self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
+                    if !cx.is_propagating() {
+                        cx.dispatch_keystroke_observers(
+                            &replay.keystroke,
+                            input_preference,
+                            Some(binding.action.as_ref()),
+                            Vec::default(),
+                            self,
+                        );
+                        continue 'replay;
+                    }
                 }
             }
 
@@ -7603,7 +7625,7 @@ impl Window {
             }
             cx.dispatch_keystroke_observers(
                 &replay.keystroke,
-                InputPreference::KeyBindings,
+                input_preference,
                 None,
                 self.context_stack(),
                 self,
@@ -7615,6 +7637,7 @@ impl Window {
                 self.platform_window.set_input_handler(input_handler)
             }
         }
+        key_flags.drain(..consumed);
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> Option<DispatchNodeId> {
