@@ -1,5 +1,6 @@
 use crate::{
-    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+    Bounds, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign,
+    point, px, size,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
@@ -480,6 +481,29 @@ impl LineLayout {
             current
         };
         visual_index_from_stops(&stops, current, direction, count)
+    }
+
+    /// Returns the caret rectangle at `index`, or `None` when `index` is past the end.
+    pub fn caret_bounds_for_index(
+        &self,
+        index: usize,
+        line_height: Pixels,
+    ) -> Option<Bounds<Pixels>> {
+        PlacedLine::new(self, &[], line_height, TextAlign::Left, self.width)
+            .caret_bounds(index, WrapAffinity::Upstream)
+    }
+
+    /// Returns selection rectangles for `range` in document order.
+    ///
+    /// Each rectangle covers a paint-contiguous span of selected clusters on one
+    /// row. Mixed-direction lines can yield more than one rectangle. The first
+    /// rectangle contains the range start and the last contains the range end.
+    pub fn selection_bounds_for_range(
+        &self,
+        range: Range<usize>,
+        line_height: Pixels,
+    ) -> Vec<Bounds<Pixels>> {
+        PlacedLine::new(self, &[], line_height, TextAlign::Left, self.width).selection_bounds(range)
     }
 
     /// Split this layout at a byte index, returning `(prefix, suffix)`.
@@ -1277,6 +1301,33 @@ impl<'a> PlacedRow<'a> {
         }
         self.row.end_index()
     }
+
+    fn paint_clusters(self) -> Vec<PaintCluster> {
+        let mut clusters = Vec::new();
+        for (_, glyphs) in self.row.runs() {
+            for glyph in glyphs {
+                if clusters
+                    .iter()
+                    .any(|cluster: &PaintCluster| cluster.index == glyph.index)
+                {
+                    continue;
+                }
+                clusters.push(PaintCluster {
+                    index: glyph.index,
+                    left: self.glyph_x(glyph),
+                    right: self.glyph_x(glyph),
+                });
+            }
+        }
+        for ix in 0..clusters.len() {
+            let right = clusters
+                .get(ix + 1)
+                .map(|next| next.left)
+                .unwrap_or_else(|| self.end_x());
+            clusters[ix].right = right;
+        }
+        clusters
+    }
 }
 
 impl WrappedLineLayout {
@@ -1491,6 +1542,30 @@ impl WrappedLineLayout {
         Some(current)
     }
 
+    /// Returns the caret rectangle at `index` on this wrapped line.
+    pub fn caret_bounds_for_index(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        affinity: WrapAffinity,
+    ) -> Option<Bounds<Pixels>> {
+        self.placed(line_height, TextAlign::Left, self.width())
+            .caret_bounds(index, affinity)
+    }
+
+    /// Returns selection rectangles for `range` in document order.
+    ///
+    /// Soft wraps split the selection onto each visual row. The first rectangle
+    /// contains the range start and the last contains the range end.
+    pub fn selection_bounds_for_range(
+        &self,
+        range: Range<usize>,
+        line_height: Pixels,
+    ) -> Vec<Bounds<Pixels>> {
+        self.placed(line_height, TextAlign::Left, self.width())
+            .selection_bounds(range)
+    }
+
     fn row_index_for_caret(&self, index: usize, affinity: WrapAffinity) -> usize {
         let at = self.unwrapped_layout.glyph_for_index(index);
         at.map_or(self.wrap_boundaries.len(), |at| {
@@ -1665,6 +1740,9 @@ impl<'a> PlacedLine<'a> {
     }
 
     fn row_position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
+        if index == self.layout.len {
+            return self.row_position_after_last_cluster();
+        }
         let at = self.layout.glyph_for_index(index);
         let ix = at.map_or(self.boundaries.len(), |at| {
             self.boundaries.partition_point(|&boundary| match affinity {
@@ -1679,6 +1757,88 @@ impl<'a> PlacedLine<'a> {
         };
         Some(point(x, placed.origin.y))
     }
+
+    fn row_position_after_last_cluster(self) -> Option<Point<Pixels>> {
+        let mut last = None;
+        for (run_ix, run) in self.layout.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if last.is_none_or(|(index, _)| glyph.index >= index) {
+                    last = Some((glyph.index, WrapBoundary { run_ix, glyph_ix }));
+                }
+            }
+        }
+        let (last_index, at) = last?;
+        let ix = self.boundaries.partition_point(|&boundary| boundary <= at);
+        let placed = self.placed_row(ix)?;
+        let cluster = placed
+            .paint_clusters()
+            .into_iter()
+            .find(|cluster| cluster.index == last_index)?;
+        let x = match self.layout.run_direction_for_index(last_index) {
+            Some(WritingDirection::RightToLeft) => cluster.left.min(cluster.right),
+            Some(WritingDirection::LeftToRight) | None => cluster.left.max(cluster.right),
+        };
+        Some(point(x, placed.origin.y))
+    }
+
+    pub(crate) fn caret_bounds(
+        self,
+        index: usize,
+        affinity: WrapAffinity,
+    ) -> Option<Bounds<Pixels>> {
+        let origin = self.position_for_index(index, affinity)?;
+        Some(Bounds::new(origin, size(Pixels::ZERO, self.line_height)))
+    }
+
+    pub(crate) fn selection_bounds(self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        if range.start >= range.end || range.start > self.layout.len {
+            return Vec::new();
+        }
+        let range_end = range.end.min(self.layout.len);
+        let mut fragments = Vec::new();
+        for placed in self.rows() {
+            let clusters = placed.paint_clusters();
+            let mut span: Option<(Pixels, Pixels, usize)> = None;
+            for cluster in clusters {
+                let selected = cluster.index >= range.start && cluster.index < range_end;
+                if selected {
+                    span = Some(match span {
+                        Some((left, right, min_index)) => (
+                            left.min(cluster.left),
+                            right.max(cluster.right),
+                            min_index.min(cluster.index),
+                        ),
+                        None => (cluster.left, cluster.right, cluster.index),
+                    });
+                } else if let Some((left, right, min_index)) = span.take() {
+                    fragments.push((
+                        min_index,
+                        Bounds::from_corners(
+                            point(left.min(right), placed.origin.y),
+                            point(left.max(right), placed.origin.y + self.line_height),
+                        ),
+                    ));
+                }
+            }
+            if let Some((left, right, min_index)) = span {
+                fragments.push((
+                    min_index,
+                    Bounds::from_corners(
+                        point(left.min(right), placed.origin.y),
+                        point(left.max(right), placed.origin.y + self.line_height),
+                    ),
+                ));
+            }
+        }
+        fragments.sort_by_key(|(min_index, _)| *min_index);
+        fragments.into_iter().map(|(_, bounds)| bounds).collect()
+    }
+}
+
+struct PaintCluster {
+    index: usize,
+    left: Pixels,
+    right: Pixels,
 }
 
 /// Upper bound on the bytes of shaped text that the two frame caches retain.
@@ -2843,6 +3003,82 @@ mod tests {
             }),
             [0, 1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn wrapped_selection_splits_start_and_end_onto_their_rows() {
+        let layout = wrap_fixture("abcd", &[0, 1, 2, 3], 20., None);
+        assert!(layout.row_count() > 1);
+        let line_height = px(16.);
+        let fragments = layout.selection_bounds_for_range(1..3, line_height);
+        assert_eq!(fragments.len(), 2);
+        assert_ne!(fragments[0].origin.y, fragments[1].origin.y);
+        assert!(fragments[0].size.width > Pixels::ZERO);
+        assert!(fragments[1].size.width > Pixels::ZERO);
+        let start = layout
+            .caret_bounds_for_index(1, line_height, WrapAffinity::Downstream)
+            .unwrap();
+        let end = layout
+            .caret_bounds_for_index(3, line_height, WrapAffinity::Upstream)
+            .unwrap();
+        assert_eq!(start.origin.y, fragments[0].origin.y);
+        assert_eq!(end.origin.y, fragments[1].origin.y);
+        assert!(start.origin.x >= fragments[0].left());
+        assert!(start.origin.x <= fragments[0].right());
+        assert!(end.origin.x >= fragments[1].left());
+        assert!(end.origin.x <= fragments[1].right());
+    }
+
+    #[test]
+    fn rtl_selection_bounds_keep_a_positive_width() {
+        let mut layout = make_layout(vec![
+            glyph_at(0., 3),
+            glyph_at(10., 2),
+            glyph_at(20., 1),
+            glyph_at(30., 0),
+        ]);
+        layout.len = 4;
+        layout.width = px(40.);
+        let fragments = layout.selection_bounds_for_range(0..4, px(16.));
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].origin.x, px(0.));
+        assert_eq!(fragments[0].size.width, px(40.));
+        let partial = layout.selection_bounds_for_range(1..3, px(16.));
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].origin.x, px(10.));
+        assert_eq!(partial[0].size.width, px(20.));
+        let start = layout.caret_bounds_for_index(1, px(16.)).unwrap();
+        assert!(start.origin.x >= partial[0].origin.x);
+        assert!(start.origin.x <= partial[0].origin.x + partial[0].size.width);
+        assert_eq!(
+            layout.run_direction_for_index(1),
+            Some(WritingDirection::RightToLeft)
+        );
+    }
+
+    #[test]
+    fn mixed_selection_returns_one_rectangle_per_visual_span() {
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(10., 1),
+            glyph_at(20., 4),
+            glyph_at(30., 2),
+            glyph_at(40., 6),
+        ]);
+        layout.len = 7;
+        layout.width = px(50.);
+        let fragments = layout.selection_bounds_for_range(4..7, px(16.));
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].origin.x, px(20.));
+        assert_eq!(fragments[1].origin.x, px(40.));
+        let start = layout.caret_bounds_for_index(4, px(16.)).unwrap();
+        let end = layout.caret_bounds_for_index(7, px(16.)).unwrap();
+        let first = fragments.first().unwrap();
+        let last = fragments.last().unwrap();
+        assert!(start.origin.x >= first.origin.x);
+        assert!(start.origin.x <= first.origin.x + first.size.width);
+        assert!(end.origin.x >= last.origin.x);
+        assert!(end.origin.x <= last.origin.x + last.size.width);
     }
 
     fn wrap_fixture(

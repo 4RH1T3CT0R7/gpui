@@ -438,11 +438,18 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, bounds, window, cx)
+        let last_layout = match self.last_layout.as_ref() {
+            Some(last_layout) if last_layout.text == self.content => last_layout,
+            _ => return Vec::new(),
+        };
+        let range = self.range_from_utf16(&range_utf16);
+        last_layout
+            .selection_bounds_for_range(range, bounds.size.height)
             .into_iter()
+            .map(|fragment| fragment + bounds.origin)
             .collect()
     }
 

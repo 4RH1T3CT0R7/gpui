@@ -929,6 +929,28 @@ fn wrapped_line_visual_movement_crosses_soft_wraps() -> Result<()> {
         arabic_line.run_direction_for_index(0),
         Some(gpui::WritingDirection::RightToLeft)
     );
+    let line_height = px(20.);
+    let arabic_selection = arabic_line.selection_bounds_for_range(0..arabic.len(), line_height);
+    assert!(
+        arabic_selection.len() >= arabic_line.row_count(),
+        "wrapped Arabic selection should cover every visual row: {arabic_selection:?}"
+    );
+    assert!(
+        arabic_selection
+            .iter()
+            .all(|bounds| bounds.size.width > px(0.))
+    );
+    let start = arabic_line
+        .caret_bounds_for_index(0, line_height, gpui::WrapAffinity::Downstream)
+        .unwrap();
+    let end = arabic_line
+        .caret_bounds_for_index(arabic.len(), line_height, gpui::WrapAffinity::Upstream)
+        .unwrap();
+    let first = arabic_selection.first().unwrap();
+    let last = arabic_selection.last().unwrap();
+    assert_eq!(start.origin.y, first.origin.y);
+    assert_eq!(end.origin.y, last.origin.y);
+    assert_ne!(first.origin.y, last.origin.y);
     Ok(())
 }
 

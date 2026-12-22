@@ -466,7 +466,15 @@ define_class!(
         }
         #[unsafe(method(firstRectForRange:))]
         fn first_rect(&self, range: &UITextRange) -> CGRect {
-            self.validated_range(range).and_then(|range| self.bounds(range)).unwrap_or(CGRect::ZERO)
+            let Some(range) = self.validated_range(range) else {
+                return CGRect::ZERO;
+            };
+            if !range.is_empty()
+                && let Some(start) = self.selection_geometry(&range).into_iter().find(|fragment| fragment.1)
+            {
+                return native_rect(start.0);
+            }
+            self.bounds(range).unwrap_or(CGRect::ZERO)
         }
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: &UITextPosition) -> CGRect {
@@ -479,102 +487,7 @@ define_class!(
         fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
             (|| {
             let Some(range) = self.validated_range(range) else { return NSArray::new(); };
-            let rects = self.with_handler(|handler| {
-                if !allowed_range(handler, &range) { return Vec::new(); }
-                let bounds = handler.selection_bounds_for_range(range.clone());
-                if bounds.is_empty() {
-                    return Vec::new();
-                }
-                let editable = document_range(handler);
-                let text_window = editable.as_ref().and_then(|editable| {
-                    const WINDOW_UTF16: usize = 4096;
-                    const MAX_SELECTION_WINDOW_UTF16: usize = WINDOW_UTF16 * 4;
-                    if range.start < editable.start || range.end > editable.end {
-                        return None;
-                    }
-                    let window = range.start.saturating_sub(WINDOW_UTF16).max(editable.start)
-                        ..range.end.saturating_add(WINDOW_UTF16).min(editable.end);
-                    if window.len() > MAX_SELECTION_WINDOW_UTF16 {
-                        return None;
-                    }
-                    let mut adjusted = None;
-                    let text = handler.text_for_range(window.clone(), &mut adjusted)?;
-                    if adjusted.is_some_and(|adjusted| adjusted != window) {
-                        return None;
-                    }
-                    Some((window, text))
-                });
-                let resolve_at = |handler: &mut PlatformInputHandler, offset: usize| {
-                    if let Some(direction) = handler.writing_direction_for_offset(offset) {
-                        return match direction {
-                            gpui::WritingDirection::LeftToRight => {
-                                super::bidi::BaseDirection::LeftToRight
-                            }
-                            gpui::WritingDirection::RightToLeft => {
-                                super::bidi::BaseDirection::RightToLeft
-                            }
-                        };
-                    }
-                    if let Some((ref window, ref text)) = text_window
-                        && let Some(local) = offset.checked_sub(window.start)
-                    {
-                        return super::bidi::run_direction(text, local);
-                    }
-                    const WINDOW_UTF16: usize = 4096;
-                    let Some(editable) = editable.as_ref() else {
-                        return super::bidi::BaseDirection::Natural;
-                    };
-                    if offset < editable.start || offset > editable.end {
-                        return super::bidi::BaseDirection::Natural;
-                    }
-                    let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
-                        ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
-                    let mut adjusted = None;
-                    let Some(text) = handler.text_for_range(window.clone(), &mut adjusted) else {
-                        return super::bidi::BaseDirection::Natural;
-                    };
-                    if adjusted.is_some_and(|adjusted| adjusted != window) {
-                        return super::bidi::BaseDirection::Natural;
-                    }
-                    if let Some(direction) = handler.writing_direction_for_offset(offset) {
-                        return match direction {
-                            gpui::WritingDirection::LeftToRight => {
-                                super::bidi::BaseDirection::LeftToRight
-                            }
-                            gpui::WritingDirection::RightToLeft => {
-                                super::bidi::BaseDirection::RightToLeft
-                            }
-                        };
-                    }
-                    super::bidi::run_direction(&text, offset - window.start)
-                };
-                let start_direction = resolve_at(handler, range.start);
-                let end_offset = if range.end > range.start {
-                    range.end.saturating_sub(1)
-                } else {
-                    range.start
-                };
-                let end_direction = resolve_at(handler, end_offset);
-                let count = bounds.len();
-                bounds
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, bounds)| {
-                        let contains_start = index == 0;
-                        let contains_end = index + 1 == count;
-                        let direction = if contains_start {
-                            start_direction
-                        } else if contains_end {
-                            end_direction
-                        } else if let Some(offset) = handler.character_index_for_point(bounds.center()) {
-                            resolve_at(handler, offset.clamp(range.start, end_offset))
-                        } else {
-                            start_direction
-                        };
-                        (bounds, contains_start, contains_end, direction)
-                    })
-                    .collect::<Vec<_>>()
-            }).unwrap_or_default();
+            let rects = self.selection_geometry(&range);
             if rects.is_empty() {
                 return NSArray::new();
             }
@@ -758,6 +671,125 @@ impl TextInputView {
         self.with_handler(document_range).flatten()
     }
 
+    fn selection_geometry(
+        &self,
+        range: &Range<usize>,
+    ) -> Vec<(
+        gpui::Bounds<gpui::Pixels>,
+        bool,
+        bool,
+        super::bidi::BaseDirection,
+    )> {
+        self.with_handler(|handler| {
+            if !allowed_range(handler, range) {
+                return Vec::new();
+            }
+            let bounds = handler.selection_bounds_for_range(range.clone());
+            if bounds.is_empty() {
+                return Vec::new();
+            }
+            let editable = document_range(handler);
+            let text_window = editable.as_ref().and_then(|editable| {
+                const WINDOW_UTF16: usize = 4096;
+                const MAX_SELECTION_WINDOW_UTF16: usize = WINDOW_UTF16 * 4;
+                if range.start < editable.start || range.end > editable.end {
+                    return None;
+                }
+                let window = range.start.saturating_sub(WINDOW_UTF16).max(editable.start)
+                    ..range.end.saturating_add(WINDOW_UTF16).min(editable.end);
+                if window.len() > MAX_SELECTION_WINDOW_UTF16 {
+                    return None;
+                }
+                let mut adjusted = None;
+                let text = handler.text_for_range(window.clone(), &mut adjusted)?;
+                if adjusted.is_some_and(|adjusted| adjusted != window) {
+                    return None;
+                }
+                Some((window, text))
+            });
+            let resolve_at = |handler: &mut PlatformInputHandler, offset: usize| {
+                if let Some(direction) = handler.writing_direction_for_offset(offset) {
+                    return match direction {
+                        gpui::WritingDirection::LeftToRight => {
+                            super::bidi::BaseDirection::LeftToRight
+                        }
+                        gpui::WritingDirection::RightToLeft => {
+                            super::bidi::BaseDirection::RightToLeft
+                        }
+                    };
+                }
+                if let Some((ref window, ref text)) = text_window
+                    && let Some(local) = offset.checked_sub(window.start)
+                {
+                    return super::bidi::run_direction(text, local);
+                }
+                const WINDOW_UTF16: usize = 4096;
+                let Some(editable) = editable.as_ref() else {
+                    return super::bidi::BaseDirection::Natural;
+                };
+                if offset < editable.start || offset > editable.end {
+                    return super::bidi::BaseDirection::Natural;
+                }
+                let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
+                    ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
+                let mut adjusted = None;
+                let Some(text) = handler.text_for_range(window.clone(), &mut adjusted) else {
+                    return super::bidi::BaseDirection::Natural;
+                };
+                if adjusted.is_some_and(|adjusted| adjusted != window) {
+                    return super::bidi::BaseDirection::Natural;
+                }
+                if let Some(direction) = handler.writing_direction_for_offset(offset) {
+                    return match direction {
+                        gpui::WritingDirection::LeftToRight => {
+                            super::bidi::BaseDirection::LeftToRight
+                        }
+                        gpui::WritingDirection::RightToLeft => {
+                            super::bidi::BaseDirection::RightToLeft
+                        }
+                    };
+                }
+                super::bidi::run_direction(&text, offset - window.start)
+            };
+            let start_direction = resolve_at(handler, range.start);
+            let end_offset = if range.end > range.start {
+                range.end.saturating_sub(1)
+            } else {
+                range.start
+            };
+            let end_direction = resolve_at(handler, end_offset);
+            let start_caret = handler.bounds_for_range(range.start..range.start);
+            let end_caret = handler.bounds_for_range(range.end..range.end);
+            let count = bounds.len();
+            let start_ix = start_caret
+                .and_then(|caret| fragment_for_caret(&bounds, caret))
+                .unwrap_or(0);
+            let end_ix = end_caret
+                .and_then(|caret| fragment_for_caret(&bounds, caret))
+                .unwrap_or(count.saturating_sub(1));
+            bounds
+                .into_iter()
+                .enumerate()
+                .map(|(index, bounds)| {
+                    let contains_start = index == start_ix;
+                    let contains_end = index == end_ix;
+                    let direction = if contains_start {
+                        start_direction
+                    } else if contains_end {
+                        end_direction
+                    } else if let Some(offset) = handler.character_index_for_point(bounds.center())
+                    {
+                        resolve_at(handler, offset.clamp(range.start, end_offset))
+                    } else {
+                        start_direction
+                    };
+                    (bounds, contains_start, contains_end, direction)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    }
+
     fn bounds(&self, range: Range<usize>) -> Option<CGRect> {
         self.with_handler(|handler| {
             if !allowed_range(handler, &range) {
@@ -852,10 +884,53 @@ impl TextInputView {
 }
 
 fn native_rect(bounds: gpui::Bounds<gpui::Pixels>) -> CGRect {
-    CGRect::new(
-        CGPoint::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)),
-        CGSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)),
-    )
+    let mut x = f64::from(bounds.origin.x);
+    let mut y = f64::from(bounds.origin.y);
+    let mut width = f64::from(bounds.size.width);
+    let mut height = f64::from(bounds.size.height);
+    if width < 0. {
+        x += width;
+        width = -width;
+    }
+    if height < 0. {
+        y += height;
+        height = -height;
+    }
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
+fn fragment_for_caret(
+    fragments: &[gpui::Bounds<gpui::Pixels>],
+    caret: gpui::Bounds<gpui::Pixels>,
+) -> Option<usize> {
+    let caret = native_rect(caret);
+    let caret_x = caret.origin.x;
+    let caret_top = caret.origin.y;
+    let caret_bottom = caret.origin.y + caret.size.height.max(1.);
+    let mut nearest = None;
+    for (index, fragment) in fragments.iter().copied().enumerate() {
+        let rect = native_rect(fragment);
+        let top = rect.origin.y;
+        let bottom = rect.origin.y + rect.size.height;
+        if caret_top >= bottom || caret_bottom <= top {
+            continue;
+        }
+        let left = rect.origin.x;
+        let right = rect.origin.x + rect.size.width;
+        if caret_x >= left && caret_x <= right {
+            return Some(index);
+        }
+        let distance = if caret_x < left {
+            left - caret_x
+        } else {
+            caret_x - right
+        };
+        match nearest {
+            Some((_, best)) if distance >= best => {}
+            _ => nearest = Some((index, distance)),
+        }
+    }
+    nearest.map(|(index, _)| index)
 }
 
 fn nonempty_caret_rect(mut rect: CGRect) -> CGRect {
