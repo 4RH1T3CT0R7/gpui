@@ -43,6 +43,33 @@ impl WgpuHeadlessRenderer {
     ) -> Result<()> {
         self.core.paint_custom(scene, pass, input)
     }
+
+    #[cfg(test)]
+    pub fn group_target_frame(&self) -> Vec<(u64, u32, u32)> {
+        self.core
+            .group_targets
+            .last_frame()
+            .iter()
+            .map(|target| (target.id, target.width, target.height))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn group_target_scratch_bytes(&self) -> u64 {
+        self.core.group_targets.last_frame_bytes()
+    }
+
+    #[cfg(test)]
+    pub fn hold_group_target_retirement(&mut self) {
+        self.core.group_targets.hold_retirement();
+    }
+
+    #[cfg(test)]
+    pub fn retire_group_targets(&mut self) -> anyhow::Result<()> {
+        self.core
+            .group_targets
+            .reclaim(&self.core.resources.device, true)
+    }
 }
 
 impl WgpuRendererCore {

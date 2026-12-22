@@ -214,6 +214,8 @@ struct CachedTextureBindGroup {
 }
 
 mod custom;
+mod group_targets;
+use group_targets::GroupTargetPool;
 struct WgpuRendererCore {
     custom: custom::Cache,
     resources: WgpuResources,
@@ -231,6 +233,7 @@ struct WgpuRendererCore {
     depth_texture: Option<DepthTexture>,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    group_targets: GroupTargetPool,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1428,6 +1431,7 @@ impl WgpuRendererCore {
             depth_texture: None,
             target_format,
             max_texture_size,
+            group_targets: GroupTargetPool::new(),
         }
     }
 
@@ -1515,8 +1519,44 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<gpui::Bounds<DevicePixels>>,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        self.group_targets.prepare(
+            &self.resources.device,
+            self.target_format,
+            self.max_texture_size,
+            scene.composite_groups(),
+        )?;
+        let recorded = self.record_prepared_frame_damaged(
+            scene,
+            frame_view,
+            size,
+            clear_color,
+            damage,
+            queries,
+        );
+        match recorded {
+            Ok(submission) => {
+                self.group_targets.note_submission(submission);
+                self.group_targets.retire_submitted(&self.resources.queue);
+                Ok(())
+            }
+            Err(error) => {
+                self.group_targets.release_unsubmitted();
+                Err(error)
+            }
+        }
+    }
+
+    fn record_prepared_frame_damaged(
+        &mut self,
+        scene: &Scene,
+        frame_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+        damage: Option<gpui::Bounds<DevicePixels>>,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1838,10 +1878,10 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
+        Ok(self
+            .resources()
             .queue
-            .submit(std::iter::once(encoder.finish()));
-        Ok(())
+            .submit(std::iter::once(encoder.finish())))
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -3166,10 +3206,10 @@ mod tests {
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
         Underline, linear_color_stop, linear_gradient,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
@@ -3396,6 +3436,334 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn composite_quad(x: f32, y: f32, width: f32, height: f32) -> Quad {
+        let bounds = Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        };
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            border_color: gpui::red(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn translucent_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
+        let mut quad = composite_quad(x, y, width, height);
+        quad.background = color.into();
+        quad.border_color = color;
+        quad
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn overlapping_group_scene(recording: bool) -> Scene {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(recording);
+        scene.set_composite_path(gpui::CompositePath::Optimized);
+        scene.set_viewport(Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 48.0.into(),
+            },
+        });
+        scene.push_layer();
+        let clip = ContentMask {
+            bounds: Bounds {
+                origin: Point {
+                    x: 8.0.into(),
+                    y: 8.0.into(),
+                },
+                size: Size {
+                    width: 40.0.into(),
+                    height: 32.0.into(),
+                },
+            },
+        };
+        scene.set_open_layer_clip(clip);
+        scene.set_open_layer_opacity(0.8);
+        let mut first = translucent_quad(
+            8.0,
+            8.0,
+            28.0,
+            20.0,
+            Hsla {
+                h: 0.0,
+                s: 1.0,
+                l: 0.5,
+                a: 0.5,
+            },
+        );
+        first.content_mask = clip;
+        let mut second = translucent_quad(
+            20.0,
+            14.0,
+            28.0,
+            20.0,
+            Hsla {
+                h: 0.6,
+                s: 1.0,
+                l: 0.5,
+                a: 0.5,
+            },
+        );
+        second.content_mask = clip;
+        scene.insert_primitive(first);
+        scene.insert_primitive(second);
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn recorded_group_scene(clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32) -> Scene {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(gpui::CompositePath::Optimized);
+        scene.set_viewport(Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 48.0.into(),
+            },
+        });
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: Point {
+                    x: clip_x.into(),
+                    y: clip_y.into(),
+                },
+                size: Size {
+                    width: clip_w.into(),
+                    height: clip_h.into(),
+                },
+            },
+        });
+        scene.insert_primitive(composite_quad(
+            clip_x,
+            clip_y,
+            clip_w.max(1.0),
+            clip_h.max(1.0),
+        ));
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn nested_recorded_group_scene() -> Scene {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(gpui::CompositePath::Optimized);
+        scene.set_viewport(Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 48.0.into(),
+            },
+        });
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: Point {
+                    x: 4.0.into(),
+                    y: 4.0.into(),
+                },
+                size: Size {
+                    width: 40.0.into(),
+                    height: 30.0.into(),
+                },
+            },
+        });
+        scene.insert_primitive(composite_quad(4.0, 4.0, 40.0, 30.0));
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds {
+                origin: Point {
+                    x: 10.0.into(),
+                    y: 8.0.into(),
+                },
+                size: Size {
+                    width: 20.2.into(),
+                    height: 10.1.into(),
+                },
+            },
+        });
+        scene.insert_primitive(composite_quad(10.0, 8.0, 20.2, 10.1));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.finish();
+        scene
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_group_targets_stay_unused_when_recording_is_off() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0.0, 0.0, 32.0, 24.0));
+        scene.finish();
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_group_targets_follow_visible_bounds() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(8.0, 8.0, 20.2, 10.1);
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let groups = scene.composite_groups();
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].hidden);
+        let frame = renderer.group_target_frame();
+        assert_eq!(frame.len(), 1);
+        assert_eq!(
+            frame[0].1,
+            groups[0].visible_bounds.size.width.0.ceil() as u32
+        );
+        assert_eq!(
+            frame[0].2,
+            groups[0].visible_bounds.size.height.0.ceil() as u32
+        );
+        assert!(frame[0].1 < 64);
+        assert!(frame[0].2 < 48);
+        assert_eq!(
+            renderer.group_target_scratch_bytes(),
+            u64::from(frame[0].1) * u64::from(frame[0].2) * 4
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_group_targets_reuse_only_after_retirement() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(0.0, 0.0, 32.0, 24.0);
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let first = renderer.group_target_frame();
+        assert_eq!(first.len(), 1);
+
+        renderer.hold_group_target_retirement();
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let held = renderer.group_target_frame();
+        assert_eq!(held.len(), 1);
+        assert_ne!(held[0].0, first[0].0);
+
+        renderer.retire_group_targets()?;
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let reused = renderer.group_target_frame();
+        assert_eq!(reused.len(), 1);
+        assert!(reused[0].0 == first[0].0 || reused[0].0 == held[0].0);
+        assert_eq!((reused[0].1, reused[0].2), (first[0].1, first[0].2));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn hidden_or_smaller_group_drops_the_full_size_target() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let large = recorded_group_scene(0.0, 0.0, 48.0, 32.0);
+        renderer.render_scene(&large, device_size(64, 48))?;
+        let large_frame = renderer.group_target_frame();
+        assert_eq!(large_frame.len(), 1);
+        let large_bytes = renderer.group_target_scratch_bytes();
+        renderer.retire_group_targets()?;
+
+        let hidden = recorded_group_scene(80.0, 80.0, 8.0, 8.0);
+        assert!(hidden.composite_groups()[0].hidden);
+        renderer.render_scene(&hidden, device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        assert_eq!(renderer.group_target_scratch_bytes(), 0);
+        renderer.retire_group_targets()?;
+
+        let smaller = recorded_group_scene(0.0, 0.0, 12.0, 8.0);
+        renderer.render_scene(&smaller, device_size(64, 48))?;
+        let small_frame = renderer.group_target_frame();
+        assert_eq!(small_frame.len(), 1);
+        assert!(small_frame[0].1 < large_frame[0].1);
+        assert!(small_frame[0].2 < large_frame[0].2);
+        assert!(renderer.group_target_scratch_bytes() < large_bytes);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_nested_group_targets_follow_visible_bounds() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = nested_recorded_group_scene();
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let groups = scene.composite_groups();
+        assert_eq!(groups.len(), 2);
+        let frame = renderer.group_target_frame();
+        assert_eq!(frame.len(), 2);
+        for (group, target) in groups.iter().zip(frame.iter()) {
+            assert!(!group.hidden);
+            assert_eq!(target.1, group.visible_bounds.size.width.0.ceil() as u32);
+            assert_eq!(target.2, group.visible_bounds.size.height.0.ceil() as u32);
+            assert!(target.1 < 64);
+            assert!(target.2 < 48);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_group_targets_reuse_after_the_previous_frame_retires() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = recorded_group_scene(0.0, 0.0, 32.0, 24.0);
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let first = renderer.group_target_frame();
+        assert_eq!(first.len(), 1);
+        renderer.retire_group_targets()?;
+        renderer.render_scene(&scene, device_size(64, 48))?;
+        let reused = renderer.group_target_frame();
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].0, first[0].0);
+        assert_eq!((reused[0].1, reused[0].2), (first[0].1, first[0].2));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_group_recording_keeps_overlapping_premultiplied_pixels() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let plain = overlapping_group_scene(false);
+        let recorded = overlapping_group_scene(true);
+        assert!(plain.composite_groups().is_empty());
+        assert_eq!(plain.quads.len(), recorded.quads.len());
+        let plain_image = renderer.render_scene_to_image(&plain, device_size(64, 48))?;
+        assert!(renderer.group_target_frame().is_empty());
+        let recorded_image = renderer.render_scene_to_image(&recorded, device_size(64, 48))?;
+        assert_eq!(plain_image.as_bytes(), recorded_image.as_bytes());
+        assert_eq!(renderer.group_target_frame().len(), 1);
         Ok(())
     }
 
@@ -3753,14 +4121,18 @@ mod tests {
                         size: gpui::size(gpui::ScaledPixels(24.), gpui::ScaledPixels(16.)),
                     },
                     content_mask: full_mask,
-                    background: gpui::hsla(0.55, 0.4, 0.4, if i % 2 == 0 { 1.0 } else { 0.5 }).into(),
+                    background: gpui::hsla(0.55, 0.4, 0.4, if i % 2 == 0 { 1.0 } else { 0.5 })
+                        .into(),
                     ..Default::default()
                 });
                 if i % 4 == 0 {
                     scene.insert_primitive(gpui::Shadow {
                         blur_radius: gpui::ScaledPixels(6.),
                         bounds: gpui::Bounds {
-                            origin: gpui::point(gpui::ScaledPixels(x - 6.), gpui::ScaledPixels(y - 6.)),
+                            origin: gpui::point(
+                                gpui::ScaledPixels(x - 6.),
+                                gpui::ScaledPixels(y - 6.),
+                            ),
                             size: gpui::size(gpui::ScaledPixels(36.), gpui::ScaledPixels(28.)),
                         },
                         shape_bounds: gpui::Bounds {
@@ -3793,7 +4165,10 @@ mod tests {
             }
             scene.insert_primitive(gpui::Quad {
                 bounds: gpui::Bounds {
-                    origin: gpui::point(gpui::ScaledPixels(spinner_x), gpui::ScaledPixels(spinner_y)),
+                    origin: gpui::point(
+                        gpui::ScaledPixels(spinner_x),
+                        gpui::ScaledPixels(spinner_y),
+                    ),
                     size: gpui::size(gpui::ScaledPixels(22.), gpui::ScaledPixels(22.)),
                 },
                 content_mask: full_mask,
