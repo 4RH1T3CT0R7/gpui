@@ -63,9 +63,9 @@ fn paragraph_slice_and_byte(text: &str, offset_utf16: usize) -> (&str, usize) {
         utf16 += ch.len_utf16();
     }
 
-    let start = text[..byte_at_offset]
-        .rfind(['\n', '\r'])
-        .map_or(0, |idx| idx + text[idx..].chars().next().map_or(1, char::len_utf8));
+    let start = text[..byte_at_offset].rfind(['\n', '\r']).map_or(0, |idx| {
+        idx + text[idx..].chars().next().map_or(1, char::len_utf8)
+    });
     let end = text[byte_at_offset..]
         .find(['\n', '\r'])
         .map_or(text.len(), |rel| byte_at_offset + rel);
@@ -79,20 +79,32 @@ mod tests {
     #[test]
     fn arabic_with_digits_has_rtl_paragraph_base() {
         let text = "مرحبا 123";
-        assert_eq!(paragraph_base_direction(text, 0), BaseDirection::RightToLeft);
-        assert_eq!(paragraph_base_direction(text, 6), BaseDirection::RightToLeft);
+        assert_eq!(
+            paragraph_base_direction(text, 0),
+            BaseDirection::RightToLeft
+        );
+        assert_eq!(
+            paragraph_base_direction(text, 6),
+            BaseDirection::RightToLeft
+        );
     }
 
     #[test]
     fn emoji_prefix_before_arabic_has_rtl_paragraph_base() {
         let text = "👍 مرحبا";
-        assert_eq!(paragraph_base_direction(text, 0), BaseDirection::RightToLeft);
+        assert_eq!(
+            paragraph_base_direction(text, 0),
+            BaseDirection::RightToLeft
+        );
     }
 
     #[test]
     fn arabic_with_korean_has_rtl_base_and_ltr_korean_run() {
         let text = "مرحبا 안녕";
-        assert_eq!(paragraph_base_direction(text, 6), BaseDirection::RightToLeft);
+        assert_eq!(
+            paragraph_base_direction(text, 6),
+            BaseDirection::RightToLeft
+        );
         let bidi = BidiInfo::new(text, None);
         let korean_byte = text.find("안녕").unwrap();
         assert!(bidi.levels[korean_byte].is_ltr());
@@ -101,9 +113,18 @@ mod tests {
     #[test]
     fn multi_paragraph_uses_surrounding_paragraph_only() {
         let text = "Hello\nمرحبا 123\nWorld";
-        assert_eq!(paragraph_base_direction(text, 2), BaseDirection::LeftToRight);
-        assert_eq!(paragraph_base_direction(text, 12), BaseDirection::RightToLeft);
-        assert_eq!(paragraph_base_direction(text, 18), BaseDirection::LeftToRight);
+        assert_eq!(
+            paragraph_base_direction(text, 2),
+            BaseDirection::LeftToRight
+        );
+        assert_eq!(
+            paragraph_base_direction(text, 12),
+            BaseDirection::RightToLeft
+        );
+        assert_eq!(
+            paragraph_base_direction(text, 18),
+            BaseDirection::LeftToRight
+        );
     }
 
     #[test]
@@ -118,7 +139,10 @@ mod tests {
         let arabic_utf16 = text[..text.find("مرحبا").unwrap()].encode_utf16().count();
         let world_utf16 = text[..text.find("world").unwrap()].encode_utf16().count();
         assert_eq!(run_direction(text, 0), BaseDirection::LeftToRight);
-        assert_eq!(run_direction(text, arabic_utf16), BaseDirection::RightToLeft);
+        assert_eq!(
+            run_direction(text, arabic_utf16),
+            BaseDirection::RightToLeft
+        );
         assert_eq!(run_direction(text, world_utf16), BaseDirection::LeftToRight);
     }
 
@@ -127,7 +151,10 @@ mod tests {
         let text = "مرحبا 123";
         let digits_utf16 = text[..text.find("123").unwrap()].encode_utf16().count();
         assert_eq!(run_direction(text, 0), BaseDirection::RightToLeft);
-        assert_eq!(run_direction(text, digits_utf16), BaseDirection::LeftToRight);
+        assert_eq!(
+            run_direction(text, digits_utf16),
+            BaseDirection::LeftToRight
+        );
     }
 
     #[test]
@@ -135,7 +162,10 @@ mod tests {
         let text = "مرحبا 안녕";
         let korean_utf16 = text[..text.find("안녕").unwrap()].encode_utf16().count();
         assert_eq!(run_direction(text, 0), BaseDirection::RightToLeft);
-        assert_eq!(run_direction(text, korean_utf16), BaseDirection::LeftToRight);
+        assert_eq!(
+            run_direction(text, korean_utf16),
+            BaseDirection::LeftToRight
+        );
     }
 
     #[test]

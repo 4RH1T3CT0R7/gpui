@@ -1229,13 +1229,10 @@ impl Element for InteractiveText {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
-        window.with_optional_element_state::<InteractiveTextState, _>(
+        window.with_optional_state_mut::<InteractiveTextState, _>(
             global_id,
             |interactive_state, window| {
-                let mut interactive_state = interactive_state
-                    .map(|interactive_state| interactive_state.unwrap_or_default());
-
-                if let Some(interactive_state) = interactive_state.as_mut() {
+                if let Some(interactive_state) = interactive_state {
                     if self.tooltip_builder.is_some() {
                         self.tooltip_id =
                             set_tooltip_on_window(&interactive_state.active_tooltip, window);
@@ -1248,8 +1245,7 @@ impl Element for InteractiveText {
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
-                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                (hitbox, interactive_state)
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
         )
     }
@@ -1266,10 +1262,10 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
-        window.with_element_state::<InteractiveTextState, _>(
+        window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let interactive_state = interactive_state.get_or_insert_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1415,8 +1411,6 @@ impl Element for InteractiveText {
 
                 self.text
                     .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
-
-                ((), interactive_state)
             },
         );
     }
@@ -1769,13 +1763,13 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let inside = links.at(3);
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
-            window.simulate_mouse_move(links.at(1), cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(links.at(1), cx);
+            window.dispatch_mouse_move(inside, cx);
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(inside + point(px(0.), px(1.)), cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
     }

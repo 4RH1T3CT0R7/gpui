@@ -15,7 +15,7 @@ use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -152,7 +152,7 @@ pub struct MetalRenderer {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    sprite_atlas: Arc<MetalAtlas>,
+    sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -374,11 +374,7 @@ impl MetalRenderer {
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
-        )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -434,8 +430,21 @@ impl MetalRenderer {
             .unwrap_or(ptr::null_mut())
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// Reports the device selected for this renderer. Metal drivers ship with
+    /// the OS, so the system version and build identify the driver release.
+    pub fn gpu_specs(&self) -> gpui::GpuSpecs {
+        gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: self.device.name().to_string(),
+            driver_name: "Metal".into(),
+            driver_info: NSProcessInfo::processInfo()
+                .operatingSystemVersionString()
+                .to_string(),
+        }
     }
 
     pub fn presents_with_transaction(&self) -> bool {
@@ -467,6 +476,16 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_drawable(scene, None);
+    }
+
+    /// Draw into a drawable acquired in advance from this renderer's layer,
+    /// or acquire one synchronously when `None` is passed.
+    pub fn draw_with_drawable(
+        &mut self,
+        scene: &Scene,
+        acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -492,9 +511,15 @@ impl MetalRenderer {
             flush.commit();
             flush.waitUntilCompleted();
         }
+        debug_assert!(
+            acquired
+                .as_ref()
+                .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
+            "drawable must come from this renderer's layer"
+        );
         let observer = self.observer.take();
         let waiting = std::time::Instant::now();
-        let Some(drawable) = layer.nextDrawable() else {
+        let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -1833,7 +1858,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         Ok(())
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
     }
 
@@ -1854,11 +1879,12 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 mod tests {
     use super::*;
     use gpui::Point;
-    use objc2_core_foundation::{CFDictionary, CFType};
+    use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelBufferMetalCompatibilityKey,
     };
 
     #[cfg(feature = "bench-support")]
@@ -1902,10 +1928,19 @@ mod tests {
 
     #[test]
     fn render_core_video_surface() {
-        let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
-        let attributes = CFDictionary::from_slices(
-            &[surface_properties_key],
-            &[&*CFDictionary::<CFType, CFType>::empty()],
+        // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
+        let keys = unsafe {
+            [
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferMetalCompatibilityKey,
+            ]
+        };
+        let attributes = CFDictionary::<_, CFType>::from_slices(
+            &keys,
+            &[
+                &CFDictionary::<CFType, CFType>::empty(),
+                CFBoolean::new(true),
+            ],
         );
         let mut image_buffer = ptr::null_mut();
         assert_eq!(
@@ -2001,7 +2036,12 @@ mod tests {
         drop(renderer);
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        assert_eq!(
+            command_buffer.status(),
+            MTLCommandBufferStatus::Completed,
+            "Metal failed to render after dropping the scene and renderer: {:?}",
+            command_buffer.error(),
+        );
         assert_eq!(
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image

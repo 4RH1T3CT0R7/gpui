@@ -1,4 +1,5 @@
 #![cfg(target_os = "windows")]
+#![doc = include_str!("../README.md")]
 
 mod clipboard;
 mod destination_list;
@@ -15,6 +16,7 @@ mod system_settings;
 mod util;
 mod vsync;
 mod vsync_cadence;
+mod vsync_worker;
 mod wic;
 mod window;
 mod wrapper;

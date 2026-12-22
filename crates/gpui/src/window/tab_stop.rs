@@ -1,4 +1,4 @@
-use std::{fmt::Debug, ops};
+use std::fmt::Debug;
 
 use gpui_util::collections::FxHashMap;
 
@@ -20,7 +20,7 @@ pub(super) struct TabStopMap {
 }
 
 #[derive(Debug, Clone)]
-enum TabStopOperation {
+pub(super) enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
@@ -162,18 +162,12 @@ impl TabStopMap {
         self.sorted = true;
     }
 
-    pub(super) fn replay(&mut self, source: &Self, range: ops::Range<usize>) {
-        for node in &source.insertion_history[range] {
-            match node {
-                TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
-                TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
-                TabStopOperation::GroupEnd => self.end_group(),
-            }
+    pub(super) fn apply(&mut self, op: &TabStopOperation) {
+        match op {
+            TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
+            TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
+            TabStopOperation::GroupEnd => self.end_group(),
         }
-    }
-
-    pub(super) fn paint_index(&self) -> usize {
-        self.insertion_history.len()
     }
 
     pub(super) fn tab_stop_count(&self) -> usize {
@@ -191,6 +185,33 @@ impl TabStopMap {
         );
         handle.cloned()
     }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(
+        &self,
+        focus_index: impl Fn(FocusId) -> Option<usize>,
+    ) -> Vec<TabStopSnapshot> {
+        self.insertion_history
+            .iter()
+            .map(|op| match op {
+                TabStopOperation::Insert(handle) => TabStopSnapshot::Insert(
+                    focus_index(handle.id),
+                    handle.tab_index,
+                    handle.tab_stop,
+                ),
+                TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
+                TabStopOperation::GroupEnd => TabStopSnapshot::End,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum TabStopSnapshot {
+    Group(isize),
+    End,
+    Insert(Option<usize>, isize, bool),
 }
 
 #[cfg(test)]

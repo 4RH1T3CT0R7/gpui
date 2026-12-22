@@ -207,13 +207,13 @@ impl Element for NativeViewElement {
         // occurrence in paint order blocks mouse input. An occurrence that is
         // clipped away paints nothing and doesn't count as the first.
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
-        let hitbox_index = window.next_frame.hitboxes.len();
+        let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if is_visible {
             window
-                .next_frame
-                .native_view_hitboxes
-                .push((state.id, hitbox_index));
+                .rendered_frame
+                .records
+                .push_native_view_hitbox(state.id, hitbox_index);
         }
         Some(hitbox)
     }
@@ -234,7 +234,7 @@ impl Element for NativeViewElement {
         let id = self.0.0.id;
         let bounds = window.snap_bounds(hitbox.bounds);
         let content_mask = window.snapped_content_mask();
-        window.next_frame.scene.insert_primitive(PaintNativeView {
+        window.rendered_frame.insert_primitive(PaintNativeView {
             order: 0,
             id,
             hitbox_id: hitbox.id,
@@ -388,7 +388,7 @@ mod tests {
     #[gpui::test]
     fn focusing_a_native_view_gives_it_keyboard_input(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
 
         let id = window
             .update(cx, |view, window, cx| {
@@ -415,7 +415,7 @@ mod tests {
     #[gpui::test]
     fn platform_focus_of_a_native_view_focuses_its_handle(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let id = window
             .update(cx, |view, window, cx| {
                 window.focus(&view.other_focus, cx);
@@ -444,7 +444,7 @@ mod tests {
             ]);
         });
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         window
             .update(cx, |view, window, cx| {
                 view.native_view.reserve_action::<Reserved>();
@@ -514,7 +514,7 @@ mod tests {
     #[gpui::test]
     fn mouse_reaches_a_native_view_only_where_nothing_blocks_it(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let id = window
             .update(cx, |view, _, _| view.native_view.0.id)
             .unwrap();
@@ -613,7 +613,7 @@ mod tests {
         let id = window
             .update(cx, |view, _, _| view.native_view.0.id)
             .unwrap();
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let painted_first = point(px(75.), px(75.));
         let painted_again = point(px(250.), px(50.));
         assert_eq!(
@@ -671,7 +671,7 @@ mod tests {
                 v.view.0.id
             })
             .unwrap();
-        let platform = cx.test_window(window.into());
+        let platform = cx.platform().expect_window(window.into());
         assert_eq!(
             platform.hit_test_native_view(point(px(40.), px(40.))),
             Some(id)
@@ -815,7 +815,7 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(renders.get(), 1, "cached tile should reuse its prepaint");
             w.update(&mut cx, |_, window, _| {
-                let root_hitbox = window.rendered_frame.hitboxes[0].id;
+                let root_hitbox = window.rendered_frame.records.hitboxes()[0].id;
                 let root_hovered = |pos| {
                     let ht = window.rendered_frame.hit_test(pos);
                     ht.ids[..ht.hover_hitbox_count].contains(&root_hitbox)
@@ -855,7 +855,7 @@ mod tests {
     #[gpui::test]
     fn native_view_stays_attached_until_its_last_handle_is_dropped(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let other_handle = window
             .update(cx, |view, _, _| view.native_view.clone())
             .unwrap();

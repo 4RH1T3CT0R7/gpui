@@ -56,8 +56,8 @@ impl Pasteboard {
         // outlive the autorelease pool in which it was created.
         Self {
             inner,
-            text_hash_type: NSString::from_str("zed-text-hash"),
-            metadata_type: NSString::from_str("zed-metadata"),
+            text_hash_type: NSString::from_str("dev.gpui.text-hash"),
+            metadata_type: NSString::from_str("dev.gpui.metadata"),
         }
     }
 
@@ -301,50 +301,90 @@ mod tests {
 
     use super::*;
 
-    /// A private named pasteboard for one test, released when dropped.
-    ///
-    /// Named pasteboards are shared system-wide, so the name includes the test
-    /// and the process: concurrent test runs on one machine then never share a
-    /// pasteboard, while names stay predictable within a run.
+    /// An isolated AppKit pasteboard. Never falls back to the general pasteboard.
     struct TestPasteboard(Pasteboard);
 
     impl TestPasteboard {
-        fn new(test_name: &str) -> Self {
-            let name = NSString::from_str(&format!(
-                "zed-test-pasteboard-{}-{test_name}",
-                std::process::id()
-            ));
-            let pasteboard = Pasteboard::new(NSPasteboard::pasteboardWithName(&name));
-            // A crashed earlier run whose process ID was reused may have left
-            // contents behind.
-            pasteboard.inner.clearContents();
-            Self(pasteboard)
+        fn unique() -> Self {
+            // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
+            let board: Option<Retained<NSPasteboard>> =
+                unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+            Self(Pasteboard::new(
+                board.expect("private pasteboard unavailable"),
+            ))
         }
 
         fn read(&self) -> Option<ClipboardItem> {
             self.0.read(&ClipboardImagePreferences::default())
         }
-    }
 
-    impl std::ops::Deref for TestPasteboard {
-        type Target = Pasteboard;
-
-        fn deref(&self) -> &Pasteboard {
-            &self.0
+        fn write(&self, item: ClipboardItem) {
+            self.0.write(item);
         }
     }
 
     impl Drop for TestPasteboard {
         fn drop(&mut self) {
-            // SAFETY: `releaseGlobally` takes no arguments and returns nothing,
-            // and the pasteboard is not used after this.
+            // SAFETY: Only this fixture owns the unique pasteboard and won't use it again.
             let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
         }
     }
 
     #[test]
+    fn text_and_metadata_are_replaced_together() {
+        let clipboard = TestPasteboard::unique();
+        let text = "héllo\n世界 🦀";
+        for item in [
+            ClipboardItem::new_string_with_json_metadata(text.into(), vec![3, 4]),
+            // Same text, so a stale metadata hash would still match.
+            ClipboardItem::new_string(text.into()),
+            ClipboardItem::new_string(String::new()),
+            ClipboardItem::new_string("replacement".into()),
+        ] {
+            clipboard.write(item.clone());
+            assert_eq!(clipboard.read(), Some(item));
+        }
+    }
+
+    #[test]
+    fn image_and_text_replace_each_other() {
+        let clipboard = TestPasteboard::unique();
+        let image = Image::from_bytes(
+            ImageFormat::PNG,
+            include_bytes!("../../gpui/examples/image/app-icon.png").to_vec(),
+        );
+        clipboard.write(ClipboardItem::new_string("before".into()));
+        clipboard.write(ClipboardItem::new_image(&image));
+        let result = clipboard.read().expect("missing clipboard image");
+        let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
+            panic!("expected only an image");
+        };
+        assert_eq!(actual.format, image.format);
+        assert_eq!(actual.bytes(), image.bytes());
+        let after = ClipboardItem::new_string("after".into());
+        clipboard.write(after.clone());
+        assert_eq!(clipboard.read(), Some(after));
+    }
+
+    #[test]
+    fn paths_keep_order_and_text_representation() {
+        let clipboard = TestPasteboard::unique();
+        let paths = ["/one file.txt", "/資料/two.txt"];
+        let item = ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    paths.iter().map(std::path::PathBuf::from).collect(),
+                )),
+                paths.join("\n").into(),
+            ],
+        };
+        clipboard.write(item.clone());
+        assert_eq!(clipboard.read(), Some(item));
+    }
+
+    #[test]
     fn test_string() {
-        let pasteboard = TestPasteboard::new("test_string");
+        let pasteboard = TestPasteboard::unique();
         assert_eq!(pasteboard.read(), None);
 
         let item = ClipboardItem::new_string("1".to_string());
@@ -363,6 +403,7 @@ mod tests {
         unsafe {
             let bytes = NSData::with_bytes(text_from_other_app.as_bytes());
             pasteboard
+                .0
                 .inner
                 .setData_forType(Some(&bytes), NSPasteboardTypeString);
         }
@@ -380,12 +421,13 @@ mod tests {
 
     #[test]
     fn test_custom_types_survive_creation_autorelease_pool() {
-        let pasteboard = autoreleasepool(|_| {
-            TestPasteboard::new("test_custom_types_survive_creation_autorelease_pool")
-        });
+        let pasteboard = autoreleasepool(|_| TestPasteboard::unique());
 
-        assert_eq!(pasteboard.text_hash_type.to_string(), "zed-text-hash");
-        assert_eq!(pasteboard.metadata_type.to_string(), "zed-metadata");
+        assert_eq!(
+            pasteboard.0.text_hash_type.to_string(),
+            "dev.gpui.text-hash"
+        );
+        assert_eq!(pasteboard.0.metadata_type.to_string(), "dev.gpui.metadata");
 
         let item = ClipboardItem {
             entries: vec![ClipboardEntry::String(
@@ -399,10 +441,10 @@ mod tests {
 
     #[test]
     fn test_read_external_path() {
-        let pasteboard = TestPasteboard::new("test_read_external_path");
+        let pasteboard = TestPasteboard::unique();
 
         unsafe {
-            simulate_external_file_copy(&pasteboard, &["/test.txt"]);
+            simulate_external_file_copy(&pasteboard.0, &["/test.txt"]);
         }
 
         let item = pasteboard.read().expect("should read clipboard item");
@@ -429,11 +471,11 @@ mod tests {
 
     #[test]
     fn test_read_external_paths_with_spaces() {
-        let pasteboard = TestPasteboard::new("test_read_external_paths_with_spaces");
+        let pasteboard = TestPasteboard::unique();
         let paths = ["/some file with spaces.txt"];
 
         unsafe {
-            simulate_external_file_copy(&pasteboard, &paths);
+            simulate_external_file_copy(&pasteboard.0, &paths);
         }
 
         let item = pasteboard.read().expect("should read clipboard item");
@@ -448,11 +490,11 @@ mod tests {
 
     #[test]
     fn test_read_multiple_external_paths() {
-        let pasteboard = TestPasteboard::new("test_read_multiple_external_paths");
+        let pasteboard = TestPasteboard::unique();
         let paths = ["/file.txt", "/image.png"];
 
         unsafe {
-            simulate_external_file_copy(&pasteboard, &paths);
+            simulate_external_file_copy(&pasteboard.0, &paths);
         }
 
         let item = pasteboard.read().expect("should read clipboard item");
@@ -477,14 +519,14 @@ mod tests {
             other => panic!("expected String, got {:?}", other),
         }
 
-        pasteboard.inner.clearContents();
+        pasteboard.0.inner.clearContents();
         pasteboard.write(item.clone());
         assert_eq!(pasteboard.read(), Some(item));
     }
 
     #[test]
     fn test_write_external_paths() {
-        let pasteboard = TestPasteboard::new("test_write_external_paths");
+        let pasteboard = TestPasteboard::unique();
         let paths = [
             PathBuf::from("/file.txt"),
             PathBuf::from("/some file with spaces.txt"),
@@ -509,7 +551,7 @@ mod tests {
     fn test_invalid_path_preserves_clipboard() {
         use std::os::unix::ffi::OsStrExt;
 
-        let pasteboard = TestPasteboard::new("test_invalid_path_preserves_clipboard");
+        let pasteboard = TestPasteboard::unique();
         let original = ClipboardItem::new_string("previous contents".into());
         pasteboard.write(original.clone());
         let invalid = PathBuf::from(std::ffi::OsStr::from_bytes(b"/file-\xff"));
@@ -523,7 +565,7 @@ mod tests {
 
     #[test]
     fn test_read_image() {
-        let pasteboard = TestPasteboard::new("test_read_image");
+        let pasteboard = TestPasteboard::unique();
 
         // Smallest valid PNG: 1x1 transparent pixel
         let png_bytes: &[u8] = &[
@@ -538,10 +580,10 @@ mod tests {
         unsafe {
             let ns_png_type = NSPasteboardTypePNG;
             let types_array = NSArray::from_slice(&[ns_png_type]);
-            pasteboard.inner.declareTypes_owner(&types_array, None);
+            pasteboard.0.inner.declareTypes_owner(&types_array, None);
 
             let data = NSData::with_bytes(png_bytes);
-            pasteboard.inner.setData_forType(Some(&data), ns_png_type);
+            pasteboard.0.inner.setData_forType(Some(&data), ns_png_type);
         }
 
         let item = pasteboard.read().expect("should read PNG image");
@@ -559,7 +601,7 @@ mod tests {
 
     #[test]
     fn test_ranked_image_read_preserves_text_precedence() {
-        let pasteboard = TestPasteboard::new("test_ranked_image_read_preserves_text_precedence");
+        let pasteboard = TestPasteboard::unique();
         let preferences = ClipboardImagePreferences::new(&[ImageFormat::TIFF]);
         let fallback = Image::from_bytes(ImageFormat::PNG, vec![1]);
         let preferred = Image::from_bytes(ImageFormat::TIFF, vec![2]);
@@ -567,9 +609,10 @@ mod tests {
         let preferred_type = pasteboard_type_for_image(&preferred.format);
         let types = NSArray::from_slice(&[&*fallback_type, &*preferred_type]);
         // SAFETY: A nil owner requires no Objective-C callbacks.
-        unsafe { pasteboard.inner.declareTypes_owner(&types, None) };
+        unsafe { pasteboard.0.inner.declareTypes_owner(&types, None) };
         assert!(
             pasteboard
+                .0
                 .inner
                 .setData_forType(Some(&NSData::with_bytes(&fallback.bytes)), &fallback_type)
         );
@@ -579,12 +622,14 @@ mod tests {
         );
         assert!(
             pasteboard
+                .0
                 .inner
                 .setData_forType(Some(&NSData::with_bytes(&[])), &preferred_type)
         );
         assert_eq!(pasteboard.0.read(&preferences), Some(fallback.into()));
         assert!(
             pasteboard
+                .0
                 .inner
                 .setData_forType(Some(&NSData::with_bytes(&preferred.bytes)), &preferred_type)
         );
@@ -594,9 +639,10 @@ mod tests {
         let text_type = unsafe { NSPasteboardTypeString };
         let types = NSArray::from_slice(&[text_type]);
         // SAFETY: A nil owner requires no Objective-C callbacks.
-        unsafe { pasteboard.inner.addTypes_owner(&types, None) };
+        unsafe { pasteboard.0.inner.addTypes_owner(&types, None) };
         assert!(
             pasteboard
+                .0
                 .inner
                 .setData_forType(Some(&NSData::with_bytes(b"keep the text")), text_type)
         );
@@ -608,7 +654,7 @@ mod tests {
 
     #[test]
     fn test_registered_custom_image_type() {
-        let pasteboard = TestPasteboard::new("test_registered_custom_image_type");
+        let pasteboard = TestPasteboard::unique();
         let image = Image::from_bytes(
             ImageFormat::from_mime_type("image/heic").unwrap(),
             vec![1, 2, 3],
@@ -616,7 +662,9 @@ mod tests {
         pasteboard.write(image.clone().into());
 
         assert_eq!(
-            pasteboard.data_for_type(&NSString::from_str("public.heic")),
+            pasteboard
+                .0
+                .data_for_type(&NSString::from_str("public.heic")),
             Some(image.bytes.clone())
         );
         assert_eq!(pasteboard.read(), Some(image.into()));
@@ -624,14 +672,14 @@ mod tests {
 
     #[test]
     fn test_unregistered_image_type_round_trip() {
-        let pasteboard = TestPasteboard::new("test_unregistered_image_type_round_trip");
+        let pasteboard = TestPasteboard::unique();
         let image = Image::from_bytes(
             ImageFormat::from_mime_type("image/x-gpui-test-raster+binary").unwrap(),
             vec![1, 2, 3],
         );
         pasteboard.write(image.clone().into());
 
-        let types = pasteboard.inner.types().unwrap();
+        let types = pasteboard.0.inner.types().unwrap();
         assert!(
             types
                 .iter()
