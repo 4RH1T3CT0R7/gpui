@@ -8102,6 +8102,12 @@ impl Window {
         self.platform_window.gpu_specs()
     }
 
+    /// Whether this window draws what is painted with [`Self::paint_backdrop_effect`]. Paint something else if it
+    /// doesn't. Ask when painting: the answer can change when the renderer recovers from a lost device.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        self.platform_window.supports_backdrop_effects()
+    }
+
     /// Performs the platform's titlebar double-click action where supported.
     pub fn titlebar_double_click(&self) {
         self.platform_window
@@ -13753,6 +13759,12 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn a_window_without_a_renderer_supports_no_backdrop_effects(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| assert!(!window.supports_backdrop_effects()));
     }
 
     #[gpui::test]

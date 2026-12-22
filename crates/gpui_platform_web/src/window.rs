@@ -1044,6 +1044,14 @@ impl PlatformWindow for WebWindow {
             .supports_dual_source_blending()
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        self.inner
+            .state
+            .borrow()
+            .renderer
+            .supports_backdrop_effects()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.inner.state.borrow().renderer.gpu_specs()
     }

@@ -1075,6 +1075,14 @@ impl PlatformWindow for TestWindow {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
+    fn supports_backdrop_effects(&self) -> bool {
+        self.0
+            .lock()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }

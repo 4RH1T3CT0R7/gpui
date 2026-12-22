@@ -85,6 +85,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         Ok(())
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        false
+    }
+
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.sprite_atlas()
     }
