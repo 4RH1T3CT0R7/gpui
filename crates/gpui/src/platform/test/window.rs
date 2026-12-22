@@ -70,6 +70,7 @@ pub(super) struct TestWindowState {
     is_fullscreen: bool,
     is_maximized: bool,
     scale_factor: f32,
+    mouse_position: Point<Pixels>,
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
@@ -221,6 +222,7 @@ impl TestWindow {
             is_maximized: false,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
+            mouse_position: Point::default(),
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
@@ -513,6 +515,9 @@ impl TestWindow {
         {
             platform.restore_cursor_visibility();
         }
+        if let Some(position) = pointer_position(&event) {
+            lock.mouse_position = position;
+        }
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
@@ -687,7 +692,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {
@@ -1074,6 +1079,32 @@ impl PlatformWindow for TestWindow {
         fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
 
         fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
+    match event {
+        PlatformInput::MouseMove(event) => Some(event.position),
+        PlatformInput::MouseDown(event) => Some(event.position),
+        PlatformInput::MouseUp(event) => Some(event.position),
+        PlatformInput::MouseExited(event) => Some(event.position),
+        PlatformInput::Scroll(event) => Some(event.position),
+        PlatformInput::Pinch(event) => Some(event.position),
+        PlatformInput::FileDrop(event) => match event {
+            crate::FileDropEvent::Entered { position, .. }
+            | crate::FileDropEvent::Pending { position }
+            | crate::FileDropEvent::Submit { position } => Some(*position),
+            crate::FileDropEvent::Exited | crate::FileDropEvent::Ended => None,
+        },
+        PlatformInput::KeyDown(_)
+        | PlatformInput::KeyUp(_)
+        | PlatformInput::ModifiersChanged(_)
+        | PlatformInput::MousePressure(_)
+        | PlatformInput::LongPress(_)
+        | PlatformInput::TouchDrag(_)
+        | PlatformInput::BackGesture(_)
+        | PlatformInput::Touch(_) => None,
     }
 }
 
