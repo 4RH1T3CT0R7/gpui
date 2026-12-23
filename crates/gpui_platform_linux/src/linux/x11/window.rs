@@ -59,6 +59,7 @@ x11rb::atom_manager! {
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
         _NET_WM_PID,
+        _NET_WM_USER_TIME,
         _NET_WM_NAME,
         _NET_WM_ICON,
         _NET_WM_STATE,
@@ -308,6 +309,22 @@ impl WmState {
         state
     }
 
+    /// A maximized or fullscreen window reports the bounds it restores to, so that saved
+    /// bounds reopen it with the same restore size.
+    fn window_bounds(
+        &self,
+        bounds: Bounds<Pixels>,
+        restore_bounds: Bounds<Pixels>,
+    ) -> WindowBounds {
+        if self.fullscreen {
+            WindowBounds::Fullscreen(restore_bounds)
+        } else if self.is_maximized() {
+            WindowBounds::Maximized(restore_bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    }
+
     fn is_maximized(&self) -> bool {
         // Iconifying a maximized window adds _NET_WM_STATE_HIDDEN without
         // clearing either maximization atom.
@@ -330,6 +347,8 @@ pub(crate) struct X11WindowState {
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
+    /// The last bounds the window had while neither maximized nor fullscreen.
+    restore_bounds: Bounds<Pixels>,
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
@@ -344,6 +363,8 @@ pub(crate) struct X11WindowState {
     /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
     /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
     is_mapped: bool,
+    /// The window was opened with `show: false` and is mapped when it is activated.
+    hidden_until_activated: bool,
     hovered: bool,
     redraw_requested: bool,
     client_side_decorations_supported: bool,
@@ -446,6 +467,9 @@ where
         .and_then(|response| response.check().map_err(|reply_error| anyhow!(reply_error)))
         .with_context(failure_context)
 }
+
+type WmStateRequest<'a> =
+    Result<Cookie<'a, Rc<XCBConnection>, xproto::GetPropertyReply>, ConnectionError>;
 
 pub(crate) fn get_reply<E, F, C, O>(
     failure_context: F,
@@ -640,6 +664,21 @@ impl X11WindowState {
                     &[pid],
                 ),
             )?;
+
+            // A user time of zero asks the window manager not to focus the window when it
+            // is mapped.
+            if !params.focus {
+                check_reply(
+                    || "X11 ChangeProperty for _NET_WM_USER_TIME failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_USER_TIME,
+                        xproto::AtomEnum::CARDINAL,
+                        &[0],
+                    ),
+                )?;
+            }
 
             let title = params.titlebar.and_then(|titlebar| titlebar.title);
             if let Some(title) = &title {
@@ -902,6 +941,7 @@ impl X11WindowState {
                 visual_id: visual.id,
                 colormap: owned_colormap,
                 bounds: bounds.to_pixels(scale_factor),
+                restore_bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
                 atoms: *atoms,
@@ -910,6 +950,7 @@ impl X11WindowState {
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
                 is_mapped: false,
+                hidden_until_activated: !params.show,
                 hovered: false,
                 redraw_requested: false,
                 appearance,
@@ -1185,30 +1226,34 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
+    fn request_wm_state(&self, atoms: &XcbAtoms) -> WmStateRequest<'_> {
+        self.xcb.get_property(
+            false,
+            self.x_window,
+            atoms._NET_WM_STATE,
+            xproto::AtomEnum::ATOM,
+            0,
+            u32::MAX,
+        )
+    }
+
+    fn read_wm_state(request: WmStateRequest, atoms: &XcbAtoms) -> anyhow::Result<WmState> {
+        let reply = get_reply(|| "X11 GetProperty for _NET_WM_STATE failed.", request)?;
+        let values = reply
+            .value
+            .chunks_exact(4)
+            .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        Ok(WmState::from_atoms(atoms, values))
+    }
+
     fn set_wm_properties(
         &self,
         mut state: std::cell::RefMut<X11WindowState>,
     ) -> anyhow::Result<()> {
-        let reply = get_reply(
-            || "X11 GetProperty for _NET_WM_STATE failed.",
-            self.xcb.get_property(
-                false,
-                self.x_window,
-                state.atoms._NET_WM_STATE,
-                xproto::AtomEnum::ATOM,
-                0,
-                u32::MAX,
-            ),
-        )?;
-
-        let atoms = reply
-            .value
-            .chunks_exact(4)
-            .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-
+        let wm_state = Self::read_wm_state(self.request_wm_state(&state.atoms), &state.atoms)?;
         let was_active = state.wm_state.active;
         let was_maximized = state.wm_state.is_maximized();
-        state.wm_state = WmState::from_atoms(&state.atoms, atoms);
+        state.wm_state = wm_state;
 
         // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
         // the client, and focus is the conventional means for the user to zero it.
@@ -1348,12 +1393,15 @@ impl X11WindowStatePtr {
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
         let (did_move, is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            // Real events are parent-relative. Queue both requests before waiting for either reply.
+            // Real events are parent-relative. Queue all requests before waiting for a reply.
             let translation = (!is_synthetic).then(|| {
                 self.xcb
                     .translate_coordinates(self.x_window, state.x_root_window, 0, 0)
             });
             let geometry = self.xcb.get_geometry(self.x_window);
+            // The window manager can change the geometry before the PropertyNotify for
+            // the new state arrives, so ask for the state now.
+            let wm_state = self.request_wm_state(&state.atoms);
             let bounds = configure_bounds(
                 bounds,
                 translation.map(|cookie| get_reply(|| "X11 TranslateCoordinates failed.", cookie)),
@@ -1363,6 +1411,13 @@ impl X11WindowStatePtr {
             let is_resize = bounds.size != state.bounds.size;
             let did_move = bounds.origin != state.bounds.origin;
             state.bounds = bounds;
+
+            if did_move || is_resize {
+                let wm_state = Self::read_wm_state(wm_state, &state.atoms)?;
+                if !wm_state.fullscreen && !wm_state.is_maximized() {
+                    state.restore_bounds = state.bounds;
+                }
+            }
 
             let gpu_size = render_extent(geometry)?;
             if let Some(renderer) = &mut state.renderer {
@@ -1491,39 +1546,29 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if state.wm_state.fullscreen {
-            WindowBounds::Fullscreen(state.bounds)
-        } else if state.wm_state.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            WindowBounds::Windowed(state.bounds)
-        }
+        state
+            .wm_state
+            .window_bounds(state.bounds, state.restore_bounds)
     }
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if state.wm_state.fullscreen {
-            WindowBounds::Fullscreen(state.bounds)
-        } else if state.wm_state.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            let mut bounds = state.bounds;
-            let [left, right, top, bottom] = state.last_insets;
+        let mut bounds = state.bounds;
+        let [left, right, top, bottom] = state.last_insets;
 
-            let [left, right, top, bottom] = [
-                px((left as f32) / state.scale_factor),
-                px((right as f32) / state.scale_factor),
-                px((top as f32) / state.scale_factor),
-                px((bottom as f32) / state.scale_factor),
-            ];
+        let [left, right, top, bottom] = [
+            px((left as f32) / state.scale_factor),
+            px((right as f32) / state.scale_factor),
+            px((top as f32) / state.scale_factor),
+            px((bottom as f32) / state.scale_factor),
+        ];
 
-            bounds.origin.x += left;
-            bounds.origin.y += top;
-            bounds.size.width -= left + right;
-            bounds.size.height -= top + bottom;
+        bounds.origin.x += left;
+        bounds.origin.y += top;
+        bounds.size.width -= left + right;
+        bounds.size.height -= top + bottom;
 
-            WindowBounds::Windowed(bounds)
-        }
+        state.wm_state.window_bounds(bounds, state.restore_bounds)
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1692,6 +1737,15 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
+        let show = std::mem::take(&mut self.0.state.borrow_mut().hidden_until_activated);
+        if show {
+            check_reply(
+                || "X11 MapWindow failed.",
+                self.0.xcb.map_window(self.0.x_window),
+            )
+            .log_err();
+        }
+
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
@@ -1786,6 +1840,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn map_window(&mut self) -> anyhow::Result<()> {
+        if self.0.state.borrow().hidden_until_activated {
+            return Ok(());
+        }
         check_reply(
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
@@ -2306,7 +2363,7 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
+    use gpui::{point, size};
 
     #[test]
     fn configure_notify_uses_root_coordinates_and_event_size() {
@@ -2334,6 +2391,36 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
+    }
+
+    #[test]
+    fn maximized_and_fullscreen_windows_report_their_restore_bounds() {
+        let screen = gpui::Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let restore = gpui::Bounds::new(point(px(40.), px(30.)), size(px(800.), px(600.)));
+        let state = WmState::default();
+        assert_eq!(
+            state.window_bounds(screen, restore),
+            WindowBounds::Windowed(screen)
+        );
+
+        let state = WmState {
+            maximized_vertical: true,
+            maximized_horizontal: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.window_bounds(screen, restore),
+            WindowBounds::Maximized(restore)
+        );
+
+        let state = WmState {
+            fullscreen: true,
+            ..state
+        };
+        assert_eq!(
+            state.window_bounds(screen, restore),
+            WindowBounds::Fullscreen(restore)
+        );
     }
 
     #[test]
