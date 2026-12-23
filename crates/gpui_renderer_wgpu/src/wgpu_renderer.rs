@@ -194,11 +194,10 @@ impl SharedPipelines {
 }
 
 /// Everything that differs between two pipelines of one device.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
     name: &'static str,
-    surface_format: wgpu::TextureFormat,
-    premultiplied_alpha: bool,
+    color_target: wgpu::ColorTargetState,
     depth_format: wgpu::TextureFormat,
     uses_texture_instance_data: bool,
 }
@@ -1359,17 +1358,11 @@ impl WgpuPipelines {
         let depth_format = self.depth_format;
 
         let shared = self.shared.clone();
-        let (surface_format, premultiplied_alpha, uses_texture_instance_data) = (
-            self.surface_format,
-            self.premultiplied_alpha,
-            self.uses_texture_instance_data,
-        );
-        let pipeline_key = |name| PipelineKey {
+        let pipeline_key = |name, target: &wgpu::ColorTargetState| PipelineKey {
             name,
-            surface_format,
-            premultiplied_alpha,
+            color_target: target.clone(),
             depth_format,
-            uses_texture_instance_data,
+            uses_texture_instance_data: self.uses_texture_instance_data,
         };
 
         let create_pipeline =
@@ -1380,10 +1373,10 @@ impl WgpuPipelines {
              data_layout: &wgpu::BindGroupLayout,
              texture_layout: Option<&wgpu::BindGroupLayout>,
              topology: wgpu::PrimitiveTopology,
-             color_targets: &[Option<wgpu::ColorTargetState>],
+             target: wgpu::ColorTargetState,
              depth_write_enabled: bool,
              module: &dyn Deref<Target = wgpu::ShaderModule>| {
-                shared.get_or_create(pipeline_key(name), || {
+                shared.get_or_create(pipeline_key(name, &target), || {
                     let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
                     bind_group_layouts.extend(texture_layout.map(Some));
                     let pipeline_layout =
@@ -1405,7 +1398,7 @@ impl WgpuPipelines {
                         fragment: Some(wgpu::FragmentState {
                             module,
                             entry_point: Some(fs_entry),
-                            targets: color_targets,
+                            targets: &[Some(target)],
                             compilation_options: wgpu::PipelineCompilationOptions::default(),
                         }),
                         primitive: wgpu::PrimitiveState {
@@ -1460,7 +1453,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target.clone())],
+                    color_target.clone(),
                     false,
                     &shader_module,
                 ));
@@ -1476,7 +1469,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(opaque_target.clone())],
+                    opaque_target.clone(),
                     true,
                     &shader_module,
                 ));
@@ -1492,7 +1485,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(opaque_target)],
+                    opaque_target,
                     true,
                     &shader_module,
                 ));
@@ -1508,7 +1501,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target.clone())],
+                    color_target.clone(),
                     false,
                     &shader_module,
                 ));
@@ -1524,7 +1517,7 @@ impl WgpuPipelines {
                     &layouts.path_tiles,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target.clone())],
+                    color_target.clone(),
                     false,
                     &shader_module,
                 ));
@@ -1540,7 +1533,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target.clone())],
+                    color_target.clone(),
                     false,
                     &shader_module,
                 ));
@@ -1556,7 +1549,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     Some(&layouts.texture),
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target.clone())],
+                    color_target.clone(),
                     false,
                     &shader_module,
                 ));
@@ -1572,7 +1565,7 @@ impl WgpuPipelines {
                     &layouts.instances,
                     Some(&layouts.texture),
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(color_target)],
+                    color_target,
                     false,
                     &shader_module,
                 ));
@@ -1613,11 +1606,11 @@ impl WgpuPipelines {
                 &layouts.instances,
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
+                wgpu::ColorTargetState {
                     format: self.surface_format,
                     blend: Some(subpixel_blend),
                     write_mask: wgpu::ColorWrites::COLOR,
-                })],
+                },
                 false,
                 &subpixel_module,
             ));
@@ -1663,7 +1656,7 @@ impl WgpuPipelines {
                 write_mask: wgpu::ColorWrites::ALL,
             };
             let make_clear = |label: &'static str, entry_point: &str| {
-                shared.get_or_create(pipeline_key(label), || {
+                shared.get_or_create(pipeline_key(label, &clear_target), || {
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
                         layout: Some(&clear_layout),
@@ -7473,13 +7466,14 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert!(expected.1.is_some() && expected.2.is_some());
         assert!(render(&mut second)? == expected);
 
-        // Pipelines for another alpha mode differ, and the first ones are found again.
         let format = second.core.target_format;
         let alpha_mode = second.core.resources.pipelines.alpha_mode;
         second
             .core
             .rebuild_pipelines(format, wgpu::CompositeAlphaMode::PreMultiplied);
-        assert_ne!(render(&mut second)?.1, expected.1);
+        let alternate = render(&mut second)?;
+        assert_ne!(alternate.1, expected.1);
+        assert_eq!(alternate.2, expected.2);
         second.core.rebuild_pipelines(format, alpha_mode);
         assert!(render(&mut second)? == expected);
         Ok(())
