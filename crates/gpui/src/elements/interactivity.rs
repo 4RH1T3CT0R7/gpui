@@ -3213,9 +3213,11 @@ impl Interactivity {
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                        ongoing_scroll.borrow_mut().filter_at(
+                            &mut delta,
+                            event.touch_phase,
+                            cx.background_executor().now(),
+                        );
                     }
 
                     // A wheel may have only one axis, but a finger can move along either.
@@ -7757,6 +7759,32 @@ mod tests {
                 "{phase:?} {delta:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn scroll_axis_lock_ends_after_a_pause_on_the_executor_clock(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+            build: || {
+                let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
+                viewport.style().allow_concurrent_scroll = Some(true);
+                viewport
+            },
+        });
+        // Platforms without touch phases report every event as a move.
+        let mut scroll = |x, y| {
+            let delta = ScrollDelta::Pixels(point(px(x), px(y)));
+            scroll_content(cx, delta, TouchPhase::Moved)
+        };
+        assert_eq!(scroll(-10., -2.), point(px(-10.), px(0.)));
+        assert_eq!(scroll(-2., -4.), point(px(-12.), px(0.)));
+
+        cx.executor()
+            .advance_clock(crate::gestures::SCROLL_EVENT_SEPARATION);
+        let delta = ScrollDelta::Pixels(point(px(-2.), px(-4.)));
+        assert_eq!(
+            scroll_content(cx, delta, TouchPhase::Moved),
+            point(px(-12.), px(-4.))
+        );
     }
 
     #[gpui::test]
