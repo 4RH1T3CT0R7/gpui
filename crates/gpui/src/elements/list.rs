@@ -264,11 +264,11 @@ pub struct ListPrepaintState {
 enum ListItem {
     Unmeasured {
         size_hint: Option<Size<Pixels>>,
-        focus_handle: Option<FocusHandle>,
+        focus_handle: Option<Rc<FocusHandle>>,
     },
     Measured {
         size: Size<Pixels>,
-        focus_handle: Option<FocusHandle>,
+        focus_handle: Option<Rc<FocusHandle>>,
     },
 }
 
@@ -277,12 +277,12 @@ impl ListItem {
         if ready {
             Self::Measured {
                 size,
-                focus_handle: self.focus_handle(),
+                focus_handle: self.shared_focus_handle(),
             }
         } else {
             Self::Unmeasured {
                 size_hint: Some(size),
-                focus_handle: self.focus_handle(),
+                focus_handle: self.shared_focus_handle(),
             }
         }
     }
@@ -302,10 +302,19 @@ impl ListItem {
         }
     }
 
-    fn focus_handle(&self) -> Option<FocusHandle> {
+    fn shared_focus_handle(&self) -> Option<Rc<FocusHandle>> {
         match self {
             ListItem::Unmeasured { focus_handle, .. } | ListItem::Measured { focus_handle, .. } => {
                 focus_handle.clone()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn focus_handle(&self) -> Option<FocusHandle> {
+        match self {
+            ListItem::Unmeasured { focus_handle, .. } | ListItem::Measured { focus_handle, .. } => {
+                focus_handle.as_deref().cloned()
             }
         }
     }
@@ -314,7 +323,7 @@ impl ListItem {
         match self {
             ListItem::Unmeasured { focus_handle, .. } | ListItem::Measured { focus_handle, .. } => {
                 focus_handle
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|handle| handle.contains_focused(window, cx))
             }
         }
@@ -486,7 +495,7 @@ impl ListState {
             new_items.extend(
                 invalidated.iter().map(|item| ListItem::Unmeasured {
                     size_hint: item.size_hint(),
-                    focus_handle: item.focus_handle(),
+                    focus_handle: item.shared_focus_handle(),
                 }),
                 (),
             );
@@ -541,7 +550,7 @@ impl ListState {
             spliced_count += 1;
             ListItem::Unmeasured {
                 size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
-                focus_handle,
+                focus_handle: focus_handle.map(Rc::new),
             }
         });
         state.focused_item.get_mut().containers.clear();
@@ -2126,7 +2135,7 @@ impl Element for List {
                     size_hint: item
                         .size_hint()
                         .or_else(|| state.item_height_hint.map(|height| size(px(0.), height))),
-                    focus_handle: item.focus_handle(),
+                    focus_handle: item.shared_focus_handle(),
                 }),
                 (),
             );
@@ -7365,5 +7374,54 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    #[gpui::test]
+    fn list_item_shares_focus_handle_and_stays_compact(cx: &mut TestAppContext) {
+        assert!(
+            size_of::<super::ListItem>() <= 24,
+            "ListItem grew to {} bytes",
+            size_of::<super::ListItem>()
+        );
+
+        let focus = cx.update(|cx| cx.focus_handle());
+        let state = ListState::new(3, super::ListAlignment::Top, px(0.));
+        state.splice_focusable(1..2, [Some(focus.clone())]);
+        let initial_rc = state
+            .0
+            .borrow()
+            .items
+            .iter()
+            .nth(1)
+            .unwrap()
+            .shared_focus_handle()
+            .unwrap();
+
+        let state = state.with_uniform_item_height(px(24.));
+        assert_eq!(state.0.borrow().items.first().unwrap().focus_handle(), None);
+        let item1 = state.0.borrow().items.iter().nth(1).unwrap().clone();
+        assert_eq!(item1.focus_handle(), Some(focus.clone()));
+        assert!(Rc::ptr_eq(
+            &initial_rc,
+            &item1.shared_focus_handle().unwrap()
+        ));
+        assert_eq!(state.0.borrow().items.last().unwrap().focus_handle(), None);
+
+        let measured = item1.with_measurement(size(px(100.), px(24.)), true);
+        assert_eq!(measured.size(), Some(size(px(100.), px(24.))));
+        assert_eq!(measured.focus_handle(), Some(focus.clone()));
+        assert!(Rc::ptr_eq(
+            &initial_rc,
+            &measured.shared_focus_handle().unwrap()
+        ));
+
+        state.remeasure_items(0..3);
+        let remeasured = state.0.borrow().items.iter().nth(1).unwrap().clone();
+        assert_eq!(remeasured.focus_handle(), Some(focus));
+        assert!(Rc::ptr_eq(
+            &initial_rc,
+            &remeasured.shared_focus_handle().unwrap()
+        ));
+        assert!(state.0.borrow().items.summary().has_focus_handles);
     }
 }
