@@ -207,7 +207,34 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         self.0.last().map(|entry| (&entry.key, &entry.value))
     }
 
-    pub fn insert_tree(&mut self, other: TreeMap<K, V>) {
+    pub fn insert_tree(&mut self, mut other: TreeMap<K, V>) {
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        if other.is_empty() {
+            return;
+        }
+
+        // Disjoint key ranges can be joined without cloning and sorting every entry.
+        if self
+            .last()
+            .zip(other.first())
+            .is_some_and(|((last, _), (first, _))| last < first)
+        {
+            self.0.append(other.0, ());
+            return;
+        }
+        if other
+            .last()
+            .zip(self.first())
+            .is_some_and(|((last, _), (first, _))| last < first)
+        {
+            other.0.append(self.0.clone(), ());
+            *self = other;
+            return;
+        }
+
         let edits = other
             .iter()
             .map(|(key, value)| {
@@ -597,6 +624,83 @@ mod tests {
         assert_eq!(map.get(&"b"), Some(&2));
         assert_eq!(map.get(&"c"), Some(&3));
         assert_eq!(map.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn insert_tree_reuses_disjoint_ranges() {
+        #[derive(Debug)]
+        struct CountedValue(u32, Rc<Cell<usize>>);
+
+        impl Clone for CountedValue {
+            fn clone(&self) -> Self {
+                self.1.set(self.1.get() + 1);
+                Self(self.0, self.1.clone())
+            }
+        }
+
+        let clones = Rc::new(Cell::new(0));
+        let map = |range: std::ops::Range<u32>| {
+            TreeMap::from_ordered_entries(range.map(|i| (i, CountedValue(i, clones.clone()))))
+        };
+
+        for (left, right) in [
+            (0..0, 0..1024),
+            (0..1024, 1024..1024),
+            (0..1024, 1024..2048),
+            (1024..2048, 0..1024),
+            (0..1, 1..1024),
+            (1..1024, 0..1),
+        ] {
+            let mut destination = map(left.clone());
+            let incoming = map(right.clone());
+            let destination_snapshot = destination.clone();
+            let incoming_snapshot = incoming.clone();
+            let expected = left
+                .clone()
+                .chain(right.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            clones.set(0);
+            destination.insert_tree(incoming);
+            assert!(
+                clones.get() < 64,
+                "cloned {} values merging {left:?} and {right:?}",
+                clones.get()
+            );
+            assert!(
+                destination
+                    .iter()
+                    .map(|(&key, value)| (key, value.0))
+                    .eq(expected.into_iter().map(|key| (key, key)))
+            );
+            assert!(destination_snapshot.values().map(|value| value.0).eq(left));
+            assert!(incoming_snapshot.values().map(|value| value.0).eq(right));
+        }
+    }
+
+    #[test]
+    fn insert_tree_replaces_values_at_shared_boundaries() {
+        for (left, right) in [(0..=4, 4..=8), (4..=8, 0..=4)] {
+            let mut map = TreeMap::from_ordered_entries(left.clone().map(|key| (key, key)));
+            let other = TreeMap::from_ordered_entries(right.clone().map(|key| (key, key + 10)));
+            let snapshot = map.clone();
+            let other_snapshot = other.clone();
+
+            map.insert_tree(other);
+            let mut expected = left
+                .clone()
+                .map(|key| (key, key))
+                .collect::<BTreeMap<_, _>>();
+            expected.extend(right.clone().map(|key| (key, key + 10)));
+            assert!(map.iter().eq(expected.iter()));
+            assert_eq!(map.get(&4), Some(&14));
+            assert!(snapshot.values().copied().eq(left));
+            assert!(
+                other_snapshot
+                    .values()
+                    .copied()
+                    .eq(right.map(|key| key + 10))
+            );
+        }
     }
 
     #[test]
