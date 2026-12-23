@@ -2426,6 +2426,13 @@ impl App {
     /// On some platforms (e.g. macOS) you may be able to register URL schemes
     /// as part of app distribution, but this method exists to let you register
     /// schemes at runtime.
+    ///
+    /// On Windows the scheme is registered for the current user. Opening such a
+    /// URL starts the app again with the URL as its argument, and callbacks of
+    /// [`Application::on_open_urls`] are not called. Treat all arguments of such
+    /// a launch as untrusted: a URL with quotes can arrive as several. Apps with
+    /// package identity declare their schemes in the package manifest instead,
+    /// and get an error here.
     pub fn register_url_scheme(&self, scheme: &str) -> Task<Result<()>> {
         self.platform.register_url_scheme(scheme)
     }

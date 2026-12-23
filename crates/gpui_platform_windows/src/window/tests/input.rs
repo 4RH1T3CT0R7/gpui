@@ -34,6 +34,134 @@ use windows::{
 };
 
 #[test]
+fn handled_backspace_and_enter_end_the_pending_dead_key() -> anyhow::Result<()> {
+    use windows::{
+        Win32::UI::Input::KeyboardAndMouse::{
+            ActivateKeyboardLayout, GetKeyboardLayoutList, GetKeyboardState, HKL, KLF_NOTELLSHELL,
+            LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState,
+            UnloadKeyboardLayout, VK_A, VK_BACK, VK_CONTROL, VK_E, VK_ESCAPE, VK_F9, VK_LEFT,
+            VK_OEM_7, VK_RETURN, VK_TAB,
+        },
+        core::w,
+    };
+
+    // Each case presses the dead key `'`, then `key` with or without control, then `e`.
+    let cases = [
+        (VK_BACK, false, "'<backspace>e"),
+        (VK_RETURN, false, "'<enter>e"),
+        (VK_BACK, true, "'<backspace>e"),
+        (VK_RETURN, true, "'<enter>e"),
+        (VK_ESCAPE, false, "'<escape>e"),
+        // The window doesn't handle Tab, so Windows translates it as well.
+        (VK_TAB, false, "'e"),
+        // Windows keeps the dead key pending for these two.
+        (VK_LEFT, false, "<left>é"),
+        (VK_A, true, "<a>é"),
+    ];
+    let expected = cases.map(|(.., expected)| expected);
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let typed = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send.clone())),
+                )));
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                let mut propagate = true;
+                if let PlatformInput::KeyDown(event) = event
+                    && let key @ ("a" | "backspace" | "enter" | "escape" | "left" | "f8") =
+                        event.keystroke.key.as_str()
+                {
+                    propagate = false;
+                    // With a character and this preference, a text field skips key bindings.
+                    let types = (
+                        event.keystroke.key_char.as_ref(),
+                        event.prefer_character_input,
+                    );
+                    let _ = send.unbounded_send(match types {
+                        (None, false) => format!("<{key}>"),
+                        types => format!("<{key} {types:?}>"),
+                    });
+                }
+                DispatchEventResult {
+                    propagate,
+                    default_prevented: false,
+                }
+            })));
+
+            let mut saved = [0; 256];
+            // SAFETY: The array has 256 entries.
+            unsafe { GetKeyboardState(&mut saved).unwrap() };
+            let mut typed = Vec::new();
+            // SAFETY: Windows fills at most the length of the list, and the identifier is static.
+            let (layout, known, previous) = unsafe {
+                let mut layouts = vec![HKL::default(); GetKeyboardLayoutList(None) as usize];
+                GetKeyboardLayoutList(Some(&mut layouts));
+                let us_international = w!("00020409");
+                let layout = LoadKeyboardLayoutW(us_international, KLF_NOTELLSHELL).unwrap();
+                let previous = ActivateKeyboardLayout(layout, KLF_NOTELLSHELL).unwrap();
+                (layout, layouts.contains(&layout), previous)
+            };
+            for (key, control, _) in cases {
+                let mut text = String::new();
+                // Windows queues the character that a key types behind the F8 that follows the key.
+                // F9 types nothing, and its F8 comes after the last character.
+                let keys = [
+                    (VK_OEM_7, false),
+                    (key, control),
+                    (VK_E, false),
+                    (VK_F9, false),
+                ];
+                for (vkey, control) in keys {
+                    let mut state = [0; 256];
+                    state[VK_CONTROL.0 as usize] = if control { 0x80 } else { 0 };
+                    // SAFETY: The array has 256 entries and changes only this thread's keys. The
+                    // messages target a live test HWND and carry only values.
+                    unsafe {
+                        SetKeyboardState(&state).unwrap();
+                        // The message loop translates the key. The F8 tells when it is done.
+                        for vkey in [vkey, VK_F8] {
+                            let scan_code = MapVirtualKeyW(vkey.0.into(), MAPVK_VK_TO_VSC);
+                            let lparam = LPARAM(1 | (scan_code as isize) << 16);
+                            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vkey.0.into()), lparam)
+                                .unwrap();
+                        }
+                    }
+                    while let Some(event) = received.next().await
+                        && event != "<f8>"
+                    {
+                        // Typing an empty text would delete the selection.
+                        text.push_str(if event.is_empty() { "<empty>" } else { &event });
+                    }
+                }
+                typed.push(text);
+            }
+            // SAFETY: As above. This thread stops using the layout before it is unloaded.
+            unsafe {
+                SetKeyboardState(&saved).unwrap();
+                ActivateKeyboardLayout(previous, KLF_NOTELLSHELL).unwrap();
+                // Windows would keep a loaded layout in the user's list after the process ends.
+                if !known {
+                    UnloadKeyboardLayout(layout).unwrap();
+                }
+            }
+            typed
+        },
+    )?;
+    assert_eq!(typed, expected);
+    Ok(())
+}
+
+#[test]
 fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let (down, up) = inspect_window_on(

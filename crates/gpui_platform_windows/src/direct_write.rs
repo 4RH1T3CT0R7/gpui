@@ -1,3 +1,5 @@
+mod simple_text;
+
 use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
@@ -144,6 +146,7 @@ struct DirectWriteState {
     tab_intervals_em: FxHashMap<FontId, f32>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
+    simple_text_needs_no_typography: FxHashMap<FontId, bool>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
@@ -203,6 +206,7 @@ impl DirectWriteTextSystem {
                 tab_intervals_em: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
+                simple_text_needs_no_typography: FxHashMap::default(),
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
@@ -1000,6 +1004,14 @@ impl DirectWriteState {
                 self.set_fallback_fonts(components, &text_layout, text, font_runs)?;
             }
 
+            // A right-to-left line already has a width, measured with the typography.
+            if !right_to_left && self.needs_no_typography(text, font_runs) {
+                let whole_text = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: self.layout_line_scratch.len() as u32,
+                };
+                text_layout.SetTypography(None, whole_text)?;
+            }
             self.index_converter.reset(text);
             let (mut width, mut runs) =
                 self.draw_text_layout(components, &text_layout, right_to_left, &requested_fonts)?;
@@ -2004,13 +2016,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     "DirectWrite returned a null glyph advances array",
                 )?
             };
-            let glyph_offsets = unsafe {
-                slice_from_nullable(
-                    glyphrun.glyphOffsets,
-                    glyph_count,
-                    "DirectWrite returned a null glyph offsets array",
-                )?
-            };
+            // Without a typography, DirectWrite leaves the offsets of simple text out.
+            let glyph_offsets = (!glyphrun.glyphOffsets.is_null()).then(|| {
+                // SAFETY: A non-null array has an offset for each glyph of the run and outlives
+                // this call.
+                unsafe { slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) }
+            });
             let cluster_map = unsafe {
                 slice_from_nullable(
                     desc.clusterMap,
@@ -2043,7 +2054,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                         utf16_idx,
                     );
                 let glyph_advance = glyph_advances[glyph_idx];
-                let offset = glyph_offsets[glyph_idx];
+                let offset =
+                    glyph_offsets.map_or_else(Default::default, |offsets| offsets[glyph_idx]);
                 let x = if is_rtl {
                     baselineoriginx - advance - design_advances[glyph_idx] - offset.advanceOffset
                 } else {
@@ -2627,7 +2639,7 @@ fn write_analysis_text(
 /// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
 /// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
 /// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
-/// scripts on its own.
+/// scripts on its own. See [`simple_text`] for when a layout needs no typography.
 const DEFAULT_FEATURES: [FontFeatureTag; 7] = [
     FontFeatureTag::expect_valid(*b"liga"),
     FontFeatureTag::expect_valid(*b"clig"),

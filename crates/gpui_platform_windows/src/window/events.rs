@@ -471,6 +471,14 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // The accent is typed before the key arrives, so Backspace deletes it and Enter sends it.
+        let vkey = VIRTUAL_KEY(wparam.loword());
+        if let Some(accent) = crate::keyboard::finish_dead_key(vkey, lparam) {
+            self.with_input_handler(|input_handler| {
+                input_handler.replace_text_in_range(None, &accent);
+            });
+        }
+
         let Some(input) = handle_key_event(
             wparam,
             lparam,
