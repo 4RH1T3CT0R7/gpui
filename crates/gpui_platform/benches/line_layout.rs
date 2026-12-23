@@ -749,16 +749,34 @@ fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
+#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts", "code", "latin", "cyrillic"], input_name = "styled_line", group = "LineLayout")]
 fn styled_line(case: &&str, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
     let [regular, italic] = styled_fonts(system.as_ref());
+    // The code and interface fonts of Windows. Systems without them use IBM Plex Sans.
+    let regular = match *case {
+        "code" => system.font_id(&font("Consolas")).unwrap_or(regular),
+        "latin" | "cyrillic" => system.font_id(&font("Segoe UI")).unwrap_or(regular),
+        _ => regular,
+    };
     let (span, count) = match *case {
         "single" => ("abcdefgh", 1),
         "short" => ("abcdefgh", 8),
         "decorated" => ("abcdefgh", 400),
         "mixed-scripts" => ("café مرحبا 中文 👋 ", 64),
         "mixed-fonts" => ("abcdefgh", 64),
+        "code" => (
+            "        let layout = system.layout_line(text, px(16.), &[FontRun { font_id, len }]);",
+            1,
+        ),
+        "latin" => (
+            "The quick brown fox jumps over the lazy dog and then goes home to sleep",
+            1,
+        ),
+        "cyrillic" => (
+            "Съешь ещё этих мягких французских булок да выпей же чаю, пожалуйста, друг мой",
+            1,
+        ),
         _ => unreachable!(),
     };
     let text = span.repeat(count);

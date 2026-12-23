@@ -1,7 +1,9 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     ffi::{c_uint, c_void},
     hash::{Hash, Hasher},
+    iter,
     mem::ManuallyDrop,
     ops::Deref,
     ptr, slice,
@@ -84,6 +86,8 @@ struct FontInfo {
     font_face: IDWriteFontFace3,
     face_info: FontFaceInfo,
     features: IDWriteTypography,
+    /// Whether DirectWrite shapes simple text of this font differently without `features`.
+    simple_text_needs_features: bool,
     fallback_families: Option<FontFallbacks>,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
@@ -438,6 +442,7 @@ impl DirectWriteState {
             FontInfo {
                 font_family_h,
                 face_info: font_face_info(&font_face),
+                simple_text_needs_features: has_unapplied_features(&font_face),
                 font_face,
                 features,
                 fallback_families: None,
@@ -477,6 +482,7 @@ impl DirectWriteState {
             FontInfo {
                 font_family_h,
                 face_info: font_face_info(font_face),
+                simple_text_needs_features: has_unapplied_features(font_face),
                 font_face: font_face.clone(),
                 features,
                 fallback_families: None,
@@ -745,6 +751,10 @@ impl DirectWriteState {
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
                     face_info: font_face_info(&font_face),
+                    // The features also apply to glyphs from the fallback fonts.
+                    simple_text_needs_features: !features.tag_value_list().is_empty()
+                        || fallbacks.is_some()
+                        || has_unapplied_features(&font_face),
                     font_face,
                     features: direct_write_features,
                     fallback_families,
@@ -866,6 +876,10 @@ impl DirectWriteState {
             self.layout_line_scratch.clear();
             self.layout_line_scratch.extend(text.encode_utf16());
             let text_wide = &*self.layout_line_scratch;
+            // DirectWrite can lay simple text out several times faster without a typography. The
+            // whole line decides, because punctuation takes the script of the text around it.
+            let simple_text = text_wide.iter().copied().all(is_simple_text);
+            let needs_features = |font: &FontInfo| !simple_text || font.simple_text_needs_features;
 
             // A text layout has one fallback for all of its text.
             let runs_share_fallbacks = font_runs.iter().all(|run| {
@@ -931,7 +945,9 @@ impl DirectWriteState {
                         current_text_utf16_length
                     },
                 };
-                layout.SetTypography(&base_font.features, text_range)?;
+                if needs_features(base_font) {
+                    layout.SetTypography(&base_font.features, text_range)?;
+                }
                 utf16_offset += current_text_utf16_length;
 
                 requested_fonts.push((text_range.length, first_run.font_id));
@@ -992,7 +1008,9 @@ impl DirectWriteState {
                     if weight != base_weight {
                         text_layout.SetFontWeight(weight, text_range)?;
                     }
-                    text_layout.SetTypography(&font_info.features, text_range)?;
+                    if needs_features(font_info) {
+                        text_layout.SetTypography(&font_info.features, text_range)?;
+                    }
                 }
                 break_ligatures = !break_ligatures;
             }
@@ -2004,13 +2022,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     "DirectWrite returned a null glyph advances array",
                 )?
             };
-            let glyph_offsets = unsafe {
-                slice_from_nullable(
-                    glyphrun.glyphOffsets,
-                    glyph_count,
-                    "DirectWrite returned a null glyph offsets array",
-                )?
-            };
+            // Without a typography, DirectWrite leaves the offsets of simple text out.
+            let glyph_offsets = (!glyphrun.glyphOffsets.is_null()).then(|| {
+                // SAFETY: A non-null array has an offset for each glyph of the run and outlives
+                // this call.
+                unsafe { slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) }
+            });
             let cluster_map = unsafe {
                 slice_from_nullable(
                     desc.clusterMap,
@@ -2043,7 +2060,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                         utf16_idx,
                     );
                 let glyph_advance = glyph_advances[glyph_idx];
-                let offset = glyph_offsets[glyph_idx];
+                let offset =
+                    glyph_offsets.map_or_else(Default::default, |offsets| offsets[glyph_idx]);
                 let x = if is_rtl {
                     baselineoriginx - advance - design_advances[glyph_idx] - offset.advanceOffset
                 } else {
@@ -2627,7 +2645,7 @@ fn write_analysis_text(
 /// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
 /// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
 /// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
-/// scripts on its own.
+/// scripts on its own. See [`is_simple_text`] for when a layout needs no typography.
 const DEFAULT_FEATURES: [FontFeatureTag; 7] = [
     FontFeatureTag::expect_valid(*b"liga"),
     FontFeatureTag::expect_valid(*b"clig"),
@@ -2657,6 +2675,101 @@ fn apply_font_features(
         unsafe { direct_write_features.AddFontFeature(feature)? };
     }
     Ok(())
+}
+
+/// Whether a UTF-16 code unit belongs to Latin, Greek, Cyrillic, Armenian, Chinese or Japanese text
+/// or is a symbol.
+///
+/// Without a typography, DirectWrite shapes such text with the default features, except for
+/// [`UNAPPLIED_FEATURES`]. It leaves out more in other scripts, such as `kern` and `mark` in
+/// Hangul and `clig` in Arabic.
+///
+/// It also keeps the advances of letters that a font's `GDEF` table calls marks, such as `Ɓ` in
+/// Courier New. A typography removes them, so that the next letter overlaps.
+fn is_simple_text(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0000..=0x058F // Latin, Greek, Cyrillic and Armenian
+            | 0x1E00..=0x2BFF // Latin and Greek Extended, punctuation and symbols
+            | 0x2E00..=0x312F // CJK radicals and punctuation, kana and Bopomofo
+            | 0x3190..=0x31FF // CJK strokes and kana extensions
+            | 0x3300..=0x9FFF // CJK ideographs
+            | 0xFF00..=0xFF9F // Fullwidth Latin and halfwidth kana
+    )
+}
+
+/// The features of each table that DirectWrite applies to simple text only in a layout with a
+/// typography. Bahnschrift, for example, raises a hyphen between capitals with `calt` in `GPOS`.
+const UNAPPLIED_FEATURES: [([u8; 4], &[[u8; 4]]); 2] = [
+    (
+        *b"GSUB",
+        &[
+            *b"rclt", *b"curs", *b"abvm", *b"blwm", *b"kern", *b"mark", *b"mkmk", *b"dist",
+        ],
+    ),
+    (
+        *b"GPOS",
+        &[
+            *b"rclt", *b"curs", *b"abvm", *b"blwm", *b"ccmp", *b"locl", *b"rlig", *b"rvrn",
+            *b"calt", *b"clig", *b"liga",
+        ],
+    ),
+];
+
+/// Whether a face has any [`UNAPPLIED_FEATURES`]. A table that can't be parsed counts as having
+/// them.
+fn has_unapplied_features(font_face: &IDWriteFontFace3) -> bool {
+    UNAPPLIED_FEATURES.into_iter().any(|(tag, unapplied)| {
+        FontTable::new(font_face, tag)
+            .is_some_and(|table| table_has_features(&table, unapplied).unwrap_or(true))
+    })
+}
+
+/// Whether a `GSUB` or `GPOS` table has one of `wanted` or a required feature in a script other
+/// than Arabic, or `None` if the table is malformed.
+///
+/// Arabic is left out because its text always gets the typography. Segoe UI, Arial and other
+/// fonts of Windows have `rclt` only there.
+fn table_has_features(table: &[u8], wanted: &[[u8; 4]]) -> Option<bool> {
+    const NO_REQUIRED_FEATURE: usize = 0xFFFF;
+
+    // The largest tables take 2,000 reads. Overlapping records could take billions.
+    let reads_left = Cell::new(u16::MAX);
+    let read = |offset: usize| {
+        reads_left.set(reads_left.get().checked_sub(1)?);
+        let bytes = table.get(offset..offset + 2)?;
+        Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+    };
+    let tag = |offset: usize| table.get(offset..offset + 4);
+
+    let scripts = read(4).filter(|&offset| offset != 0)?;
+    let features = read(6).filter(|&offset| offset != 0)?;
+    for script_index in 0..read(scripts)? {
+        let record = scripts + 2 + 6 * script_index;
+        if tag(record)? == b"arab" {
+            continue;
+        }
+        let script = scripts + read(record + 4)?;
+        let languages = (0..read(script + 2)?).map(|index| script + 8 + 6 * index);
+        for language in iter::once(script).chain(languages) {
+            let language = match read(language)? {
+                // The script has no default language.
+                0 => continue,
+                offset => script + offset,
+            };
+            if read(language + 2)? != NO_REQUIRED_FEATURE {
+                return Some(true);
+            }
+            for index in 0..read(language + 4)? {
+                let feature = read(language + 6 + 2 * index)?;
+                let feature = tag(features + 2 + 6 * feature)?;
+                if wanted.iter().any(|wanted| wanted == feature) {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 #[inline]
@@ -2821,16 +2934,16 @@ fn is_line_separator(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectWriteTextSystem, FontTable, get_font_names_from_collection,
-        get_typographic_names_from_collection,
+        DEFAULT_FEATURES, DirectWriteTextSystem, FontTable, get_font_names_from_collection,
+        get_typographic_names_from_collection, is_simple_text, table_has_features,
     };
     use std::{borrow::Cow, sync::Arc};
 
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::{Context, Result};
     use gpui::{
-        Font, FontFallbacks, FontRun, FontStyle, FontWeight, GlyphId, PlatformTextSystem,
-        RenderGlyphParams, px,
+        Font, FontFallbacks, FontFeatures, FontRun, FontStyle, FontWeight, GlyphId,
+        PlatformTextSystem, RenderGlyphParams, px,
     };
     use windows::{
         Win32::Graphics::DirectWrite::{
@@ -3238,6 +3351,195 @@ mod tests {
         assert_ne!(expected[0].1, glyphs(plain, &[text.len()])[0].1);
         assert_eq!(glyphs(styled, &[1, "😀".len(), 1, 1, 1]), expected);
         Ok(())
+    }
+
+    #[test]
+    fn simple_text_leaves_out_scripts_that_need_a_typography() {
+        for simple in ['a', 'ł', 'я', 'Ω', 'Ա', 'ế', '—', '中', 'か', 'ア', '，'] {
+            assert!(is_simple_text(simple as u16), "{simple}");
+        }
+        for complex in ['ש', 'ب', 'न', 'ท', 'ᄀ', 'ㄱ', '한', '\u{FE0F}'] {
+            assert!(!is_simple_text(complex as u16), "{complex}");
+        }
+    }
+
+    /// Fails if simple text gets a typography, as long as Courier New calls `Ɓ` a mark.
+    #[test]
+    fn letters_that_a_font_calls_marks_keep_their_advances() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&gpui::font("Courier New"))?;
+        let width = |text: &str| {
+            let len = text.len();
+            fonts
+                .layout_line(text, px(16.), &[FontRun { font_id, len }])
+                .width
+        };
+        assert_eq!(width("Ɓa"), width("Ba"));
+        Ok(())
+    }
+
+    #[test]
+    fn simple_text_needs_features_that_directwrite_does_not_apply() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf")),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+        ])?;
+        let consolas = gpui::font("Consolas");
+        for (font, expected) in [
+            (consolas.clone(), false),
+            // This one has `rclt`, but only for Arabic.
+            (gpui::font("Segoe UI"), false),
+            (gpui::font("Lilex"), false),
+            (gpui::font("GpuiTestFeatures"), true),
+            (
+                Font {
+                    features: FontFeatures::new([("ss01".parse()?, 1)]),
+                    ..consolas.clone()
+                },
+                true,
+            ),
+            (
+                Font {
+                    fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFeatures".into()])),
+                    ..consolas
+                },
+                true,
+            ),
+        ] {
+            let font_id = fonts.font_id(&font)?;
+            let state = fonts.state.read();
+            let info = &state.fonts[font_id.0];
+            assert_eq!(info.simple_text_needs_features, expected, "{font:?}");
+        }
+
+        let font_id = fonts.font_id(&gpui::font("Lilex"))?;
+        let state = fonts.state.read();
+        let table = FontTable::new(&state.fonts[font_id.0].font_face, *b"GSUB").context("GSUB")?;
+        assert_eq!(table_has_features(&table, &[*b"zero"]), Some(true));
+        assert_eq!(table_has_features(&table, &[*b"rclt"]), Some(false));
+        let feature_list = usize::from(u16::from_be_bytes([table[6], table[7]]));
+        for len in 0..feature_list {
+            let table = &table[..len];
+            assert_eq!(table_has_features(table, &[*b"rclt"]), None, "{len}");
+        }
+        Ok(())
+    }
+
+    /// A layout with explicit features always has a typography, so this finds what DirectWrite
+    /// leaves out without one.
+    fn assert_default_features_apply(
+        fonts: &DirectWriteTextSystem,
+        family: &'static str,
+        text: &str,
+        context: &str,
+    ) -> Result<()> {
+        let shape = |features| -> Result<_> {
+            let font_id = fonts.font_id(&Font {
+                features,
+                ..gpui::font(family)
+            })?;
+            let len = text.len();
+            let line = fonts.layout_line(text, px(16.), &[FontRun { font_id, len }]);
+            assert!(line.width > px(0.), "{family}, {text:?}, {context}");
+            let runs = line.runs.into_iter().map(|run| {
+                let fallback = (run.font_id != font_id).then_some(run.font_id);
+                let glyphs = run.glyphs.into_iter();
+                let glyphs = glyphs.map(|glyph| (glyph.index, glyph.id, glyph.position));
+                (fallback, glyphs.collect::<Vec<_>>())
+            });
+            Ok((line.width, runs.collect::<Vec<_>>()))
+        };
+        assert_eq!(
+            shape(FontFeatures::default())?,
+            shape(FontFeatures::new(DEFAULT_FEATURES.map(|tag| (tag, 1))))?,
+            "{family}, {text:?}, {context}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_features_apply_to_every_script() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+        ])?;
+        for family in ["Lilex", "IBM Plex Sans", "Segoe UI", "Consolas"] {
+            for text in [
+                "office waffle fjord, \"AVATAR\" -> != 0123",
+                "Zażółć e\u{301} x\u{304}",
+                "Съешь ещё этих булок, ТУ",
+                "Ξεσκεπάζω την ψυχοφθόρα",
+                "今天天气「很好」、テキスト",
+                "한국어. 문장, 「가」 AV",
+                "שָׁלוֹם עולם",
+                "السَّلامُ عليكم",
+                "नमस्ते क्षत्रिय",
+                "สวัสดีครับ ที่นี่",
+                "ok 😀⭐ 1\u{fe0f}\u{20e3}",
+            ] {
+                assert_default_features_apply(&fonts, family, text, "")?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_features_apply_from_either_table() -> Result<()> {
+        let substitution = "ss01";
+        let positioning = "kern";
+        let default_features = [
+            "ccmp", "locl", "rlig", "rvrn", "calt", "clig", "liga", "rclt", "kern", "mark", "mkmk",
+            "curs", "dist", "abvm", "blwm",
+        ];
+        let latin = default_features
+            .into_iter()
+            .flat_map(|tag| [('a', substitution, tag), ('a', positioning, tag)]);
+        // Hangul and Arabic, where DirectWrite leaves out features that it applies to Latin.
+        let others = ['\u{ac00}', '\u{628}'].map(|first| (first, substitution, substitution));
+        for (first, old, new) in latin.chain(others) {
+            let fonts = DirectWriteTextSystem::new()?;
+            fonts.add_fonts(vec![Cow::Owned(features_font(first, old, new))])?;
+            let text = (first..).take(22).collect::<String>();
+            let context = format!("{old} renamed to {new}");
+            assert_default_features_apply(&fonts, "GpuiTestFeatures", &text, &context)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `GpuiTestFeatures` with its letters moved to the characters from `first` on, `old`
+    /// renamed to `new`, and none of the other features that make each layout use a typography.
+    fn features_font(first: char, old: &str, new: &str) -> Vec<u8> {
+        let mut font = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf").to_vec();
+        let mut replace = |old: &[u8], new: &[u8]| {
+            let starts = (0..font.len()).filter(|&start| font[start..].starts_with(old));
+            let starts = starts.collect::<Vec<_>>();
+            assert!(!starts.is_empty());
+            for start in starts {
+                font[start..start + old.len()].copy_from_slice(new);
+            }
+        };
+        // The ends, starts and glyph offsets of the segments in the `cmap` table, which maps the
+        // 22 letters to the glyphs from 2 on.
+        let segments = |first: u16| {
+            let (last, glyphs) = (first + 21, 2u16.wrapping_sub(first));
+            [0x20, last, 0xFFFF, 0, 0x20, first, 0xFFFF, 0xFFE1, glyphs]
+                .map(u16::to_be_bytes)
+                .concat()
+        };
+        replace(&segments('a' as u16), &segments(first as u16));
+        for (index, tag) in ["rclt", "curs", "abvm", "blwm"].into_iter().enumerate() {
+            replace(tag.as_bytes(), format!("ss1{index}").as_bytes());
+        }
+        replace(old.as_bytes(), new.as_bytes());
+        font
     }
 
     #[test]
