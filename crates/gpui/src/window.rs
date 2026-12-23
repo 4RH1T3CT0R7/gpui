@@ -6541,7 +6541,7 @@ impl Window {
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
 
-        self.rendered_frame.insert_primitive(PolychromeSprite {
+        let sprite = PolychromeSprite {
             order: 0,
             corner_curve: CornerCurve::Circular,
             pad: 0,
@@ -6551,7 +6551,9 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
-        });
+        };
+        self.rendered_frame
+            .insert_primitive(sprite.with_premultiplied_alpha());
         Ok(())
     }
 
