@@ -1,3 +1,4 @@
+<!-- One open pull request per contributor in this repository, as in Loom and telegram-macos. Put several changes into one pull request, or wait until yours is merged. A second one is closed automatically. -->
 <!-- Title: see "Pull request titles" in CONTRIBUTING.md, e.g. `gpui_platform_macos: End IME composition on mouse down`. -->
 
 ## Summary
