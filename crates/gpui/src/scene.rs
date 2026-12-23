@@ -17,7 +17,7 @@ pub use composite::{CompositeImage, max_channel_delta};
 pub use damage::{Damage, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS};
 pub use painted_frame::PaintedFrame;
 
-use bounds_tree::BoundsTree;
+use bounds_tree::{BoundsTree, TargetReadIndex};
 use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -908,20 +908,10 @@ impl Scene {
         }
     }
 
-    /// Removes primitives strictly behind and completely contained within a later
-    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
-    fn cull_occluded(&mut self) {
-        const MAX_OCCLUDERS: usize = 8;
-        if !self.native_views.is_empty() || self.quads.is_empty() {
-            return;
-        }
-        // Custom passes are sorted by draw order. A pass that runs after a
-        // cover sees the cover itself, so only earlier reads can block culling.
-        let readers = self
-            .customs
-            .iter()
-            .position(|custom| custom.reads_target)
-            .map_or(&[][..], |first| &self.customs[first..]);
+    fn collect_occluders(
+        &self,
+        mut blocks_read: impl FnMut(&Quad) -> bool,
+    ) -> SmallVec<[Occluder; MAX_OCCLUDERS]> {
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
@@ -930,18 +920,7 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
-                if readers
-                    .iter()
-                    .take_while(|custom| custom.order < quad.order)
-                    .any(|custom| {
-                        custom.reads_target
-                            && custom.bounds.intersects(&quad.bounds)
-                            && custom
-                                .bounds
-                                .intersect(&custom.content_mask.bounds)
-                                .intersects(&quad.bounds)
-                    })
-                {
+                if blocks_read(quad) {
                     continue;
                 }
                 if occluders
@@ -970,6 +949,52 @@ impl Scene {
                 }
             }
         }
+        occluders
+    }
+
+    /// Removes primitives strictly behind and completely contained within a later
+    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
+    fn cull_occluded(&mut self) {
+        const MIN_INDEXED_PASSES: usize = 256;
+        const FULL_SCANS_BEFORE_INDEX: usize = 16;
+        if !self.native_views.is_empty() || self.quads.is_empty() {
+            return;
+        }
+        // Custom passes are sorted by draw order. A pass that runs after a
+        // cover sees the cover itself, so only earlier reads can block culling.
+        let readers = self
+            .customs
+            .iter()
+            .position(|custom| custom.reads_target)
+            .map_or(&[][..], |first| &self.customs[first..]);
+        let scan = |quad: &Quad, iter: &mut std::slice::Iter<'_, PaintCustom>| {
+            iter.take_while(|custom| custom.order < quad.order)
+                .any(|custom| {
+                    custom.reads_target
+                        && custom.bounds.intersects(&quad.bounds)
+                        && custom
+                            .bounds
+                            .intersect(&custom.content_mask.bounds)
+                            .intersects(&quad.bounds)
+                })
+        };
+        // На малых сетках линейный обход дешевле. В крупных сценах считаем
+        // фактические сравнения, чтобы не строить дерево при ранних совпадениях.
+        let occluders = if readers.len() < MIN_INDEXED_PASSES {
+            self.collect_occluders(|quad| scan(quad, &mut readers.iter()))
+        } else {
+            let mut index = TargetReadIndex::default();
+            let mut scan_budget = readers.len().saturating_mul(FULL_SCANS_BEFORE_INDEX);
+            self.collect_occluders(|quad| {
+                if scan_budget == 0 {
+                    return index.overlaps_before(readers, quad);
+                }
+                let mut iter = readers.iter();
+                let hit = scan(quad, &mut iter);
+                scan_budget = scan_budget.saturating_sub(readers.len() - iter.len());
+                hit
+            })
+        };
         if occluders.is_empty() {
             return;
         }
@@ -2386,6 +2411,8 @@ impl From<PaintedPath> for Primitive {
     }
 }
 
+const MAX_OCCLUDERS: usize = 8;
+
 #[derive(Copy, Clone, Debug)]
 struct Occluder {
     quad_index: usize,
@@ -3519,6 +3546,54 @@ mod tests {
             sort_in_place(&mut actual, &mut scratch, |item| (item.major, item.minor));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn occlusion_preserves_only_earlier_overlapping_target_reads() {
+        let mut scene = Scene::default();
+        let mut expected = Vec::new();
+        for i in 0..320 {
+            let x = (i % 32) as f32 * 96.;
+            let y = (i / 32) as f32 * 96.;
+            let mut base = test_quad(x + 16., y + 16., 8., 8., 0.5);
+            base.order = 1;
+            let mut cover = test_quad(x, y, 80., 80., 1.);
+            cover.order = 3;
+            cover.content_mask.bounds = cover.bounds;
+            base.content_mask = cover.content_mask;
+            scene.quads.extend([base, cover]);
+
+            // Перебор перекрытий идёт с конца. Исключения оказываются в начале сетки.
+            let mut custom = PaintCustom {
+                order: 2,
+                bounds: test_quad(x + 79.5, y, 12., 12., 1.).bounds,
+                content_mask: cover.content_mask,
+                reads_target: true,
+                data: Rc::new(()),
+            };
+            match i {
+                0 => custom.order = cover.order,
+                1 => custom.order = cover.order + 1,
+                2 => custom.reads_target = false,
+                3 => custom.content_mask.bounds = test_quad(x + 80., y, 10., 10., 1.).bounds,
+                4 => {
+                    // При обрезке пустая область получает начало маски внутри перекрытия.
+                    custom.bounds = test_quad(x - 13., y, 10., 10., 1.).bounds;
+                    custom.content_mask.bounds = base.bounds;
+                }
+                _ => expected.push(base.bounds),
+            }
+            scene.customs.push(custom);
+        }
+
+        scene.finish();
+        let bases: Vec<_> = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.order == 1)
+            .map(|quad| quad.bounds)
+            .collect();
+        assert_eq!(bases, expected);
     }
 
     #[test]
