@@ -2384,12 +2384,9 @@ fn restore_bounds(
     {
         return (display, requested.to_device_pixels(display.scale_factor()));
     }
-    (
-        target,
-        target
-            .default_bounds()
-            .to_device_pixels(target.scale_factor()),
-    )
+    let work = target.visible_bounds();
+    let fallback = Bounds::centered_at(work.center(), DEFAULT_WINDOW_SIZE.min(&work.size));
+    (target, fallback.to_device_pixels(target.scale_factor()))
 }
 
 fn system_backdrop(
@@ -4784,6 +4781,55 @@ pub(crate) mod tests {
         )?;
         assert_eq!(open, monitor, "while the window is open");
         assert_eq!(restored, monitor, "after restoring from minimized");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_frame_fits_between_the_taskbar_and_the_display_edge() {
+        use gpui::WindowBounds;
+
+        let display = super::WindowsDisplay::primary_monitor().unwrap();
+        let missing = Bounds::new(
+            point(px(-100_000.), px(-100_000.)),
+            size(px(400.), px(300.)),
+        );
+        for top in [0., 48.] {
+            let work = Bounds::new(point(px(-1920.), px(top)), size(px(1920.), px(1032.)));
+            let target = display.with_visible_bounds(work);
+            let expected = Bounds::new(point(px(-1728.), px(top)), size(px(1536.), px(1032.)));
+            for saved in [
+                WindowBounds::Windowed(missing),
+                WindowBounds::Maximized(missing),
+                WindowBounds::Fullscreen(missing),
+            ] {
+                let (_, frame) = super::restore_bounds(target, saved);
+                assert_eq!(frame, expected.to_device_pixels(target.scale_factor()));
+            }
+        }
+    }
+
+    #[test]
+    fn disconnected_display_falls_back_to_the_work_area() -> anyhow::Result<()> {
+        let (actual, expected) = inspect_window(
+            |mut frame| {
+                frame.origin = point(px(-100_000.), px(-100_000.));
+                gpui::WindowBounds::Windowed(frame)
+            },
+            None,
+            async move |cx, _, _| {
+                cx.update(|window, cx| {
+                    let work = cx.primary_display().unwrap().visible_bounds();
+                    let size = gpui::DEFAULT_WINDOW_SIZE.min(&work.size);
+                    let scale = window.scale_factor();
+                    (
+                        window.bounds().to_device_pixels(scale),
+                        Bounds::centered_at(work.center(), size).to_device_pixels(scale),
+                    )
+                })
+                .unwrap()
+            },
+        )?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 
