@@ -137,6 +137,39 @@ fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize)
     }
 }
 
+fn shrink_sparse_map<V>(map: &mut SparseMap<V>, retention: &mut BufferRetention) {
+    let min_capacity = min_capacity_for::<(FrameRecordId, V)>();
+    let capacity = map.capacity();
+    let used = map.len();
+    if let Some(target) = retention.shrink_target(capacity, used, min_capacity) {
+        let mut rebuilt = SparseMap::with_capacity_and_hasher(target, FxBuildHasher);
+        if rebuilt.capacity() >= capacity {
+            return;
+        }
+        if !map.is_empty() {
+            for (key, value) in map.drain() {
+                rebuilt.insert(key, value);
+            }
+        }
+        *map = rebuilt;
+    }
+}
+
+#[derive(Default)]
+struct SparseMapRetention {
+    tooltip_requests: BufferRetention,
+    deferred_draws: BufferRetention,
+    input_handlers: BufferRetention,
+    cursor_styles: BufferRetention,
+    tab_stops: BufferRetention,
+    painted_images: BufferRetention,
+    window_control_hitboxes: BufferRetention,
+    native_view_hitboxes: BufferRetention,
+    outer_groups: BufferRetention,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds: BufferRetention,
+}
+
 /// Resources owned by freed or hidden records that [`super::Window`] must release.
 #[derive(Default)]
 pub(crate) struct FreedRecords {
@@ -517,6 +550,7 @@ pub(crate) struct FrameRecords {
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
+    sparse_retention: SparseMapRetention,
 }
 
 impl Default for FrameRecords {
@@ -558,6 +592,7 @@ impl Default for FrameRecords {
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
+            sparse_retention: SparseMapRetention::default(),
         }
     }
 }
@@ -922,6 +957,48 @@ impl FrameRecords {
                 touched_used,
             );
         }
+        self.shrink_sparse_maps();
+    }
+
+    fn shrink_sparse_maps(&mut self) {
+        shrink_sparse_map(
+            &mut self.tooltip_requests,
+            &mut self.sparse_retention.tooltip_requests,
+        );
+        shrink_sparse_map(
+            &mut self.deferred_draws,
+            &mut self.sparse_retention.deferred_draws,
+        );
+        shrink_sparse_map(
+            &mut self.input_handlers,
+            &mut self.sparse_retention.input_handlers,
+        );
+        shrink_sparse_map(
+            &mut self.cursor_styles,
+            &mut self.sparse_retention.cursor_styles,
+        );
+        shrink_sparse_map(&mut self.tab_stops, &mut self.sparse_retention.tab_stops);
+        shrink_sparse_map(
+            &mut self.painted_images,
+            &mut self.sparse_retention.painted_images,
+        );
+        shrink_sparse_map(
+            &mut self.window_control_hitboxes,
+            &mut self.sparse_retention.window_control_hitboxes,
+        );
+        shrink_sparse_map(
+            &mut self.native_view_hitboxes,
+            &mut self.sparse_retention.native_view_hitboxes,
+        );
+        shrink_sparse_map(
+            &mut self.outer_groups,
+            &mut self.sparse_retention.outer_groups,
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        shrink_sparse_map(
+            &mut self.debug_bounds,
+            &mut self.sparse_retention.debug_bounds,
+        );
     }
 
     fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
@@ -2249,5 +2326,104 @@ mod tests {
             freed.clear();
         }
         assert_eq!(freed.layout_scopes.capacity(), peak_cap);
+    }
+
+    #[test]
+    fn sparse_maps_shrink_after_sustained_low_usage_and_preserve_live_entries() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let count = 2_000usize;
+
+        let prev = records.begin_frame();
+        let mut kept = None;
+        for index in 0..count {
+            let child = records.begin_prepaint();
+            records.end_record();
+            records.begin_paint(child);
+            records.push_window_control_hitbox(WindowControlArea::Drag, HitboxId::placeholder());
+            if index > 0 {
+                records.push_debug_bounds(format!("node-{index}"), Bounds::default());
+            }
+            records.end_record();
+            if index == 0 {
+                kept = Some(child);
+            }
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let kept = kept.expect("kept child");
+        let peak_wc_cap = records.window_control_hitboxes.capacity();
+        let peak_dbg_cap = records.debug_bounds.capacity();
+        assert!(peak_wc_cap >= count);
+        assert!(peak_dbg_cap >= count - 1);
+
+        // Drop every sparse child except `kept` (leaving `debug_bounds` empty and
+        // `window_control_hitboxes` with one live entry).
+        let step_kept = |records: &mut FrameRecords, freed: &mut FreedRecords| {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.reuse_prepaint(kept);
+            records.reuse_paint(kept);
+            records.finish_frame(prev, freed);
+        };
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+            step_kept(&mut records, &mut freed);
+        }
+        assert_eq!(records.window_control_hitboxes.capacity(), peak_wc_cap);
+        assert_eq!(records.debug_bounds.capacity(), peak_dbg_cap);
+        assert!(records.window_control_hitboxes.contains_key(kept));
+        assert!(records.debug_bounds.is_empty());
+
+        // Frame 64 crosses the hysteresis window and rebuilds both sparse maps smaller.
+        step_kept(&mut records, &mut freed);
+        assert!(
+            records.window_control_hitboxes.capacity() < peak_wc_cap / 4,
+            "expected window_control_hitboxes capacity < {}, got {}",
+            peak_wc_cap / 4,
+            records.window_control_hitboxes.capacity()
+        );
+        assert_eq!(records.debug_bounds.capacity(), 0);
+        assert_eq!(
+            records
+                .window_control_hitboxes
+                .get(kept)
+                .map(|items| items.len()),
+            Some(1)
+        );
+        assert!(records.debug_bounds.is_empty());
+    }
+
+    #[test]
+    fn sparse_maps_keep_capacity_under_sustained_load() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let count = 1_200usize;
+
+        let prev = records.begin_frame();
+        let mut children = Vec::with_capacity(count);
+        for _ in 0..count {
+            let child = records.begin_prepaint();
+            records.end_record();
+            records.begin_paint(child);
+            records.push_window_control_hitbox(WindowControlArea::Drag, HitboxId::placeholder());
+            records.end_record();
+            children.push(child);
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let peak_cap = records.window_control_hitboxes.capacity();
+        // Keep more than one quarter of peak capacity alive every frame.
+        let keep = peak_cap / 4 + 1;
+        assert!(keep <= children.len());
+        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES + 5) {
+            freed.clear();
+            let prev = records.begin_frame();
+            for &child in &children[..keep] {
+                records.reuse_prepaint(child);
+                records.reuse_paint(child);
+            }
+            records.finish_frame(prev, &mut freed);
+        }
+        assert_eq!(records.window_control_hitboxes.capacity(), peak_cap);
     }
 }
