@@ -1079,8 +1079,9 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
 {
     /// Calculates the intersection of two `Bounds` objects.
     ///
-    /// This method computes the overlapping region of two `Bounds`. If the bounds do not intersect,
-    /// the resulting `Bounds` will have a size with width and height of zero.
+    /// This method computes the overlapping region of two `Bounds`. When there is no
+    /// overlap, at least one dimension is zero. The other dimension may remain positive
+    /// if the bounds overlap along that axis.
     ///
     /// # Arguments
     ///
@@ -1088,8 +1089,8 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     ///
     /// # Returns
     ///
-    /// Returns a `Bounds` representing the intersection area. If there is no intersection,
-    /// the returned `Bounds` will have a size with width and height of zero.
+    /// Returns a `Bounds` representing the intersection area. Use [`Bounds::is_empty`]
+    /// to check whether the intersection has any area.
     ///
     /// # Examples
     ///
@@ -1439,10 +1440,9 @@ where
 {
     /// Checks if the given point is within the bounds.
     ///
-    /// This method determines whether a point lies inside the rectangle defined by the bounds,
-    /// including the edges. The point is considered inside if its x-coordinate is greater than
-    /// or equal to the left edge and less than or equal to the right edge, and its y-coordinate
-    /// is greater than or equal to the top edge and less than or equal to the bottom edge of the bounds.
+    /// The left and top edges are included; the right and bottom edges are excluded.
+    /// This half-open convention lets adjacent bounds share an edge without both
+    /// containing the same point.
     ///
     /// # Arguments
     ///
@@ -4385,6 +4385,39 @@ mod tests {
             normal_px.intersects(&pos_nan_size_px),
             !normal_px.intersect(&pos_nan_size_px).is_empty()
         );
+    }
+
+    #[test]
+    fn test_bounds_contains_and_localize_share_half_open_edges() {
+        let left = Bounds::new(point(2, 3), size(10, 10));
+        let right = Bounds::new(point(12, 3), size(10, 10));
+        let below = Bounds::new(point(2, 13), size(10, 10));
+
+        assert_eq!(left.localize(&point(2, 3)), Some(point(0, 0)));
+        assert_eq!(left.localize(&point(11, 12)), Some(point(9, 9)));
+        assert!(!left.contains(&point(12, 5)));
+        assert_eq!(left.localize(&point(12, 5)), None);
+        assert_eq!(right.localize(&point(12, 5)), Some(point(0, 2)));
+        assert!(!left.contains(&point(5, 13)));
+        assert_eq!(left.localize(&point(5, 13)), None);
+        assert_eq!(below.localize(&point(5, 13)), Some(point(3, 0)));
+        assert!(!left.contains(&point(1, 5)));
+        assert!(!left.contains(&point(5, 2)));
+        assert!(!Bounds::new(point(2, 3), size(0, 10)).contains(&point(2, 3)));
+    }
+
+    #[test]
+    fn test_bounds_empty_intersection_retains_overlap_on_other_axis() {
+        let bounds = Bounds::new(point(0, 0), size(10, 10));
+        let vertical = Bounds::new(point(3, 10), size(4, 10));
+        let horizontal = Bounds::new(point(10, 3), size(10, 4));
+
+        let vertical_overlap = bounds.intersect(&vertical);
+        assert_eq!(vertical_overlap.size, size(4, 0));
+        assert!(vertical_overlap.is_empty());
+        let horizontal_overlap = bounds.intersect(&horizontal);
+        assert_eq!(horizontal_overlap.size, size(0, 4));
+        assert!(horizontal_overlap.is_empty());
     }
 
     #[test]
