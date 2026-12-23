@@ -203,6 +203,7 @@ struct WindowsWindowState {
     pending_dpi_change_frame: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     zoom_on_show: Cell<bool>,
+    pending_minimize: Cell<Option<Task<()>>>,
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
@@ -294,6 +295,7 @@ impl WindowsWindowState {
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
             zoom_on_show: Cell::new(false),
+            pending_minimize: Cell::new(None),
             hwnd,
             direct_manipulation,
             a11y: A11yState::default(),
@@ -677,13 +679,23 @@ impl WindowsWindowInner {
     }
 
     fn toggle_maximize(&self) {
-        let command = if self.state.is_maximized() {
-            SW_NORMAL
-        } else {
-            SW_MAXIMIZE
+        let Some(window) = self.resources.registry.get(self.hwnd) else {
+            return;
         };
-        // SAFETY: The caller owns the live window and the command takes no pointers.
-        unsafe { ShowWindowAsync(self.hwnd, command).ok().log_err() };
+        self.resources
+            .executor
+            .spawn(async move {
+                if !window.is_registered() || window.state.is_fullscreen() {
+                    return;
+                }
+                let command = if window.state.is_maximized() {
+                    SW_NORMAL
+                } else {
+                    SW_MAXIMIZE
+                };
+                window.show_window(command);
+            })
+            .detach();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -785,7 +797,7 @@ impl WindowsWindowInner {
                 // re-enter window procedures, so recheck it before requesting focus.
                 unsafe {
                     if IsIconic(this.hwnd).as_bool() {
-                        ShowWindowAsync(this.hwnd, SW_RESTORE).ok().log_err();
+                        this.show_window(SW_RESTORE);
                         if !this.can_activate() {
                             return;
                         }
@@ -824,7 +836,11 @@ impl WindowsWindowInner {
         if !self.is_registered() {
             return;
         }
-        // SAFETY: The frame callback returned without closing this window.
+        self.show_window(show);
+    }
+
+    fn show_window(&self, show: SHOW_WINDOW_CMD) {
+        // SAFETY: The caller checked that this window is registered on its UI thread.
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
@@ -1435,14 +1451,18 @@ impl PlatformWindow for WindowsWindow {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
-        let hwnd = self.inner.hwnd;
-        self.inner
-            .resources
-            .executor
-            .spawn(async move {
+        let window = Rc::downgrade(&self.inner);
+        let minimize = self.resources.executor.spawn(async move {
+            if let Some(window) = window.upgrade()
+                && window.is_registered()
+            {
+                window.state.pending_minimize.set(None);
+                let hwnd = window.hwnd;
+                // SAFETY: The registered window owns this HWND on the UI thread.
                 unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
-            })
-            .detach();
+            }
+        });
+        self.state.pending_minimize.set(Some(minimize));
     }
 
     fn zoom(&self) {
@@ -1453,6 +1473,11 @@ impl PlatformWindow for WindowsWindow {
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
+            // Keep a pending minimize last. Windows can otherwise deliver it
+            // between two zooms and the second zoom would reopen the window.
+            if self.state.pending_minimize.take().is_some() {
+                self.minimize();
+            }
         } else if self.state.pending_show.get().is_some() {
             // Changing the zoom would show the window. Keep its original show
             // command so a second toggle can cancel the first.
@@ -4981,6 +5006,123 @@ pub(crate) mod tests {
                 Ok(())
             })??;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn visible_window_honors_each_zoom_in_one_update() -> anyhow::Result<()> {
+        use anyhow::ensure;
+
+        let _desktop = private_desktop()?;
+        inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.activate_window()).await;
+                ensure!(cx.update(|window, _| window.is_visible() && !window.is_maximized())?);
+                for (toggles, expected) in [(2, false), (1, true), (2, true), (1, false)] {
+                    update_and_wait(cx, |window| {
+                        for _ in 0..toggles {
+                            window.zoom_window();
+                        }
+                    })
+                    .await;
+                    ensure!(!minimized_after_pending_shows(hwnd));
+                    ensure!(cx.update(|window, _| window.is_maximized())? == expected);
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn queued_zoom_keeps_a_pending_minimize() -> anyhow::Result<()> {
+        use anyhow::ensure;
+
+        let _desktop = private_desktop()?;
+        inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.activate_window()).await;
+                let initial = cx.update(|window, _| window.window_bounds())?;
+                let executor = cx.foreground_executor().clone();
+                update_and_wait(cx, |window| {
+                    window.minimize_window();
+                    executor
+                        .spawn(async move {
+                            minimized_after_pending_shows(hwnd);
+                        })
+                        .detach();
+                    window.zoom_window();
+                    window.zoom_window();
+                })
+                .await;
+                ensure!(minimized_after_pending_shows(hwnd));
+                ensure!(cx.update(|window, _| window.window_bounds())? == initial);
+                update_and_wait(cx, |window| window.zoom_window()).await;
+                ensure!(!minimized_after_pending_shows(hwnd));
+                ensure!(cx.update(|window, _| window.is_maximized())?);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn activating_then_zooming_twice_restores_the_pre_minimize_state() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::WindowBounds::{Maximized, Windowed};
+
+        let _desktop = private_desktop()?;
+        for initial in [Windowed as fn(_) -> _, Maximized] {
+            inspect_window(initial, None, async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.activate_window()).await;
+                let state = |window: &gpui::Window| (window.is_maximized(), window.window_bounds());
+                let before = cx.update(|window, _| state(window))?;
+                update_and_wait(cx, |window| window.minimize_window()).await;
+                ensure!(minimized_after_pending_shows(hwnd));
+
+                let executor = cx.foreground_executor().clone();
+                update_and_wait(cx, |window| {
+                    window.activate_window();
+                    window.zoom_window();
+                    executor
+                        .spawn(async move {
+                            minimized_after_pending_shows(hwnd);
+                        })
+                        .detach();
+                    window.zoom_window();
+                })
+                .await;
+                ensure!(!minimized_after_pending_shows(hwnd));
+                ensure!(cx.update(|window, _| state(window))? == before);
+                Ok(())
+            })??;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_queued_after_entering_fullscreen_keeps_the_fullscreen_frame() -> anyhow::Result<()> {
+        let _desktop = private_desktop()?;
+        let (expected, actual) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                maximize(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let expected = super::visible_frame_rect(hwnd).unwrap();
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                update_and_wait(cx, |window| {
+                    window.toggle_fullscreen();
+                    window.zoom_window();
+                })
+                .await;
+                minimized_after_pending_shows(hwnd);
+                (expected, super::visible_frame_rect(hwnd).unwrap())
+            },
+        )?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 
