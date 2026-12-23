@@ -18,15 +18,17 @@ pub struct PaintedFrame {
     effect_images: EffectImages,
     groups: Vec<CompositeGroup>,
     root_opacity: f32,
+    recorded: bool,
 }
 
 impl PaintedFrame {
     /// Replaces the record with what `scene` paints, reusing its memory.
     ///
-    /// Returns `false` for a scene with custom passes, surfaces or native views. Their
-    /// content changes without the scene changing, so such a scene must not be recorded.
+    /// Returns `false` and invalidates the previous record if the scene has outside content
+    /// that can change independently, such as custom passes, surfaces or native views.
     pub fn record(&mut self, scene: &Scene) -> bool {
         if has_outside_content(scene) {
+            self.recorded = false;
             return false;
         }
         record_slice(&mut self.shadows, &scene.shadows);
@@ -41,13 +43,15 @@ impl PaintedFrame {
         self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
+        self.recorded = true;
         true
     }
 
     /// Whether `scene` paints exactly what was recorded. The atlas tiles it refers to must
     /// not have been written since.
     pub fn matches(&self, scene: &Scene) -> bool {
-        !has_outside_content(scene)
+        self.recorded
+            && !has_outside_content(scene)
             && self.root_opacity == scene.composite.root_opacity
             // A changed count can rule out a match before walking any of the slices.
             && self.shadows.len() == scene.shadows.len()
@@ -132,6 +136,18 @@ mod tests {
         }
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn a_transparent_empty_scene_only_matches_after_recording() {
+        let mut empty = Scene::default();
+        empty.set_open_layer_opacity(0.);
+        empty.finish();
+
+        let mut painted = PaintedFrame::default();
+        assert!(!painted.matches(&empty));
+        assert!(painted.record(&empty));
+        assert!(painted.matches(&empty));
     }
 
     #[test]
@@ -285,6 +301,7 @@ mod tests {
 
     #[test]
     fn a_custom_pass_is_never_recorded_or_matched() {
+        let plain = scene(&[]);
         let mut with_custom = scene(&[]);
         with_custom.customs.push(PaintCustom {
             order: 0,
@@ -294,8 +311,11 @@ mod tests {
             data: Rc::new(()),
         });
         let mut painted = PaintedFrame::default();
-        assert!(painted.record(&scene(&[])));
+        assert!(painted.record(&plain));
         assert!(!painted.matches(&with_custom));
         assert!(!painted.record(&with_custom));
+        assert!(!painted.matches(&plain));
+        assert!(painted.record(&plain));
+        assert!(painted.matches(&plain));
     }
 }
