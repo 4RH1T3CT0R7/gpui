@@ -445,7 +445,7 @@ impl TaffyLayoutEngine {
         scale_factor: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
+        let id = self.acquire_node(scope, style.into(), rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
@@ -456,7 +456,7 @@ impl TaffyLayoutEngine {
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
         scope: PathHash,
-        style: &Style,
+        style: LayoutRequest<'_>,
         rem_size: Pixels,
         scale_factor: f32,
         key: K,
@@ -501,7 +501,7 @@ impl TaffyLayoutEngine {
     fn acquire_node(
         &mut self,
         scope: PathHash,
-        style: &Style,
+        style: LayoutRequest<'_>,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
@@ -723,6 +723,7 @@ impl TaffyLayoutEngine {
             transform(available_space.height),
         );
 
+        let nodes = &self.cache.nodes;
         let contexts = &mut self.contexts;
         self.taffy
             .compute_layout_with_measure(
@@ -740,20 +741,25 @@ impl TaffyLayoutEngine {
                                 return taffy::geometry::Size::default();
                             };
 
+                            let insets = nodes[node_key(id)]
+                                .style
+                                .is_replaced
+                                .then(|| replaced_element_insets(style, input.parent_size.width));
+                            let available_space = if let Some(insets) = insets {
+                                replaced_element_space(&input, available_space, insets)
+                            } else {
+                                available_space
+                            };
                             let to_logical = |d| logical_measurement_limit(d, scale_factor);
-                            // Taffy's known dimensions include padding and border. In an axis
-                            // with a known size, the available space is what is left of it
-                            // for the content.
-                            let content_size =
+                            // На заданной оси используем доступное место с учётом
+                            // того, измеряет элемент содержимое или внешнюю рамку.
+                            let known_size =
                                 |known: Option<f32>, available: TaffyAvailableSpace| {
                                     known.and(available.into_option()).map(to_logical)
                                 };
                             let known_dimensions = Size {
-                                width: content_size(known_dimensions.width, available_space.width),
-                                height: content_size(
-                                    known_dimensions.height,
-                                    available_space.height,
-                                ),
+                                width: known_size(known_dimensions.width, available_space.width),
+                                height: known_size(known_dimensions.height, available_space.height),
                             };
 
                             let available_space: Size<AvailableSpace> = available_space.into();
@@ -782,7 +788,13 @@ impl TaffyLayoutEngine {
                             );
                             first_baseline = measured_baseline
                                 .map(|baseline| round_to_device_pixel(baseline.0, scale_factor));
-                            snap_measured_size_to_device_pixels(size, scale_factor).into()
+                            let measured: TaffySize<f32> =
+                                snap_measured_size_to_device_pixels(size, scale_factor).into();
+                            if let Some(insets) = insets {
+                                (measured - insets).map(|d| d.max(0.))
+                            } else {
+                                measured
+                            }
                         },
                     );
                     // The measured content starts below the node's top padding and border.
@@ -1058,6 +1070,60 @@ impl From<LayoutId> for NodeId {
     }
 }
 
+fn replaced_element_space(
+    input: &taffy::LayoutInput,
+    available: TaffySize<TaffyAvailableSpace>,
+    insets: TaffySize<f32>,
+) -> TaffySize<TaffyAvailableSpace> {
+    // Stretch может подставить размер предка даже в known_dimensions.
+    // Без размера родителя процент не вычисляется.
+    let mut resolved = input.parent_size.map(|parent| parent.is_some());
+    if input.sizing_mode == taffy::SizingMode::ContentSize {
+        // В этом режиме Taffy игнорирует стиль и передаёт размер после flex-shrink.
+        resolved = resolved
+            .zip_map(input.known_dimensions, |has_parent, size| {
+                has_parent && size.is_some()
+            })
+            .zip_map(input.known_dimensions_are_definite, |used, definite| {
+                used && definite
+            });
+    }
+
+    available
+        .zip_map(insets, |space, inset| {
+            space.map_definite_value(|d| d + inset)
+        })
+        .zip_map(resolved, |space, resolved| {
+            if resolved {
+                space
+            } else {
+                TaffyAvailableSpace::MaxContent
+            }
+        })
+}
+
+// Процентные отступы по обеим осям вычисляются от ширины родителя.
+// Возвращаем те же отступы, которые Taffy вычел перед измерением содержимого.
+fn replaced_element_insets(
+    style: &taffy::style::Style,
+    parent_width: Option<f32>,
+) -> TaffySize<f32> {
+    let padding = style.padding.resolve_or_zero(parent_width, |_, _| 0.);
+    let border = style.border.resolve_or_zero(parent_width, |_, _| 0.);
+    let gutter = |overflow| {
+        if overflow == taffy::style::Overflow::Scroll {
+            style.scrollbar_width
+        } else {
+            0.
+        }
+    };
+    (padding + border).sum_axes()
+        + TaffySize {
+            width: gutter(style.overflow.y),
+            height: gutter(style.overflow.x),
+        }
+}
+
 // A leaf given the device pixels it requested must still fit. Division can
 // round down (36 / 1.2 = 29.999998), even though 30 * 1.2 rounds to 36.
 fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
@@ -1108,6 +1174,22 @@ trait ToTaffy<Output> {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LayoutRequest<'a> {
+    pub style: &'a Style,
+    /// Измерять внешнюю рамку и брать размер автоматической стороны из содержимого.
+    pub is_replaced: bool,
+}
+
+impl<'a> From<&'a Style> for LayoutRequest<'a> {
+    fn from(style: &'a Style) -> Self {
+        Self {
+            style,
+            is_replaced: false,
+        }
+    }
+}
+
 // Conversion reads the copied fields, not `Style`, so a field can't affect layout
 // without also being compared to decide whether to convert again.
 macro_rules! layout_style {
@@ -1116,22 +1198,27 @@ macro_rules! layout_style {
         /// resolved against.
         #[derive(Clone, Debug)]
         struct LayoutStyle {
+            is_replaced: bool,
             rem_size: Pixels,
             scale_factor: f32,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(request: LayoutRequest<'_>, rem_size: Pixels, scale_factor: f32) -> Self {
+                let style = request.style;
                 Self {
+                    is_replaced: request.is_replaced,
                     rem_size,
                     scale_factor,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
 
-            fn matches(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> bool {
-                self.rem_size == rem_size
+            fn matches(&self, request: LayoutRequest<'_>, rem_size: Pixels, scale_factor: f32) -> bool {
+                let style = request.style;
+                self.is_replaced == request.is_replaced
+                    && self.rem_size == rem_size
                     && self.scale_factor == scale_factor
                     $(&& self.$field == style.$field)*
             }
@@ -1214,13 +1301,24 @@ impl LayoutStyle {
             .unwrap_or_default()
         }
 
+        let mut size: TaffySize<taffy::style::Dimension> =
+            self.size.to_taffy(rem_size, scale_factor);
+        if self.is_replaced {
+            size = size.map(|axis| {
+                if axis.is_auto() {
+                    taffy::style::Dimension::max_content()
+                } else {
+                    axis
+                }
+            });
+        }
         taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
             position: self.position.into(),
             inset: self.inset.to_taffy(rem_size, scale_factor),
-            size: self.size.to_taffy(rem_size, scale_factor),
+            size,
             min_size: self.min_size.to_taffy(rem_size, scale_factor),
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
             // As in CSS, a ratio that isn't a positive number behaves as `auto`.

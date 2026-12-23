@@ -170,6 +170,78 @@ pub struct ImgLayoutState {
     replacement: Option<AnyElement>,
 }
 
+fn request_intrinsic_image_layout(
+    image_size: crate::Size<Pixels>,
+    mut style: crate::Style,
+    window: &mut Window,
+) -> LayoutId {
+    use crate::AvailableSpace;
+    use crate::taffy::{LayoutRequest, LeafMeasurement};
+
+    // Пропорция применяется после flex-shrink, когда известен размер в пикселях.
+    let by_width = style.size.height == Length::Auto;
+    style.aspect_ratio = None;
+    if style.min_size.width == Length::Auto {
+        style.min_size.width = px(0.).into();
+    }
+    if style.min_size.height == Length::Auto {
+        style.min_size.height = px(0.).into();
+    }
+
+    let scale = window.scale_factor();
+    let ratio = image_size.width / image_size.height;
+    let ratio = (ratio.is_finite() && ratio > 0.).then_some(ratio);
+    // Если процент не определён, абсолютные ограничения всё равно действуют.
+    let (extent, min, max) = if by_width {
+        (image_size.width, style.min_size.width, style.max_size.width)
+    } else {
+        (
+            image_size.height,
+            style.min_size.height,
+            style.max_size.height,
+        )
+    };
+    let mut limited = extent;
+    if let Length::Definite(DefiniteLength::Absolute(max)) = max {
+        limited = limited.min(max.to_pixels(window.rem_size()));
+    }
+    if let Length::Definite(DefiniteLength::Absolute(min)) = min {
+        limited = limited.max(min.to_pixels(window.rem_size()));
+    }
+    let fallback = if limited != extent && ratio.is_some() {
+        image_size.map(|d| d * (limited / extent))
+    } else {
+        image_size
+    };
+    let intrinsic = fallback.map(|d| px(crate::util::round_to_device_pixel(d.0, scale) / scale));
+    window.request_keyed_measure(
+        LayoutRequest {
+            style: &style,
+            is_replaced: true,
+        },
+        (intrinsic, ratio, by_width),
+        // В ComputeSize Taffy сравнивает только ширину родителя. Одинаковая
+        // высота может быть как результатом stretch, так и вычисленным процентом.
+        |key, previous| key.2 && key == previous,
+        |&(intrinsic, ratio, by_width), _, available, _, _, _| {
+            let mut size = intrinsic;
+            if let Some(ratio) = ratio {
+                if by_width {
+                    if let AvailableSpace::Definite(width) = available.width {
+                        size.height = width / ratio;
+                    }
+                } else if let AvailableSpace::Definite(height) = available.height {
+                    size.width = height * ratio;
+                }
+            }
+            LeafMeasurement {
+                size,
+                first_baseline: None,
+            }
+        },
+    )
+}
+
 impl Element for Img {
     type RequestLayoutState = ImgLayoutState;
     type PrepaintState = Option<Hitbox>;
@@ -324,8 +396,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.width.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
+                                    Length::Auto => Length::Definite(image_size.width.into()),
                                 };
                             }
 
@@ -339,8 +411,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.height.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
+                                    Length::Auto => Length::Definite(image_size.height.into()),
                                 };
                             }
 
@@ -367,6 +439,12 @@ impl Element for Img {
                                 {
                                     render_at(&mut state.next_frame, due, window, cx);
                                 }
+                            }
+                            if use_intrinsic_size
+                                && (style.size.width == Length::Auto
+                                    || style.size.height == Length::Auto)
+                            {
+                                return request_intrinsic_image_layout(image_size, style, window);
                             }
                         }
                         Some(_) => {
@@ -1178,21 +1256,209 @@ mod tests {
     }
 
     #[gpui::test]
-    fn explicit_aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
+    fn percentage_image_remeasures_when_parent_height_changes(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        // Одна и та же высота 300 px приходит как свободное место и как 50% от 600.
+        for fixed in [false, true, false] {
+            let measured = measured.clone();
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(300.)), |_, _| {
+                let row = div().flex().w(px(500.));
+                let row = if fixed { row.h(px(600.)) } else { row };
+                row.child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .object_fit(ObjectFit::Fill),
+                )
+                .on_children_prepainted(move |bounds, _, _| {
+                    measured.borrow_mut().push(bounds[0].size);
+                })
+            });
+        }
+        let natural = size(px(40.), px(30.));
+        assert_eq!(
+            *measured.borrow(),
+            [natural, size(px(400.), px(300.)), natural]
+        );
+    }
+
+    #[gpui::test]
+    fn intrinsic_image_size_in_content_sized_flex_parents(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let row = || {
+            div().flex().child(
+                img(image.clone())
+                    .h(relative(0.5))
+                    .object_fit(ObjectFit::Fill),
+            )
+        };
+        let outer = || div().flex().w(px(800.)).h(px(600.));
+        let viewport = size(px(800.), px(600.));
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        for (available, parent) in [
+            (size(px(500.), px(500.)), row()),
+            (viewport, outer().items_center().child(row())),
+            (
+                viewport,
+                outer().flex_col().items_start().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(img(image.clone()).w_full().object_fit(ObjectFit::Fill)),
+                ),
+            ),
+        ] {
+            let measured = measured.clone();
+            window.draw(point(px(0.), px(0.)), available, |_, _| {
+                parent.on_children_prepainted(move |bounds, _, _| {
+                    measured.borrow_mut().push(bounds[0].size);
+                })
+            });
+        }
+        // Сначала измеряется сама картинка, затем две обёртки по размеру содержимого.
+        assert_eq!(*measured.borrow(), [size(px(40.), px(30.)); 3]);
+    }
+
+    #[gpui::test]
+    fn percentage_image_in_block_and_flex_parents(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let wide = || img(test_image_with_size(200, 100)).object_fit(ObjectFit::Fill);
+        for (case, parent, expected) in [
+            (
+                "процент от неопределённой высоты",
+                div().w(px(400.)).child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .object_fit(ObjectFit::Fill),
+                ),
+                size(px(40.), px(30.)),
+            ),
+            (
+                "ограничение высоты при неопределённом проценте",
+                div().flex().child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .min_h(px(60.))
+                        .max_h(px(60.))
+                        .object_fit(ObjectFit::Fill),
+                ),
+                size(px(80.), px(60.)),
+            ),
+            (
+                "сжатие рядом с фиксированным элементом",
+                div()
+                    .flex()
+                    .w(px(100.))
+                    .child(wide().w_full())
+                    .child(div().w(px(60.)).flex_none()),
+                size(px(40.), px(20.)),
+            ),
+            (
+                "автоматическая высота во flex-строке",
+                div()
+                    .flex()
+                    .w(px(240.))
+                    .h(px(180.))
+                    .child(img(image).w(relative(0.5)).object_fit(ObjectFit::Fill)),
+                size(px(120.), px(90.)),
+            ),
+            (
+                "отступы в процентах от ширины родителя",
+                div()
+                    .w(px(200.))
+                    .child(wide().w(relative(0.5)).pl(relative(0.1))),
+                size(px(100.), px(50.)),
+            ),
+            (
+                "сжатие по высоте с явным минимумом",
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(100.))
+                    .child(wide().h_full().min_h(px(60.)))
+                    .child(div().h(px(60.)).flex_none()),
+                size(px(120.), px(60.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                parent.into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect(case);
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn image_keeps_intrinsic_size_when_percentages_cannot_resolve(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        for element in [
+            img(image.clone()).w(relative(0.5)),
+            img(image.clone()).h(relative(0.5)),
+            img(image).w(relative(0.5)).border(px(0.4)).p(px(0.4)),
+        ] {
+            window.draw(
+                point(px(0.), px(0.)),
+                crate::AvailableSpace::min_size(),
+                |_, _| {
+                    div()
+                        .child(element.object_fit(ObjectFit::Fill))
+                        .into_any_element()
+                },
+            );
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(40.), px(30.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
+        let intrinsic = test_image_with_size(40, 30);
+        let with_ratio = || img(ImageSource::Render(image.clone())).aspect_ratio(4. / 3.);
         for element in [
-            img(ImageSource::Render(image.clone())).w(relative(0.5)),
-            img(ImageSource::Render(image.clone())).h(relative(0.5)),
-            img(ImageSource::Render(image.clone())).w(px(120.)),
-            img(ImageSource::Render(image)).h(px(90.)),
+            with_ratio().w(relative(0.5)),
+            with_ratio().h(relative(0.5)),
+            with_ratio().w(px(120.)),
+            with_ratio().h(px(90.)),
+            img(ImageSource::Render(intrinsic.clone())).w(relative(0.5)),
+            img(ImageSource::Render(intrinsic)).h(relative(0.5)),
         ] {
             let container = size(px(240.), px(180.));
             window.draw(point(px(0.), px(0.)), container, |_, _| {
                 div()
                     .w(container.width)
                     .h(container.height)
-                    .child(element.aspect_ratio(4. / 3.).object_fit(ObjectFit::Fill))
+                    .child(element.object_fit(ObjectFit::Fill))
                     .into_any_element()
             });
             window.update(|window, _| {
