@@ -4651,6 +4651,9 @@ impl Window {
             round_start = round_end;
         }
 
+        // Keep the prompt and other roots drawn next out of the last deferred draw's parent.
+        self.rendered_frame.dispatch_tree.clear_active_node();
+
         // Attach this batch's active deferred draw records to the root in priority
         // order so hit-testing, tooltips, and native views respect priority directly.
         let deferred_draws = &self.rendered_frame.deferred_draws;
