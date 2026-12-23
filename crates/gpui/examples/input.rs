@@ -138,7 +138,9 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_selecting {
+        if !event.dragging() {
+            self.is_selecting = false;
+        } else if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
     }
@@ -1024,6 +1026,27 @@ mod tests {
                     size(Pixels::ZERO, bounds.size.height)
                 ))
             );
+        });
+    }
+
+    #[gpui::test]
+    fn selection_stops_when_the_left_button_is_no_longer_down(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| input("abcdef", cx));
+        cx.run_until_parked();
+        let bounds = view.update_in(cx, |input, _, _| {
+            input.last_bounds.expect("input was painted")
+        });
+        let start = point(bounds.left() + px(1.), bounds.center().y);
+        let end = point(bounds.right() - px(1.), start.y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        view.update_in(cx, |input, _, _| assert_eq!(input.selected_range, 0..6));
+
+        // The window lost capture and never received the release.
+        cx.simulate_mouse_move(start, None, Default::default());
+        view.update_in(cx, |input, _, _| {
+            assert_eq!(input.selected_range, 0..6);
+            assert!(!input.is_selecting);
         });
     }
 
