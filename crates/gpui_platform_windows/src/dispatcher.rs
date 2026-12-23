@@ -12,16 +12,20 @@ use std::{
 use anyhow::Context;
 use gpui_util::ResultExt;
 use windows::Win32::{
-    Foundation::{FILETIME, HWND, LPARAM, WPARAM},
+    Foundation::{FILETIME, HANDLE, HWND, LPARAM, WPARAM},
     Media::{timeBeginPeriod, timeEndPeriod},
     System::Threading::{
-        CloseThreadpoolTimer, CreateThreadpoolTimer, GetCurrentThread, PTP_CALLBACK_INSTANCE,
-        PTP_TIMER, SetThreadPriority, SetThreadpoolTimer, THREAD_PRIORITY_TIME_CRITICAL,
-        TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
-        TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CloseThreadpoolTimer, CloseThreadpoolWait,
+        CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW, GetCurrentThread,
+        PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SYNCHRONIZATION_SYNCHRONIZE, SetThreadPriority,
+        SetThreadpoolTimer, SetThreadpoolWait, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL,
+        TIMER_MODIFY_STATE, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY,
+        TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+        TrySubmitThreadpoolCallback,
     },
     UI::WindowsAndMessaging::PostMessageW,
 };
+use windows::core::Owned;
 
 use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
@@ -162,14 +166,24 @@ impl WindowsDispatcher {
     }
 
     fn dispatch_on_threadpool_after(&self, runnable: RunnableVariant, duration: Duration) {
+        // A negative due time is a relative delay in units of 100 ns. Round it up, so that the
+        // timer doesn't fire early.
+        let due = -(duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
+
+        // Windows 10 before version 1803 has no high-resolution timers. A thread pool timer waits
+        // for the next clock tick, up to 15.6 ms, and can also fire a millisecond early.
+        let Err(runnable) = HighResolutionTimer::start(runnable, due) else {
+            return;
+        };
+
         let context = runnable.into_raw().as_ptr() as *mut c_void;
 
+        // SAFETY: `run_timer_callback` takes over the runnable in `context`, once, because the
+        // timer has no period. `due_time` is only read during the call.
         unsafe {
             if let Ok(timer) = CreateThreadpoolTimer(Some(run_timer_callback), Some(context), None)
             {
-                // Negative FILETIME expresses a relative delay in 100ns ticks
-                let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
-                let due = (-ticks) as u64;
+                let due = due as u64;
                 let due_time = FILETIME {
                     dwLowDateTime: due as u32,
                     dwHighDateTime: (due >> 32) as u32,
@@ -186,6 +200,48 @@ impl WindowsDispatcher {
         gpui::profiler::update_running_task(spawned, location);
         runnable.run();
         gpui::profiler::save_task_timing();
+    }
+}
+
+/// A runnable waiting for a timer that doesn't depend on the system clock tick.
+struct HighResolutionTimer {
+    runnable: RunnableVariant,
+    timer: Owned<HANDLE>,
+}
+
+impl HighResolutionTimer {
+    /// Runs `runnable` on the thread pool at `due`, see `SetWaitableTimer`. Hands it back if
+    /// Windows can't create the timer.
+    fn start(runnable: RunnableVariant, due: i64) -> Result<(), RunnableVariant> {
+        // SAFETY: The new handle has no other owner. `due` is only read during the call.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                (TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE).0,
+            )
+            .map(|timer| Owned::new(timer))
+            .and_then(|timer| SetWaitableTimer(*timer, &due, 0, None, None, false).map(|_| timer))
+        };
+        let Ok(timer) = timer else {
+            return Err(runnable);
+        };
+
+        let handle = *timer;
+        let context = Box::into_raw(Box::new(Self { runnable, timer }));
+        // SAFETY: On success `run_wait_callback` takes over `context`, once, because a wait ends
+        // with its first callback. The handle stays open until then. On failure no callback
+        // knows `context`, so it is still ours.
+        unsafe {
+            match CreateThreadpoolWait(Some(run_wait_callback), Some(context.cast()), None) {
+                Ok(wait) => {
+                    SetThreadpoolWait(wait, Some(handle), None);
+                    Ok(())
+                }
+                Err(_) => Err(Box::from_raw(context).runnable),
+            }
+        }
     }
 }
 
@@ -279,4 +335,45 @@ unsafe extern "system" fn run_timer_callback(
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
     WindowsDispatcher::execute_runnable(runnable);
     unsafe { CloseThreadpoolTimer(timer) };
+}
+
+unsafe extern "system" fn run_wait_callback(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    wait: PTP_WAIT,
+    _wait_result: u32,
+) {
+    // SAFETY: `HighResolutionTimer::start` leaked this box for the only callback of the wait.
+    let HighResolutionTimer { runnable, timer } =
+        *unsafe { Box::from_raw(context.cast::<HighResolutionTimer>()) };
+    // SAFETY: The wait is over, so nothing uses `timer` anymore. Windows frees the wait object
+    // when this callback returns.
+    unsafe { CloseThreadpoolWait(wait) };
+    drop(timer);
+    WindowsDispatcher::execute_runnable(runnable);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{executor::block_on, future::join_all};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    #[test]
+    fn finished_timers_close_their_handles() {
+        let open_handles = || {
+            let mut count = 0;
+            // SAFETY: The pseudo-handle is always valid and `count` outlives the call.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.unwrap();
+            count
+        };
+        let queue = ForegroundQueue::new(HWND::default(), 0);
+        let executor = queue.executor().background_executor();
+        let before = open_handles();
+        block_on(join_all(
+            (0..4000).map(|_| executor.timer(Duration::from_millis(1))),
+        ));
+        // Tests running next to this one open handles too.
+        assert!(open_handles() < before + 2000);
+    }
 }
