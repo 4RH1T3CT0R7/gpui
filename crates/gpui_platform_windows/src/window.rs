@@ -2811,6 +2811,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn vsync_rechecks_the_fastest_display_when_presentable_windows_change() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_first, slow, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(slow).unwrap();
+                let registry = &window.resources.registry;
+                let slow_interval = Some(Duration::from_nanos(16_666_667));
+                let fast_interval = Some(Duration::from_nanos(8_333_333));
+                registry.set_refresh_interval(slow, slow_interval);
+
+                platform.clear_vsync_refresh_dirty();
+                let (second, fast, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                anyhow::ensure!(platform.vsync_refresh_is_dirty(), "opening a window");
+                registry.set_refresh_interval(fast, fast_interval);
+                anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == fast_interval);
+
+                for (command, expected) in [
+                    (SW_SHOWMINNOACTIVE, slow_interval),
+                    (SW_SHOWNOACTIVATE, fast_interval),
+                ] {
+                    platform.clear_vsync_refresh_dirty();
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe {
+                        let _ = ShowWindow(fast, command);
+                    }
+                    request_frames(&vsync, &worker);
+                    anyhow::ensure!(
+                        platform.vsync_refresh_is_dirty(),
+                        "show command {command:?}"
+                    );
+                    anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == expected);
+                    platform.clear_vsync_refresh_dirty();
+                    request_frames(&vsync, &worker);
+                    anyhow::ensure!(!platform.vsync_refresh_is_dirty(), "unchanged windows");
+                }
+
+                second.update(cx, |_, window, _| window.remove_window())?;
+                anyhow::ensure!(
+                    platform.vsync_refresh_is_dirty(),
+                    "closing a visible window"
+                );
+                anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == slow_interval);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn a_window_display_change_updates_the_vsync_refresh_interval() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::rc::Rc;
