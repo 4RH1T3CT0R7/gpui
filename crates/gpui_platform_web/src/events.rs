@@ -251,6 +251,7 @@ impl WebWindowInner {
             let time = js_sys::Date::now();
 
             this.pressed_button.set(Some(button));
+            this.held_buttons.set(event.buttons());
             let click_count = this
                 .click_state
                 .borrow_mut()
@@ -337,6 +338,7 @@ impl WebWindowInner {
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
 
             this.pressed_button.set(None);
+            this.held_buttons.set(0);
             let click_count = this.click_state.borrow().current_count;
 
             this.state.borrow_mut().mouse_position = position;
@@ -428,6 +430,7 @@ impl WebWindowInner {
                 }));
             } else {
                 this.pressed_button.set(None);
+                this.held_buttons.set(0);
             }
         })
     }
@@ -565,17 +568,63 @@ impl WebWindowInner {
             }
 
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-            let current_pressed = this.pressed_button.get();
 
             this.state.borrow_mut().mouse_position = position;
             this.report_pointer_modifiers(modifiers);
 
+            this.dispatch_chorded_button(&event, position, modifiers);
+
             this.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                 position,
-                pressed_button: current_pressed,
+                pressed_button: this.pressed_button.get(),
                 modifiers,
             }));
         })
+    }
+
+    /// Dispatches the press or release of a button that changed while another was held,
+    /// which browsers report on `pointermove`.
+    fn dispatch_chorded_button(
+        self: &Rc<Self>,
+        event: &web_sys::PointerEvent,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+    ) {
+        let buttons = event.buttons();
+        let Some(pressed) = crate::event_translation::chorded_press(
+            self.held_buttons.get(),
+            event.button(),
+            buttons,
+        ) else {
+            return;
+        };
+        self.held_buttons.set(buttons);
+        self.pressed_button
+            .set(crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui));
+
+        let button = dom_mouse_button_to_gpui(event.button());
+        if pressed {
+            let click_count =
+                self.click_state
+                    .borrow_mut()
+                    .register_click(button, position, js_sys::Date::now());
+            self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }));
+        } else {
+            let click_count = self.click_state.borrow().current_count;
+            self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+            }));
+            self.schedule_ime_mirror_sync();
+        }
     }
 
     fn register_pointer_leave(self: &Rc<Self>) -> EventListenerHandle {
