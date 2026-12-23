@@ -25,7 +25,10 @@
 //! example, a large rectangle can become nine tiles: four corners, four edges,
 //! and an interior.
 
-use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
+use crate::{
+    Bounds, PathCurve, PathTile, Point, ScaledPixels, point,
+    scene::{BufferRetention, shrink_vec},
+};
 use std::cell::RefCell;
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
@@ -127,12 +130,25 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
     }
     BINNER.with_borrow_mut(|binner| {
         let (min, max, length) = binner.scale(curves, scale);
+        let input_used = binner.input.len();
         let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
+            binner.shrink_buffers(input_used, 0, 0, 0, 0, 0);
             return PathTiles::default();
         };
-        binner.list_curves(&grid);
-        let (tiles, curves) = binner.merge_cells(&grid, even_odd);
+        let spans_used = binner.list_curves(&grid);
+        let cell_ends_used = binner.cell_ends.len();
+        let steps_used = binner.steps.len();
+        let keys_used = binner.keys.len();
+        let (tiles, curves, row_runs_used) = binner.merge_cells(&grid, even_odd);
+        binner.shrink_buffers(
+            input_used,
+            spans_used,
+            cell_ends_used,
+            steps_used,
+            keys_used,
+            row_runs_used,
+        );
         let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
             bounds: Bounds::from_corners(device(min), device(max)),
@@ -225,6 +241,18 @@ struct Binner {
     runs: Vec<Run>,
     /// The previous row's runs, whose tiles the current row can extend down.
     above: Vec<Run>,
+    retention: BinnerRetention,
+}
+
+#[derive(Default)]
+struct BinnerRetention {
+    input: BufferRetention,
+    spans: BufferRetention,
+    cell_ends: BufferRetention,
+    steps: BufferRetention,
+    keys: BufferRetention,
+    runs: BufferRetention,
+    above: BufferRetention,
 }
 
 thread_local! {
@@ -257,7 +285,7 @@ impl Binner {
         (min, max, length)
     }
 
-    fn list_curves(&mut self, grid: &Grid) {
+    fn list_curves(&mut self, grid: &Grid) -> usize {
         let cells = grid.rows * grid.columns;
         self.cell_ends.clear();
         self.steps.clear();
@@ -272,10 +300,12 @@ impl Binner {
                     .enumerate()
                     .map(|(index, curve)| curve.key(index)),
             );
+            0
         } else {
             self.cell_ends.resize(cells, 0);
             self.find_spans(grid);
             self.fill_cells();
+            self.spans.len()
         }
     }
 
@@ -333,7 +363,11 @@ impl Binner {
         }
     }
 
-    fn merge_cells(&mut self, grid: &Grid, even_odd: bool) -> (Vec<PathTile>, Vec<PathCurve>) {
+    fn merge_cells(
+        &mut self,
+        grid: &Grid,
+        even_odd: bool,
+    ) -> (Vec<PathTile>, Vec<PathCurve>, usize) {
         let Binner {
             input,
             steps,
@@ -341,12 +375,14 @@ impl Binner {
             keys,
             runs,
             above,
+            retention,
             ..
         } = self;
         // A cell contributes at most one tile. Cap the usual first allocation for small grids.
         let mut tiles: Vec<PathTile> = Vec::with_capacity((grid.rows * grid.columns).min(4));
         // Each listing is copied at most once.
         let mut curves = Vec::with_capacity(keys.len());
+        let mut peak_row_runs = 0;
         above.clear();
         let mut cell_start = 0;
         for row in 0..grid.rows {
@@ -447,9 +483,42 @@ impl Binner {
                     }
                 };
             }
+            peak_row_runs = peak_row_runs.max(runs.len());
             std::mem::swap(above, runs);
         }
-        (tiles, curves)
+        if grid.rows % 2 == 1 {
+            std::mem::swap(&mut retention.above, &mut retention.runs);
+        }
+        (tiles, curves, peak_row_runs)
+    }
+
+    fn shrink_buffers(
+        &mut self,
+        input_used: usize,
+        spans_used: usize,
+        cell_ends_used: usize,
+        steps_used: usize,
+        keys_used: usize,
+        row_runs_used: usize,
+    ) {
+        self.input.clear();
+        self.spans.clear();
+        self.cell_ends.clear();
+        self.steps.clear();
+        self.keys.clear();
+        self.runs.clear();
+        self.above.clear();
+        shrink_vec(&mut self.input, &mut self.retention.input, input_used);
+        shrink_vec(&mut self.spans, &mut self.retention.spans, spans_used);
+        shrink_vec(
+            &mut self.cell_ends,
+            &mut self.retention.cell_ends,
+            cell_ends_used,
+        );
+        shrink_vec(&mut self.steps, &mut self.retention.steps, steps_used);
+        shrink_vec(&mut self.keys, &mut self.retention.keys, keys_used);
+        shrink_vec(&mut self.runs, &mut self.retention.runs, row_runs_used);
+        shrink_vec(&mut self.above, &mut self.retention.above, row_runs_used);
     }
 }
 
@@ -926,5 +995,126 @@ mod tests {
             corners.iter().map(|&(x, y)| point(px(x), px(y))).collect();
         builder.add_polygon(&points, true);
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn binner_scratch_buffers_shrink_after_sustained_low_usage() {
+        BINNER.with_borrow_mut(|binner| *binner = Binner::default());
+
+        let mut complex = PathBuilder::fill();
+        let segments = 3_000;
+        let radius = 400.0;
+        let center = 500.0;
+        let mut points = Vec::with_capacity(segments);
+        for index in 0..segments {
+            let angle = std::f32::consts::TAU * (index as f32) / (segments as f32);
+            let wobble = if index % 2 == 0 { 1.0 } else { 0.4 };
+            points.push(point(
+                px(center + radius * wobble * angle.cos()),
+                px(center + radius * wobble * angle.sin()),
+            ));
+        }
+        complex.add_polygon(&points, true);
+        let complex = complex.build().unwrap();
+        let _ = bin(&complex.data.curves, false, 1.0);
+
+        let (peak_input, peak_spans, peak_keys) = BINNER.with_borrow(|binner| {
+            (
+                binner.input.capacity(),
+                binner.spans.capacity(),
+                binner.keys.capacity(),
+            )
+        });
+        assert!(
+            peak_input * size_of::<PathCurve>() > 16 * 1024,
+            "expected input bytes > 16 KiB, got {}",
+            peak_input * size_of::<PathCurve>()
+        );
+        assert!(
+            peak_spans * size_of::<Span>() > 16 * 1024,
+            "expected spans bytes > 16 KiB, got {}",
+            peak_spans * size_of::<Span>()
+        );
+        assert!(
+            peak_keys * size_of::<u64>() > 16 * 1024,
+            "expected keys bytes > 16 KiB, got {}",
+            peak_keys * size_of::<u64>()
+        );
+
+        let tiny = square(0.0, 0.0, 8.0, 8.0);
+        // First 63 simple bins must retain peak capacity.
+        for _ in 0..63 {
+            let _ = bin(&tiny.data.curves, false, 1.0);
+        }
+        assert_eq!(
+            BINNER.with_borrow(|binner| binner.input.capacity()),
+            peak_input
+        );
+        assert_eq!(
+            BINNER.with_borrow(|binner| binner.spans.capacity()),
+            peak_spans
+        );
+        assert_eq!(
+            BINNER.with_borrow(|binner| binner.keys.capacity()),
+            peak_keys
+        );
+
+        // The 64th simple bin crosses the hysteresis window and shrinks oversized scratch buffers.
+        let _ = bin(&tiny.data.curves, false, 1.0);
+        let (shrunk_input, shrunk_spans, shrunk_keys) = BINNER.with_borrow(|binner| {
+            (
+                binner.input.capacity(),
+                binner.spans.capacity(),
+                binner.keys.capacity(),
+            )
+        });
+        assert!(
+            shrunk_input < peak_input / 4,
+            "expected input capacity < {}, got {shrunk_input}",
+            peak_input / 4
+        );
+        assert!(
+            shrunk_spans < peak_spans / 4,
+            "expected spans capacity < {}, got {shrunk_spans}",
+            peak_spans / 4
+        );
+        assert!(
+            shrunk_keys < peak_keys / 4,
+            "expected keys capacity < {}, got {shrunk_keys}",
+            peak_keys / 4
+        );
+    }
+
+    #[test]
+    fn binner_runs_buffer_shrinks_across_odd_row_swaps() {
+        BINNER.with_borrow_mut(|binner| {
+            *binner = Binner::default();
+            binner.runs.reserve(1024);
+        });
+        let (peak_runs, initial_above) =
+            BINNER.with_borrow(|binner| (binner.runs.capacity(), binner.above.capacity()));
+        assert!(
+            peak_runs * size_of::<Run>() > 16 * 1024,
+            "expected runs bytes > 16 KiB, got {}",
+            peak_runs * size_of::<Run>()
+        );
+        assert_eq!(initial_above, 0);
+
+        let tiny = square(0.0, 0.0, 8.0, 8.0);
+        for _ in 0..63 {
+            let _ = bin(&tiny.data.curves, false, 1.0);
+        }
+        let retained_runs =
+            BINNER.with_borrow(|binner| binner.runs.capacity().max(binner.above.capacity()));
+        assert_eq!(retained_runs, peak_runs);
+
+        let _ = bin(&tiny.data.curves, false, 1.0);
+        let shrunk_runs =
+            BINNER.with_borrow(|binner| binner.runs.capacity().max(binner.above.capacity()));
+        assert!(
+            shrunk_runs < peak_runs / 4,
+            "expected runs capacity < {}, got {shrunk_runs}",
+            peak_runs / 4
+        );
     }
 }
