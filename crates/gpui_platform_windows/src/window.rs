@@ -4700,6 +4700,34 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "d3d11", feature = "test-support"))]
+    #[test]
+    fn maximizing_a_minimized_window_resizes_the_render_target() -> anyhow::Result<()> {
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                window.show_initially();
+                let initial = cx.update(|window, _| window.render_to_image())??.size();
+                anyhow::ensure!(initial == window.state.client_size.get());
+                update_and_wait(cx, |window| window.minimize_window()).await;
+                anyhow::ensure!(minimized_after_pending_shows(hwnd));
+                maximize(hwnd);
+                let client = window.state.client_size.get();
+                anyhow::ensure!(window.state.is_maximized() && client != initial);
+                let rendered = cx.update(|window, _| window.render_to_image())??.size();
+                Ok((rendered, client))
+            },
+        )?
+        .map(|(rendered, client)| assert_eq!(rendered, client))
+    }
+
     #[test]
     fn maximize_keeps_the_windowed_frame_when_the_hwnd_dpi_differs() -> anyhow::Result<()> {
         use gpui::WindowBounds;
