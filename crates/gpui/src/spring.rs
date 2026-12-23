@@ -41,6 +41,9 @@ impl SpringConfig {
     /// This analytic step is independent of frame rate and preserves velocity,
     /// allowing an interrupted spring to be retargeted without restarting it.
     pub fn step(&self, state: SpringState, target: f32, delta_time: f32) -> SpringState {
+        if delta_time == 0.0 {
+            return state;
+        }
         let propagator = self.propagator(delta_time);
         let displacement = state.position - target;
 
@@ -61,6 +64,9 @@ impl SpringConfig {
         target_velocity: f32,
         delta_time: f32,
     ) -> SpringState {
+        if delta_time == 0.0 {
+            return state;
+        }
         let (natural_frequency, damping_ratio) = self.canonical();
         let steady_state_lag = -2.0 * damping_ratio * target_velocity / natural_frequency;
         let displacement = state.position - target - steady_state_lag;
@@ -716,6 +722,34 @@ mod tests {
             let determinant = direct[0][0] * direct[1][1] - direct[0][1] * direct[1][0];
             let expected = (-2.0 * damping_ratio * natural_frequency * 0.034).exp();
             assert!((determinant - expected).abs() < 2e-4);
+        }
+    }
+
+    #[test]
+    fn spring_step_zero_delta_preserves_state() {
+        let state = SpringState {
+            position: 0.1,
+            velocity: 0.3,
+        };
+        for damping in [4.0, 20.0, 40.0] {
+            let config = SpringConfig::new(100.0, damping, 1.0);
+            for delta in [0.0, -0.0] {
+                assert_eq!(config.step(state, 1000.0, delta), state);
+            }
+        }
+    }
+
+    #[test]
+    fn spring_ramp_zero_delta_preserves_state() {
+        let state = SpringState {
+            position: 0.1,
+            velocity: 0.3,
+        };
+        for damping in [4.0, 20.0, 40.0] {
+            let config = SpringConfig::new(100.0, damping, 1.0);
+            for delta in [0.0, -0.0] {
+                assert_eq!(config.step_ramp(state, 1000.0, 800.0, delta), state);
+            }
         }
     }
 
