@@ -4,7 +4,14 @@ use wgpu::util::DeviceExt;
 
 type Source = &'static str;
 type Key = (Source, Source, Source, wgpu::TextureFormat);
-pub(super) type Cache = FxHashMap<Key, wgpu::RenderPipeline>;
+
+#[derive(Default)]
+pub(super) struct Cache {
+    pipelines: FxHashMap<Key, wgpu::RenderPipeline>,
+    sampler: Option<wgpu::Sampler>,
+    #[cfg(test)]
+    sampler_creations: usize,
+}
 
 struct Draw {
     pipeline: wgpu::RenderPipeline,
@@ -133,7 +140,8 @@ impl WgpuRendererCore {
         // can't wait for the report here.
         #[cfg(not(target_family = "wasm"))]
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = self.custom.get(&key).cloned().unwrap_or_else(|| {
+        let cached_pipeline = self.custom.pipelines.get(&key).cloned();
+        let pipeline = cached_pipeline.clone().unwrap_or_else(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(pass.fragment),
                 source: wgpu::ShaderSource::Wgsl(pass.source.into()),
@@ -178,27 +186,37 @@ impl WgpuRendererCore {
             })
         };
         let uniforms = buffer(pass.uniforms);
-        let mut entries = vec![wgpu::BindGroupEntry {
+        let vertices;
+        let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 4]> =
+            smallvec::SmallVec::new();
+        entries.push(wgpu::BindGroupEntry {
             binding: 0,
             resource: uniforms.as_entire_binding(),
-        }];
-        let sampler;
+        });
         if let Some(view) = input {
-            sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
+            if self.custom.sampler.is_none() {
+                #[cfg(test)]
+                {
+                    self.custom.sampler_creations += 1;
+                }
+                self.custom.sampler = Some(device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("custom_pass_sampler"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }));
+            }
             entries.push(wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(view),
             });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            });
+            if let Some(sampler) = self.custom.sampler.as_ref() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+            }
         }
-        let vertices;
         if !pass.vertices.is_empty() {
             vertices = buffer(pass.vertices);
             entries.push(wgpu::BindGroupEntry {
@@ -215,7 +233,9 @@ impl WgpuRendererCore {
         if let Some(error) = gpui::block_on(error_scope.pop()) {
             anyhow::bail!("invalid custom pass: {error}");
         }
-        self.custom.insert(key, pipeline.clone());
+        if cached_pipeline.is_none() {
+            self.custom.pipelines.insert(key, pipeline.clone());
+        }
         let data = Rc::new(Draw {
             pipeline,
             group,
@@ -274,4 +294,147 @@ pub(super) fn draw(
         pass.draw(0..draw.count, 0..1);
     }
     pass.set_scissor_rect(0, 0, width, height);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use gpui::{ContentMask, PlatformHeadlessRenderer as _, Scene};
+
+    #[test]
+    fn custom_pass_caches_linear_sampler_across_draws() -> anyhow::Result<()> {
+        const SOLID_SHADER: &str = "
+            @group(0) @binding(0) var<uniform> color: vec4<f32>;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let positions = array<vec2<f32>, 3>(
+                    vec2<f32>(-1.0, -1.0),
+                    vec2<f32>(3.0, -1.0),
+                    vec2<f32>(-1.0, 3.0),
+                );
+                return vec4<f32>(positions[index], 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return color;
+            }
+        ";
+
+        const TEXTURED_SHADER: &str = "
+            @group(0) @binding(0) var<uniform> tint: vec4<f32>;
+            @group(0) @binding(1) var tex: texture_2d<f32>;
+            @group(0) @binding(2) var samp: sampler;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let positions = array<vec2<f32>, 3>(
+                    vec2<f32>(-1.0, -1.0),
+                    vec2<f32>(3.0, -1.0),
+                    vec2<f32>(-1.0, 3.0),
+                );
+                return vec4<f32>(positions[index], 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return textureSample(tex, samp, vec2<f32>(0.5, 0.5)) * tint;
+            }
+        ";
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = Bounds {
+            origin: Default::default(),
+            size: gpui::size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let target_size = gpui::size(DevicePixels(8), DevicePixels(8));
+
+        let mut solid_scene = Scene::default();
+        renderer.paint_custom(
+            &mut solid_scene,
+            CustomPass {
+                bounds,
+                content_mask: ContentMask { bounds },
+                source: SOLID_SHADER,
+                vertex: "vertex",
+                fragment: "fragment",
+                uniforms: &[1., 0., 0., 1.],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        solid_scene.finish();
+        let _ = renderer.render_scene_to_image(&solid_scene, target_size)?;
+        assert!(renderer.core.custom.sampler.is_none());
+        assert_eq!(renderer.core.custom.sampler_creations, 0);
+
+        let texture = renderer
+            .core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("custom_pass_test_input"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let pixels = [0u8, 255, 0, 255].repeat(16);
+        renderer.core.resources.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        let input_view = texture.create_view(&Default::default());
+
+        for _ in 0..2 {
+            let mut scene = Scene::default();
+            renderer.paint_custom(
+                &mut scene,
+                CustomPass {
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    source: TEXTURED_SHADER,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    uniforms: &[1., 1., 1., 1.],
+                    vertices: &[],
+                    vertex_count: 3,
+                },
+                Some(&input_view),
+            )?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, target_size)?;
+            assert_eq!(image.pixels()[0], [0, 255, 0, 255]);
+        }
+
+        assert!(renderer.core.custom.sampler.is_some());
+        assert_eq!(renderer.core.custom.sampler_creations, 1);
+        assert_eq!(renderer.core.custom.pipelines.len(), 2);
+        Ok(())
+    }
 }
