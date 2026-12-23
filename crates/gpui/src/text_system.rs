@@ -499,7 +499,7 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         *self.fonts.write() = FontCache::default();
-        self.raster_bounds.write().clear();
+        *self.raster_bounds.write() = FxHashMap::default();
         self.missing_glyph_reporter.reset();
         let mut pool = self.wrapper_pool.lock();
         pool.clear();
@@ -695,7 +695,7 @@ impl TextSystem {
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
             if raster_bounds.len() >= MAX_RASTER_BOUNDS {
-                raster_bounds.clear();
+                *raster_bounds = FxHashMap::default();
             }
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
@@ -2015,8 +2015,14 @@ mod raster_bounds_tests {
             text_system.raster_bounds(&params(glyph)).unwrap();
             assert!(text_system.raster_bounds.read().len() <= MAX_RASTER_BOUNDS);
         }
-        // The table was emptied once when full; entries added after are retained.
+        // The table was emptied and its peak bucket allocation released when full.
         assert_eq!(text_system.raster_bounds.read().len(), 3);
+        assert!(
+            text_system.raster_bounds.read().capacity() < MAX_RASTER_BOUNDS / 4,
+            "expected raster_bounds capacity < {}, got {}",
+            MAX_RASTER_BOUNDS / 4,
+            text_system.raster_bounds.read().capacity()
+        );
         assert!(
             text_system
                 .raster_bounds
@@ -2033,9 +2039,11 @@ mod raster_bounds_tests {
         let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
         text_system.raster_bounds(&params(7)).unwrap();
         assert_eq!(text_system.raster_bounds.read().len(), 1);
+        assert!(text_system.raster_bounds.read().capacity() > 0);
 
         text_system.add_fonts(Vec::new()).unwrap();
         assert!(text_system.raster_bounds.read().is_empty());
+        assert_eq!(text_system.raster_bounds.read().capacity(), 0);
     }
 }
 
