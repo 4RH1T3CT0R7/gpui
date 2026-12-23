@@ -716,10 +716,28 @@ struct ClickState {
 }
 
 pub(crate) struct KeyRepeat {
-    characters_per_second: u32,
+    interval: Option<Duration>,
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+}
+
+impl KeyRepeat {
+    fn start(&mut self, keycode: Keycode, keymap_state: &xkb::State) -> Option<u64> {
+        self.interval?;
+        if !keymap_state.get_keymap().key_repeats(keycode) {
+            self.current_keycode = None;
+            return None;
+        }
+        self.current_id += 1;
+        self.current_keycode = Some(keycode);
+        Some(self.current_id)
+    }
+
+    fn interval_for(&self, id: u64) -> Option<Duration> {
+        self.interval
+            .filter(|_| id == self.current_id && self.current_keycode.is_some())
+    }
 }
 
 pub(crate) enum PendingActivation {
@@ -1327,7 +1345,7 @@ impl WaylandConnection {
                 current_count: 0,
             },
             repeat: KeyRepeat {
-                characters_per_second: 16,
+                interval: Some(Duration::from_secs(1) / 16),
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
@@ -2295,8 +2313,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = rate as u32;
-                state.repeat.delay = Duration::from_millis(delay as u64);
+                state.repeat.interval = Duration::from_secs(1)
+                    .checked_div(rate.max(0) as u32)
+                    .filter(|interval| !interval.is_zero());
+                state.repeat.delay = Duration::from_millis(delay.max(0) as u64);
+                if state.repeat.interval.is_none() {
+                    // Повтор могут включить снова ещё до срабатывания старого таймера.
+                    state.repeat.current_keycode = None;
+                }
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(format),
@@ -2467,54 +2491,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
-                        let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke.clone(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        });
+                        let WaylandClientState {
+                            keymap_state,
+                            repeat,
+                            ..
+                        } = &mut *state;
+                        if let Some(keymap) = keymap_state.as_ref()
+                            && let Some(id) = repeat.start(keycode, keymap)
+                        {
+                            let input = PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: keystroke.clone(),
+                                is_held: true,
+                                prefer_character_input: false,
+                            });
+                            let this = this.clone();
+                            state
+                                .loop_handle
+                                .insert_source(
+                                    Timer::from_duration(state.repeat.delay),
+                                    move |event_timestamp, _metadata, _| {
+                                        let Some(client) = this.try_get_client() else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        let state = client.borrow();
+                                        let Some(repeat_interval) = state.repeat.interval_for(id)
+                                        else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        let Some(focused_window) =
+                                            state.keyboard_focused_window.clone()
+                                        else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        drop(state);
+                                        focused_window.handle_input(input.clone());
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
-                        state
-                            .loop_handle
-                            .insert_source(Timer::from_duration(state.repeat.delay), {
-                                let input = PlatformInput::KeyDown(KeyDownEvent {
-                                    keystroke,
-                                    is_held: true,
-                                    prefer_character_input: false,
-                                });
-                                let this = this.clone();
-                                move |event_timestamp, _metadata, _| {
-                                    let Some(client) = this.0.upgrade() else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    let state = client.borrow();
-                                    let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
-
-                                    if !is_repeating || rate == 0 {
-                                        return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
-
-                                    drop(state);
-                                    focused_window.handle_input(input.clone());
-
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-                                }
-                            })
-                            .unwrap();
+                                        // If the new scheduled time is in the past the event will repeat as soon as possible
+                                        TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+                                    },
+                                )
+                                .log_err();
+                        }
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        focused_window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }));
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
@@ -3799,6 +3823,65 @@ mod tests {
     }
 
     #[test]
+    fn held_key_uses_the_current_repeat_rate_until_disabled() {
+        let client = TestClient::connect();
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let set_rate = |rate| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::RepeatInfo { rate, delay: 300 },
+            )
+        };
+
+        let context = new_xkb_context().expect("контекст XKB");
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            TEST_KEYMAP.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("тестовая раскладка");
+        let repeatable = Keycode::new(38);
+        let non_repeatable = Keycode::new(56);
+        assert!(keymap.key_repeats(repeatable));
+        assert!(!keymap.key_repeats(non_repeatable));
+
+        let keymap_state = xkb::State::new(&keymap);
+        let press = |key| {
+            client
+                .wayland
+                .0
+                .borrow_mut()
+                .repeat
+                .start(key, &keymap_state)
+        };
+        let interval = |id| client.state().repeat.interval_for(id);
+
+        set_rate(25);
+        let first = press(repeatable).expect("повтор включён");
+        assert_eq!(interval(first), Some(Duration::from_millis(40)));
+        set_rate(20);
+        assert_eq!(interval(first), Some(Duration::from_millis(50)));
+        set_rate(0);
+        assert_eq!(interval(first), None);
+        set_rate(25);
+        assert_eq!(interval(first), None);
+
+        let second = press(repeatable).expect("повтор снова включён");
+        assert_eq!(interval(first), None);
+        assert_eq!(interval(second), Some(Duration::from_millis(40)));
+        assert_eq!(press(non_repeatable), None);
+        assert_eq!(interval(second), None);
+
+        let third = press(repeatable).expect("новое нажатие запускает повтор");
+        assert_eq!(interval(second), None);
+        assert_eq!(interval(third), Some(Duration::from_millis(40)));
+        set_rate(0);
+        assert_eq!(press(repeatable), None);
+        assert_eq!(press(non_repeatable), None);
+    }
+
+    #[test]
     fn modifiers_are_released_when_the_keyboard_leaves() {
         const CONTROL: u32 = 1 << 2;
 
@@ -4237,10 +4320,13 @@ mod tests {
     }
 
     const TEST_KEYMAP: &str = "xkb_keymap {
-    xkb_keycodes \"gpui\" { <AC01> = 38; };
+    xkb_keycodes \"gpui\" { <AC01> = 38; <AB05> = 56; };
     xkb_types \"gpui\" { };
     xkb_compat \"gpui\" { };
-    xkb_symbols \"gpui\" { key <AC01> { [ a ] }; };
+    xkb_symbols \"gpui\" {
+        key <AC01> { [ a ], repeat = yes };
+        key <AB05> { [ b ], repeat = no };
+    };
 };";
 
     fn keymap_file(contents: &[u8]) -> OwnedFd {
