@@ -291,6 +291,7 @@ pub(crate) struct X11ClientState {
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
+    primary_item: Option<ClipboardItem>,
     xdnd_state: Option<Xdnd>,
 }
 
@@ -654,6 +655,7 @@ impl X11Connection {
 
                 clipboard,
                 clipboard_item: None,
+                primary_item: None,
                 xdnd_state: None,
             })
         })));
@@ -2114,7 +2116,7 @@ impl X11Client {
     }
 
     pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        let state = self.0.borrow_mut();
+        let mut state = self.0.borrow_mut();
         state
             .clipboard
             .set(
@@ -2124,6 +2126,7 @@ impl X11Client {
             )
             .context("X11 Failed to write to clipboard (primary)")
             .log_with_level(log::Level::Debug);
+        state.primary_item.replace(item);
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
@@ -2145,6 +2148,10 @@ impl X11Client {
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
+        // As for the clipboard, our own item still has its metadata.
+        if state.clipboard.is_owner(clipboard::ClipboardKind::Primary) {
+            return state.primary_item.clone();
+        }
         state
             .clipboard
             .get_any(clipboard::ClipboardKind::Primary, preferences)
