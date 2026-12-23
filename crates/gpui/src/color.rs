@@ -709,9 +709,10 @@ impl From<Rgba> for Hsla {
         let s = if l == 0.0 || l == 1.0 {
             0.0
         } else if l < 0.5 {
-            delta / (2.0 * l)
+            delta / (max + min)
         } else {
-            delta / (2.0 - 2.0 * l)
+            // Avoid deriving the denominator from rounded lightness near white.
+            delta / ((1.0 - max) + (1.0 - min))
         };
 
         let h = if delta == 0.0 {
@@ -1289,6 +1290,31 @@ mod tests {
                 (actual - expected).abs() < 1e-6,
                 "{channel}: ожидалось {expected}, получено {actual}"
             );
+        }
+    }
+
+    #[test]
+    fn test_rgba_to_hsla_saturated_color_stays_in_range() {
+        // Fully saturated colors have either a zero or a unit RGB channel.
+        // Exercise all 8-bit levels at both ends, including colors near white
+        // where rounding lightness before deriving saturation loses precision.
+        for level in 1u8..=255 {
+            let v = f32::from(level) / 255.0;
+            for rgb in [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]] {
+                let [r, g, b] = rgb;
+                let color = Hsla::from(Rgba { r, g, b, a: 0.5 });
+                assert_eq!(color.s, 1.0, "RGB {rgb:?}");
+                assert_rgba_close(color.to_rgb(), [r, g, b, 0.5]);
+            }
+        }
+        for level in 0u8..255 {
+            let v = f32::from(level) / 255.0;
+            for rgb in [[1.0, v, v], [v, 1.0, v], [v, v, 1.0]] {
+                let [r, g, b] = rgb;
+                let color = Hsla::from(Rgba { r, g, b, a: 0.5 });
+                assert_eq!(color.s, 1.0, "RGB {rgb:?}");
+                assert_rgba_close(color.to_rgb(), [r, g, b, 0.5]);
+            }
         }
     }
 
