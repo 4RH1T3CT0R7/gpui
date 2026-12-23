@@ -245,7 +245,8 @@ impl TestAppContext {
     /// Schedules all windows to be redrawn on the next effect cycle.
     pub fn refresh(&mut self) -> Result<()> {
         let mut app = self.app.borrow_mut();
-        app.refresh_windows();
+        // A direct call would leave the refresh effect queued until some later update.
+        app.update(|cx| cx.refresh_windows());
         Ok(())
     }
 
@@ -1356,6 +1357,35 @@ mod tests {
             assert!(!window.capslock().on);
             assert_eq!(window.modifiers(), Modifiers::shift());
         });
+    }
+
+    #[gpui::test]
+    fn refresh_redraws_windows(cx: &mut TestAppContext) {
+        struct RenderCounter(std::rc::Rc<std::cell::Cell<usize>>);
+
+        impl crate::Render for RenderCounter {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl crate::IntoElement {
+                self.0.set(self.0.get() + 1);
+                crate::Empty
+            }
+        }
+
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.add_window({
+            let renders = renders.clone();
+            move |_, _| RenderCounter(renders)
+        });
+        cx.run_until_parked();
+        let renders_before = renders.get();
+
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(renders.get(), renders_before + 1);
     }
 
     #[gpui::test]
