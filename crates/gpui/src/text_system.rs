@@ -868,7 +868,7 @@ impl WindowTextSystem {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
                 cache.last_fonts = [None, None];
-                cache.font_ids_by_font.clear();
+                cache.font_ids_by_font = FxHashMap::default();
                 cache.font_generation = generation;
             }
             if let Some((last_font, font_id)) = &cache.last_fonts[slot]
@@ -1844,6 +1844,34 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn font_ids_by_font_releases_capacity_on_generation_change() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let text_system = Arc::new(TextSystem::new(platform));
+        let window_text_system = WindowTextSystem::new(text_system.clone());
+
+        for index in 0..512 {
+            window_text_system.resolve_font(&font(&format!("Font {index}")));
+        }
+        let peak_capacity = window_text_system
+            .font_cache
+            .borrow()
+            .font_ids_by_font
+            .capacity();
+        assert!(peak_capacity >= 512);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        window_text_system.resolve_font(&font("After Reset"));
+        let cache = window_text_system.font_cache.borrow();
+        assert_eq!(cache.font_ids_by_font.len(), 1);
+        assert!(
+            cache.font_ids_by_font.capacity() < peak_capacity / 4,
+            "expected capacity < {}, got {}",
+            peak_capacity / 4,
+            cache.font_ids_by_font.capacity()
+        );
     }
 }
 
