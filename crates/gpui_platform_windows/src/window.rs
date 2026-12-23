@@ -1204,8 +1204,6 @@ impl PlatformWindow for WindowsWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.inner.clone();
-        let size = size.to_device_pixels(self.scale_factor());
-        let (left, top, right, bottom) = self.state.border_offset.sides();
 
         self.inner
             .resources
@@ -1214,6 +1212,8 @@ impl PlatformWindow for WindowsWindow {
                 if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
                     return;
                 }
+                let size = size.to_device_pixels(this.state.scale_factor.get());
+                let (left, top, right, bottom) = this.state.border_offset.sides();
                 // SAFETY: The window is still alive and this task runs on its UI thread.
                 unsafe {
                     SetWindowPos(
@@ -4600,6 +4600,48 @@ pub(crate) mod tests {
                 requested.to_device_pixels(scale)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_resize_uses_the_new_dpi_and_frame_borders() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
+
+        let requested = size(px(520.), px(360.));
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (viewport, scale) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let dpi = inner.state.display.get().dpi() as usize;
+                let native_scale = dpi as f32 / super::USER_DEFAULT_SCREEN_DPI as f32;
+                let rect = inner.state.window_rect_for_frame(inner.state.frame.get());
+                let change_dpi = |dpi: usize| {
+                    inner.handle_msg(
+                        hwnd,
+                        WM_DPICHANGED,
+                        super::WPARAM(dpi | (dpi << 16)),
+                        super::LPARAM(std::ptr::from_ref(&rect) as isize),
+                    )
+                };
+                // Queue the resize at a different scale, then return to the native
+                // DPI before Windows sizes the client area on the foreground queue.
+                assert_eq!(change_dpi(dpi * 2), Some(0));
+                assert_eq!(inner.state.scale_factor.get(), native_scale * 2.);
+                cx.update(|window, _| window.resize(requested)).unwrap();
+                assert_eq!(change_dpi(dpi), Some(0));
+                assert_eq!(inner.state.scale_factor.get(), native_scale);
+                cx.foreground_executor().spawn(async {}).await;
+                cx.update(|window, _| (window.viewport_size(), window.scale_factor()))
+                    .unwrap()
+            },
+        )?;
+        assert_eq!(
+            viewport.to_device_pixels(scale),
+            requested.to_device_pixels(scale)
+        );
         Ok(())
     }
 
