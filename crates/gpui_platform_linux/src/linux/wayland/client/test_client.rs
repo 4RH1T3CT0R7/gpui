@@ -8,7 +8,7 @@ use std::{
 };
 
 use calloop::EventLoop;
-use gpui::GraphicalEnvironment;
+use gpui::{GraphicalEnvironment, WindowKind};
 use wayland_client::{Connection, Dispatch, Proxy};
 
 use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
@@ -93,10 +93,21 @@ impl TestClient {
 
     /// Opens a window that is never drawn. It must be dropped before the client.
     pub(in crate::linux::wayland) fn open_window(&self) -> WaylandWindow {
+        self.open_window_of_kind(WindowKind::Normal, None)
+    }
+
+    /// Like `open_window`, for example for a popup, which needs a parent.
+    pub(super) fn open_window_of_kind(
+        &self,
+        kind: WindowKind,
+        parent: Option<&WaylandWindow>,
+    ) -> WaylandWindow {
+        let parent = parent.map(|parent| parent.0.clone());
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
-        let window = WaylandWindow::without_renderer(id, state.globals.clone(), pointer);
+        let window =
+            WaylandWindow::without_renderer(id, state.globals.clone(), pointer, kind, parent);
         let surface_id = window.0.surface().id();
         state.windows.insert(surface_id, window.0.clone());
         window
