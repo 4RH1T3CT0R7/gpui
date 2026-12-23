@@ -7583,6 +7583,21 @@ impl Window {
             .snapped_border(layout_id, self.scale_factor())
     }
 
+    /// Границы содержимого и стороны, где вычисленный отступ отрицателен.
+    pub(crate) fn element_content_layout(&mut self) -> (Bounds<Pixels>, Edges<bool>) {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("границы содержимого доступны во время prepaint");
+        let scale_factor = self.scale_factor();
+        let (mut bounds, negative_padding) = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .content_layout(layout_id, scale_factor);
+        bounds.origin += self.pixel_snap_point(self.element_offset());
+        (bounds, negative_padding)
+    }
+
     pub(crate) fn element_scrollbar_gutter(&self) -> Size<Pixels> {
         let layout_id = self
             .prepaint_layout_id

@@ -5,7 +5,7 @@
 use refineable::Refineable as _;
 
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, GlobalElementId,
+    AnyElement, App, AvailableSpace, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
     Visibility, Window, relative,
 };
@@ -92,8 +92,52 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
-        let insets = window.element_border() + window.element_padding();
-        let content_bounds = bounds.extend(insets.map(|inset| -*inset));
+        let (mut content_bounds, negative_padding) = window.element_content_layout();
+        if style
+            .border_color
+            .is_some_and(|color| !color.is_transparent())
+            && style.border_widths.any(|width| !width.is_zero())
+        {
+            // Отдельное округление рамки может сдвинуть её внутренний край.
+            let border = window.element_border();
+            let inside = bounds.extend(border.map(|width| -*width));
+            let correction = |overlap: Pixels, border: Pixels, negative_padding: bool| {
+                if border > Pixels::ZERO && !negative_padding {
+                    -overlap.max(Pixels::ZERO)
+                } else {
+                    Pixels::ZERO
+                }
+            };
+            let corrections = Edges {
+                top: correction(
+                    inside.top() - content_bounds.top(),
+                    border.top,
+                    negative_padding.top,
+                ),
+                right: correction(
+                    content_bounds.right() - inside.right(),
+                    border.right,
+                    negative_padding.right,
+                ),
+                bottom: correction(
+                    content_bounds.bottom() - inside.bottom(),
+                    border.bottom,
+                    negative_padding.bottom,
+                ),
+                left: correction(
+                    inside.left() - content_bounds.left(),
+                    border.left,
+                    negative_padding.left,
+                ),
+            };
+            if corrections.any(|correction| *correction < Pixels::ZERO) {
+                content_bounds = window.pixel_snap_bounds(
+                    content_bounds
+                        .extend(corrections)
+                        .map_size(|length| length.max(Pixels::ZERO)),
+                );
+            }
+        }
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
@@ -152,7 +196,7 @@ mod tests {
     use super::ContainerQuery;
     use crate::{
         Bounds, ScaledPixels, TestAppContext, black, canvas, container_query, div, point,
-        prelude::*, px, red, size,
+        prelude::*, px, red, relative, rems, size,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -233,6 +277,167 @@ mod tests {
             Some(Bounds::new(point(px(6.), px(12.)), size(px(38.), px(36.))))
         );
         assert_eq!(queried_size.get(), Some(size(px(38.), px(36.))));
+    }
+
+    #[gpui::test]
+    fn query_content_bounds_match_div_across_the_pixel_origin(cx: &mut TestAppContext) {
+        fn place<E: Styled>(element: E) -> E {
+            element
+                .flex()
+                .size(px(50.))
+                .relative()
+                .left(relative(-3. / 256.))
+                .border(rems(0.125))
+                .p(relative(1. / 128.))
+        }
+
+        let cx = cx.add_empty_window();
+        for (scale_factor, content_width) in [(1., 44.), (1.25, 56.)] {
+            cx.update(|window, _| {
+                window.set_rem_size(px(16.));
+                window.set_scale_factor(scale_factor);
+            });
+            let origin = point(px(0.), px(0.));
+            let viewport = size(px(128. / scale_factor), px(128. / scale_factor));
+            cx.draw(origin, viewport, |_, _| {
+                div().flex().size_full().child(
+                    place(div()).child(div().size_full().debug_selector(|| "div content".into())),
+                )
+            });
+
+            let expected = cx
+                .debug_bounds("div content")
+                .expect("expected div content");
+            assert_eq!(
+                expected,
+                Bounds::new(point(1., 3.), size(content_width, content_width))
+                    .map(|value| px(value / scale_factor)),
+                "scale factor {scale_factor}",
+            );
+
+            let queried_size = Rc::new(Cell::new(None));
+            cx.draw(origin, viewport, |_, _| {
+                let queried_size = queried_size.clone();
+                div()
+                    .flex()
+                    .size_full()
+                    .child(place(container_query(move |size, _, _| {
+                        queried_size.set(Some(size));
+                        div().size_full().debug_selector(|| "query content".into())
+                    })))
+            });
+            assert_eq!(
+                queried_size.get(),
+                Some(expected.size),
+                "scale factor {scale_factor}"
+            );
+            assert_eq!(
+                cx.debug_bounds("query content"),
+                Some(expected),
+                "scale factor {scale_factor}",
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn query_contents_stay_inside_the_painted_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            window.set_rem_size(px(16.));
+            window.set_scale_factor(1.);
+        });
+        for (padding, expected_x, expected_width) in [
+            (px(0.).into(), 11., 45.),
+            (px(-0.25).into(), 11., 45.),
+            (rems(-1. / 64.).into(), 11., 45.),
+            (relative(-1. / 512.), 10., 46.),
+        ] {
+            for clip_contents in [false, true] {
+                let queried_size = Rc::new(Cell::new(None));
+                cx.draw(point(px(10.), px(0.)), size(px(128.), px(128.)), |_, _| {
+                    let queried_size = queried_size.clone();
+                    div().flex().size_full().child(
+                        container_query(move |size, _, _| {
+                            queried_size.set(Some(size));
+                            div().w(px(1.)).h_full().bg(black())
+                        })
+                        .size(px(50.))
+                        .relative()
+                        .left(relative(-3. / 256.))
+                        .border_2()
+                        .pl(padding)
+                        .border_color(red())
+                        .when(clip_contents, Styled::overflow_hidden),
+                    )
+                });
+
+                cx.update(|window, _| {
+                    let quads = &window.rendered_frame.scene.quads;
+                    let marker = quads.iter().find(|quad| quad.background == black().into());
+                    let left_border = quads
+                        .iter()
+                        .find(|quad| {
+                            let strip = quad.content_mask.bounds;
+                            quad.background == red().into()
+                                && strip.origin.x == ScaledPixels(9.)
+                                && strip.size.width == ScaledPixels(2.)
+                        })
+                        .expect("expected the left border");
+                    let expected_x = ScaledPixels(expected_x);
+                    let visible =
+                        !clip_contents || expected_x >= left_border.content_mask.bounds.right();
+                    assert_eq!(
+                        marker.map(|quad| quad.bounds.origin.x),
+                        visible.then_some(expected_x),
+                        "padding {padding:?}, overflow hidden: {clip_contents}",
+                    );
+                    if let Some(marker) = marker.filter(|_| clip_contents) {
+                        assert!(marker.content_mask.bounds.contains(&marker.bounds.origin));
+                    }
+                });
+                assert_eq!(queried_size.get(), Some(size(px(expected_width), px(46.))));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn query_preserves_intentional_negative_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.));
+        for (offset, border_on_padding_side) in [(10., false), (-10., true)] {
+            let queried_size = Rc::new(Cell::new(None));
+            cx.draw(
+                point(px(offset), px(offset - 10.)),
+                size(px(128.), px(128.)),
+                |_, _| {
+                    let queried_size = queried_size.clone();
+                    container_query(move |size, _, _| {
+                        queried_size.set(Some(size));
+                        div().size_full().debug_selector(|| "query content".into())
+                    })
+                    .size(px(50.))
+                    .pl(px(-3.))
+                    .pb(px(-4.))
+                    .border_t(px(2.))
+                    .when(border_on_padding_side, |query| {
+                        query.border_l(px(2.)).border_b(px(2.))
+                    })
+                    .border_color(red())
+                },
+            );
+
+            let (left_border, bottom_border) = if border_on_padding_side {
+                (2., 2.)
+            } else {
+                (0., 0.)
+            };
+            let expected = Bounds::new(
+                point(px(offset + left_border - 3.), px(offset - 8.)),
+                size(px(53. - left_border), px(52. - bottom_border)),
+            );
+            assert_eq!(cx.debug_bounds("query content"), Some(expected));
+            assert_eq!(queried_size.get(), Some(expected.size));
+        }
     }
 
     #[gpui::test]
