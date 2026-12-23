@@ -37,6 +37,26 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+// Unlike WM_MOUSEMOVE, non-client moves and both leave messages carry no button
+// flags. Read the thread's button state in the same order as WM_MOUSEMOVE.
+fn current_mouse_button() -> Option<MouseButton> {
+    [
+        (VK_LBUTTON, MouseButton::Left),
+        (VK_RBUTTON, MouseButton::Right),
+        (VK_MBUTTON, MouseButton::Middle),
+        (
+            VK_XBUTTON1,
+            MouseButton::Navigate(NavigationDirection::Back),
+        ),
+        (
+            VK_XBUTTON2,
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(key, button)| is_virtual_key_pressed(key).then_some(button))
+}
+
 fn wheel_modifiers(wparam: WPARAM) -> Modifiers {
     let keys = MODIFIERKEYS_FLAGS(u32::from(wparam.loword()));
     Modifiers {
@@ -102,7 +122,9 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+                self.handle_mouse_leave_msg(handle, current_mouse_button())
+            }
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -387,7 +409,11 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_mouse_leave_msg(
+        &self,
+        handle: HWND,
+        pressed_button: Option<MouseButton>,
+    ) -> Option<isize> {
         self.state.mouse_tracking.set(None);
         // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
         // GPUI handles input in both, so it shouldn't count as leaving the window.
@@ -413,7 +439,7 @@ impl WindowsWindowInner {
         if let Some(mut func) = self.state.callbacks.input.take() {
             func(PlatformInput::MouseExited(MouseExitEvent {
                 position: self.state.mouse_position.get(),
-                pressed_button: None,
+                pressed_button,
                 modifiers: current_modifiers(),
             }));
             self.state.callbacks.input.set(Some(func));
@@ -1335,26 +1361,9 @@ impl WindowsWindowInner {
         self.state.mouse_position.set(position);
 
         let mut func = self.state.callbacks.input.take()?;
-        // WM_NCMOUSEMOVE carries a hit-test code instead of the button flags
-        // in WM_MOUSEMOVE. Use the button state at the time of the message.
-        let pressed_button = [
-            (VK_LBUTTON, MouseButton::Left),
-            (VK_RBUTTON, MouseButton::Right),
-            (VK_MBUTTON, MouseButton::Middle),
-            (
-                VK_XBUTTON1,
-                MouseButton::Navigate(NavigationDirection::Back),
-            ),
-            (
-                VK_XBUTTON2,
-                MouseButton::Navigate(NavigationDirection::Forward),
-            ),
-        ]
-        .into_iter()
-        .find_map(|(key, button)| is_virtual_key_pressed(key).then_some(button));
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position,
-            pressed_button,
+            pressed_button: current_mouse_button(),
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
@@ -1408,7 +1417,7 @@ impl WindowsWindowInner {
             };
             // An off-window release can still click a captured hitbox (gpui#615).
             window.dispatch_mouse_up(MouseButton::Left, point(px(-1.), px(-1.)));
-            window.handle_mouse_leave_msg(handle);
+            window.handle_mouse_leave_msg(handle, None);
         });
         self.state.pending_caption_cancel.set(Some(cancel));
         None

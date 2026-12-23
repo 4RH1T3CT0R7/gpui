@@ -340,7 +340,7 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
     }
 
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
-    let dragging = inspect_window_on(
+    let (dragging, exits) = inspect_window_on(
         platform.clone(),
         WindowBounds::Windowed,
         None,
@@ -353,7 +353,12 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
             // Deliver the press to GPUI without entering the native window move loop.
             let inner = platform.window_for_test(hwnd).unwrap();
             let mut dispatch = inner.state.callbacks.input.take().unwrap();
+            let exits = Rc::new(RefCell::new(Vec::new()));
+            let observed = exits.clone();
             inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                if let PlatformInput::MouseExited(exit) = &event {
+                    observed.borrow_mut().push(exit.pressed_button);
+                }
                 let mut result = dispatch(event);
                 result.propagate = false;
                 result
@@ -378,12 +383,17 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
                 SetKeyboardState(&held).unwrap();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, caption, Some(down));
                 SendMessageW(hwnd, WM_NCMOUSEMOVE, caption, Some(moved));
+                inner.handle_msg(hwnd, WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
                 SetKeyboardState(&saved).unwrap();
             }
-            cx.update(|_, cx| cx.has_active_drag()).unwrap()
+            (
+                cx.update(|_, cx| cx.has_active_drag()).unwrap(),
+                exits.take(),
+            )
         },
     )?;
     assert!(dragging);
+    assert_eq!(exits, [Some(MouseButton::Left)]);
     Ok(())
 }
 
