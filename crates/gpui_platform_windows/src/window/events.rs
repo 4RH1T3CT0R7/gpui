@@ -20,7 +20,7 @@ use crate::display::{WindowsDisplay, get_monitor_info};
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
 use crate::keyboard::{
-    current_capslock, current_modifiers, is_virtual_key_pressed, parse_normal_key,
+    current_capslock, current_modifiers, finish_dead_key, is_virtual_key_pressed, parse_normal_key,
 };
 #[cfg(feature = "d3d11")]
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
@@ -471,6 +471,13 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // The accent is typed before the key arrives, so Backspace deletes it and Enter sends it.
+        if let Some(accent) = finish_dead_key(VIRTUAL_KEY(wparam.loword()), lparam) {
+            self.with_input_handler(|input_handler| {
+                input_handler.replace_text_in_range(None, &accent);
+            });
+        }
+
         let Some(input) = handle_key_event(
             wparam,
             lparam,

@@ -246,6 +246,44 @@ pub(crate) fn parse_normal_key(
     ))
 }
 
+/// Ends the pending dead key if this key types its accent and a control character, and returns
+/// the accent.
+///
+/// `TranslateMessage` would end it, but it doesn't run for a key press that the app handles.
+/// Backspace, Enter and Escape type both. The arrows and Ctrl+A leave a dead key pending in
+/// Windows too. Alt+F types the accent and a printable character, so if the app handles it, the
+/// dead key stays pending.
+pub(crate) fn finish_dead_key(vkey: VIRTUAL_KEY, lparam: LPARAM) -> Option<String> {
+    let mut keyboard_state = [0u8; 256];
+    // SAFETY: Windows writes the state of all 256 virtual keys to the array.
+    unsafe { GetKeyboardState(&mut keyboard_state) }.ok()?;
+
+    let translate = |flags| {
+        let mut buffer = [0u16; 8];
+        // SAFETY: The state has 256 entries and the buffer is writable for its whole length.
+        let len = unsafe {
+            ToUnicode(
+                vkey.0 as u32,
+                lparam.hiword() as u32,
+                Some(&keyboard_state),
+                &mut buffer,
+                flags,
+            )
+        };
+        String::from_utf16(&buffer[..usize::try_from(len).ok()?]).ok()
+    };
+
+    // Flag 0x4 keeps the dead key pending. Only a key that ends one types an accent and a
+    // control character together.
+    let text = translate(0x4)?;
+    let accent = text.strip_suffix(char::is_control)?;
+    if accent.is_empty() {
+        return None;
+    }
+    translate(0);
+    Some(accent.to_string())
+}
+
 fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
     let mut keyboard_state = [0u8; 256];
     unsafe {
@@ -536,30 +574,66 @@ const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         WindowsKeyboardMapper, get_us_layout_key, get_vkey_from_key_with_us_layout,
         parse_normal_key,
     };
     use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use windows::{
         Win32::{
             Foundation::LPARAM,
             UI::Input::KeyboardAndMouse::{
-                ActivateKeyboardLayout, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC,
-                MapVirtualKeyW, VIRTUAL_KEY, VK_3, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
-                VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD, VK_S,
+                ActivateKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL,
+                LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, UnloadKeyboardLayout,
+                VIRTUAL_KEY, VK_3, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_6, VK_OEM_7,
+                VK_OEM_COMMA, VK_OEM_PERIOD, VK_S,
             },
         },
         core::{PCWSTR, w},
     };
 
-    /// Makes a layout active for the calling thread.
-    fn activate_layout(id: PCWSTR) {
-        // SAFETY: `id` is a static, null-terminated layout identifier.
-        unsafe {
-            let layout = LoadKeyboardLayoutW(id, KLF_NOTELLSHELL).unwrap();
-            ActivateKeyboardLayout(layout, KLF_NOTELLSHELL).unwrap();
+    /// Makes a keyboard layout active for the calling thread until it is dropped.
+    pub(crate) struct ActiveLayout {
+        previous: HKL,
+        /// Windows keeps a loaded layout in the user's list after the process ends, so a layout
+        /// that wasn't in the list has to be unloaded.
+        loaded: Option<HKL>,
+        /// All threads share the list. Without the lock, one test could unload the layout that
+        /// another is about to activate.
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl ActiveLayout {
+        pub(crate) fn new(id: PCWSTR) -> Self {
+            static LAYOUTS: Mutex<()> = Mutex::new(());
+            let lock = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: `id` is a static, null-terminated layout identifier. Windows fills at most
+            // the length of the list.
+            unsafe {
+                let mut known = vec![HKL::default(); GetKeyboardLayoutList(None) as usize];
+                GetKeyboardLayoutList(Some(&mut known));
+                let layout = LoadKeyboardLayoutW(id, KLF_NOTELLSHELL).unwrap();
+                Self {
+                    previous: ActivateKeyboardLayout(layout, KLF_NOTELLSHELL).unwrap(),
+                    loaded: (!known.contains(&layout)).then_some(layout),
+                    _lock: lock,
+                }
+            }
+        }
+    }
+
+    impl Drop for ActiveLayout {
+        fn drop(&mut self) {
+            // SAFETY: Both handles came from Windows, and this thread stops using the layout
+            // before it is unloaded.
+            unsafe {
+                ActivateKeyboardLayout(self.previous, KLF_NOTELLSHELL).unwrap();
+                if let Some(layout) = self.loaded {
+                    UnloadKeyboardLayout(layout).unwrap();
+                }
+            }
         }
     }
 
@@ -573,7 +647,7 @@ mod tests {
 
     #[test]
     fn test_shortcuts_on_russian_layout() {
-        activate_layout(w!("00000419"));
+        let _layout = ActiveLayout::new(w!("00000419"));
 
         for (vkey, key, shifted_key) in [
             (VK_S, "s", "s"),
@@ -599,7 +673,7 @@ mod tests {
 
     #[test]
     fn test_bindings_on_russian_layout() {
-        activate_layout(w!("00000419"));
+        let _layout = ActiveLayout::new(w!("00000419"));
         let mapper = WindowsKeyboardMapper::new();
 
         for (binding, vkey, use_key_equivalents) in [
@@ -622,7 +696,7 @@ mod tests {
 
     #[test]
     fn shifted_punctuation_bindings_on_russian_layout() {
-        activate_layout(w!("00000419"));
+        let _layout = ActiveLayout::new(w!("00000419"));
         let mapper = WindowsKeyboardMapper::new();
 
         for (binding, vkey) in [
@@ -646,7 +720,7 @@ mod tests {
     #[test]
     fn shift_with_a_key_that_has_no_shifted_character() {
         // On the French layout, shift does nothing on the `²` key.
-        activate_layout(w!("0000040c"));
+        let _layout = ActiveLayout::new(w!("0000040c"));
         let mapper = WindowsKeyboardMapper::new();
         // SAFETY: Mapping a virtual key only reads the active keyboard layout.
         let scan_code = unsafe { MapVirtualKeyW(VK_OEM_7.0 as u32, MAPVK_VK_TO_VSC) };
@@ -668,7 +742,7 @@ mod tests {
     #[test]
     fn shift_with_a_key_that_types_the_same_character() {
         // On the Canadian French layout, the period key types `.` with and without shift.
-        activate_layout(w!("00001009"));
+        let _layout = ActiveLayout::new(w!("00001009"));
         let mapper = WindowsKeyboardMapper::new();
         let plain = press(VK_OEM_PERIOD, Modifiers::control());
         let shifted = press(VK_OEM_PERIOD, Modifiers::control_shift());
@@ -691,7 +765,7 @@ mod tests {
     #[test]
     fn a_character_typed_without_shift_is_preferred_to_another_key_with_shift() {
         // On the Icelandic layout, `'` has its own key and is also shift and the `´` key.
-        activate_layout(w!("0000040f"));
+        let _layout = ActiveLayout::new(w!("0000040f"));
         let mapped = WindowsKeyboardMapper::new()
             .map_key_equivalent(Keystroke::parse("ctrl-'").unwrap(), false);
         assert_eq!(mapped.key(), "'");
@@ -718,7 +792,7 @@ mod tests {
 
     #[test]
     fn test_keyboard_mapper() {
-        activate_layout(w!("00000409"));
+        let _layout = ActiveLayout::new(w!("00000409"));
         let mapper = WindowsKeyboardMapper::new();
 
         // Normal case
