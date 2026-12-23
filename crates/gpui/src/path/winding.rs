@@ -129,6 +129,16 @@ impl PathTiles {
             keep
         });
         curves.truncate(kept);
+        shrink_excess(&mut self.tiles);
+        shrink_excess(&mut self.curves);
+    }
+}
+
+fn shrink_excess<T>(vec: &mut Vec<T>) {
+    if vec.is_empty() {
+        *vec = Vec::new();
+    } else if vec.capacity() > vec.len().saturating_add(vec.len() / 2) {
+        vec.shrink_to_fit();
     }
 }
 
@@ -528,6 +538,8 @@ impl Binner {
         if grid.rows % 2 == 1 {
             std::mem::swap(&mut retention.above, &mut retention.runs);
         }
+        shrink_excess(&mut tiles);
+        shrink_excess(&mut curves);
         (tiles, curves, peak_row_runs)
     }
 
@@ -1212,5 +1224,55 @@ mod tests {
             "expected runs capacity < {}, got {shrunk_runs}",
             peak_runs / 4
         );
+    }
+
+    #[test]
+    fn merged_path_tiles_release_excess_capacity() {
+        let rect = square(100.0, 40.0, 900.0, 600.0);
+        let tiles = rect.bin(1.25);
+        assert_eq!(tiles.tiles.len(), 9);
+        assert_eq!(tiles.tiles.capacity(), tiles.tiles.len());
+        assert_eq!(tiles.curves.capacity(), tiles.curves.len());
+    }
+
+    #[test]
+    fn retain_visible_releases_excess_capacity_when_clipped() {
+        let points: Vec<Point<Pixels>> = (0..4000)
+            .map(|i| point(px(i as f32 * 10.), px(if i % 2 == 0 { 0. } else { 100. })))
+            .collect();
+        let mut builder = PathBuilder::fill();
+        builder.add_polygon(&points, true);
+        let chart = builder.build().unwrap();
+
+        let mut partial = chart.bin(1.0);
+        partial.retain_visible(Bounds {
+            origin: point(ScaledPixels(1000.), ScaledPixels(0.)),
+            size: size(ScaledPixels(400.), ScaledPixels(100.)),
+        });
+        assert!(!partial.tiles.is_empty());
+        assert!(!partial.curves.is_empty());
+        assert_eq!(partial.tiles.capacity(), partial.tiles.len());
+        assert_eq!(partial.curves.capacity(), partial.curves.len());
+
+        let mut offscreen = chart.bin(1.0);
+        offscreen.retain_visible(Bounds {
+            origin: point(ScaledPixels(99_000.), ScaledPixels(99_000.)),
+            size: size(ScaledPixels(100.), ScaledPixels(100.)),
+        });
+        assert!(offscreen.tiles.is_empty());
+        assert!(offscreen.curves.is_empty());
+        assert_eq!(offscreen.tiles.capacity(), 0);
+        assert_eq!(offscreen.curves.capacity(), 0);
+
+        let rect = square(100.0, 40.0, 900.0, 600.0);
+        let mut interior = rect.bin(1.25);
+        interior.retain_visible(Bounds {
+            origin: point(ScaledPixels(350.), ScaledPixels(250.)),
+            size: size(ScaledPixels(100.), ScaledPixels(100.)),
+        });
+        assert_eq!(interior.tiles.len(), 1);
+        assert!(interior.curves.is_empty());
+        assert_eq!(interior.tiles.capacity(), 1);
+        assert_eq!(interior.curves.capacity(), 0);
     }
 }
