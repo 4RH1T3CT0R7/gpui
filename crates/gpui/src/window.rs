@@ -1284,7 +1284,7 @@ impl WindowGlyphCache {
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = FxHashMap::default();
         self.added_tile_bytes = 0;
     }
 
@@ -1306,7 +1306,7 @@ impl WindowGlyphCache {
             Some(entry) => entry,
             None => {
                 if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
-                    self.entries.clear();
+                    self.entries = FxHashMap::default();
                 }
                 self.entries.entry(params.clone()).or_insert(CachedGlyph {
                     raster_bounds: text_system.raster_bounds(&params)?,
@@ -10769,6 +10769,80 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn glyph_cache_releases_capacity_on_clear_and_cap_reset() {
+        use crate::{
+            Bounds, DevicePixels, FontId, GlyphId, HeadlessAtlas, Point, RenderGlyphParams,
+            ScaledPixels, Size, TextSystem, WindowTextSystem, px, size,
+            text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::sync::Arc;
+
+        let base = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(0),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let fill = |cache: &mut super::WindowGlyphCache| {
+            let empty_glyph = super::CachedGlyph {
+                raster_bounds: Bounds::new(
+                    Point::default(),
+                    Size {
+                        width: DevicePixels(0),
+                        height: DevicePixels(0),
+                    },
+                ),
+                tile: None,
+            };
+            for glyph_index in 0..super::MAX_GLYPH_CACHE_ENTRIES as u32 {
+                cache.entries.insert(
+                    RenderGlyphParams {
+                        glyph_id: GlyphId(glyph_index),
+                        ..base
+                    },
+                    empty_glyph,
+                );
+            }
+        };
+
+        let mut cache = super::WindowGlyphCache::new();
+        fill(&mut cache);
+        let peak_capacity = cache.entries.capacity();
+        assert!(peak_capacity >= super::MAX_GLYPH_CACHE_ENTRIES);
+
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.entries.capacity(), 0);
+
+        fill(&mut cache);
+        let peak_capacity = cache.entries.capacity();
+        assert!(peak_capacity >= super::MAX_GLYPH_CACHE_ENTRIES);
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let atlas = HeadlessAtlas::default();
+        let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
+        let overflow_glyph = RenderGlyphParams {
+            glyph_id: GlyphId(super::MAX_GLYPH_CACHE_ENTRIES as u32),
+            ..base
+        };
+        let _ = cache
+            .resolve_glyph(overflow_glyph, Point::default(), mask, &text_system, &atlas)
+            .unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(
+            cache.entries.capacity() < peak_capacity / 4,
+            "expected capacity < {}, got {}",
+            peak_capacity / 4,
+            cache.entries.capacity()
+        );
     }
 
     struct EmptyView;
