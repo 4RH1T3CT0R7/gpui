@@ -45,6 +45,7 @@ impl RenderImage {
                 image: BgraImage {
                     size: size(width.into(), height.into()),
                     pixels,
+                    premultiplied: false,
                 },
                 delay,
             }

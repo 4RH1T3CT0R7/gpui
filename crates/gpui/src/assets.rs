@@ -121,11 +121,13 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
-/// Tightly packed, straight-alpha BGRA8 pixels in top-to-bottom row order.
+/// Tightly packed BGRA8 pixels in top-to-bottom row order. The alpha is straight, except in an image made with
+/// [`Self::keep_premultiplied`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BgraImage {
     size: Size<DevicePixels>,
     pixels: Vec<u8>,
+    premultiplied: bool,
 }
 
 impl BgraImage {
@@ -147,6 +149,21 @@ impl BgraImage {
     /// Returns the backing BGRA8 buffer without copying.
     pub fn into_bytes(self) -> Vec<u8> {
         self.pixels
+    }
+
+    /// Whether the colors are already multiplied by their alpha.
+    pub fn is_premultiplied(&self) -> bool {
+        self.premultiplied
+    }
+
+    /// Takes ownership of premultiplied BGRA8 pixels and leaves them premultiplied, which is how windows draw them.
+    /// Painting such an image converts nothing, so it suits frames that are shown once, such as those of an animation.
+    pub fn keep_premultiplied(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        let image = Self::from_bgra(width, height, pixels)?;
+        Ok(Self {
+            premultiplied: true,
+            ..image
+        })
     }
 
     /// Converts the premultiplied BGRA8 output of a transparent render target in place.
@@ -196,6 +213,7 @@ impl BgraImage {
                 DevicePixels(height.try_into()?),
             ),
             pixels,
+            premultiplied: false,
         })
     }
 }
@@ -347,6 +365,16 @@ impl RenderImage {
                     .get_or_init(|| document.rasterize_scaled(*raster_scale))
                     .as_bytes()
             }),
+        }
+    }
+
+    /// Whether [`Self::as_bytes`] returns colors that are already multiplied by their alpha.
+    pub fn is_premultiplied(&self, frame_index: usize) -> bool {
+        match &self.data {
+            ImageData::Frames(frames) => frames
+                .get(frame_index)
+                .is_some_and(|frame| frame.image.premultiplied),
+            ImageData::Svg { .. } => false,
         }
     }
 

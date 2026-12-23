@@ -424,12 +424,13 @@ impl WindowImageAtlasCache {
     }
 }
 
-/// Shrinks straight-alpha BGRA `pixels` so that neither side is longer than `max_dimension`.
+/// Shrinks BGRA `pixels` so that neither side is longer than `max_dimension`.
 ///
-/// Each output pixel is the average of the source pixels it covers, weighted by their alpha.
+/// Each output pixel is the average of the source pixels it covers. Straight-alpha pixels are weighted by their alpha.
 fn shrink_to_fit(
     size: Size<DevicePixels>,
     pixels: &[u8],
+    premultiplied: bool,
     max_dimension: DevicePixels,
 ) -> (Size<DevicePixels>, Cow<'_, [u8]>) {
     let longest = size.width.max(size.height);
@@ -465,13 +466,18 @@ fn shrink_to_fit(
                 for [blue, green, red, alpha] in &row[columns.clone()] {
                     let alpha = u64::from(*alpha);
                     alpha_sum += alpha;
+                    let alpha = if premultiplied { 1 } else { alpha };
                     for (sum, channel) in color_sum.iter_mut().zip([blue, green, red]) {
                         *sum += u64::from(*channel) * alpha;
                     }
                 }
             }
             let count = (rows.len() * columns.len()) as u64;
-            let weight = alpha_sum.max(1);
+            let weight = if premultiplied {
+                count
+            } else {
+                alpha_sum.max(1)
+            };
             output.extend(color_sum.map(|sum| ((sum + weight / 2) / weight) as u8));
             output.push(((alpha_sum + count / 2) / count) as u8);
         }
@@ -530,8 +536,15 @@ impl Window {
                             .as_bytes(frame_index)
                             .expect("It's the caller's job to pass a valid frame index");
                         let size = image.size(frame_index);
-                        let (size, bytes) = shrink_to_fit(size, bytes, max_dimension);
-                        Ok(Some((size, premultiply(bytes))))
+                        let premultiplied = image.is_premultiplied(frame_index);
+                        let (size, bytes) =
+                            shrink_to_fit(size, bytes, premultiplied, max_dimension);
+                        let bytes = if premultiplied {
+                            bytes
+                        } else {
+                            premultiply(bytes)
+                        };
+                        Ok(Some((size, bytes)))
                     })?;
                 let Some(tile) = tile else {
                     return Ok(None);
@@ -1702,6 +1715,7 @@ mod tests {
         let (_, result) = super::shrink_to_fit(
             size(DevicePixels(4), DevicePixels(1)),
             pixels.as_flattened(),
+            false,
             DevicePixels(3),
         );
         assert_eq!(result.as_ref(), [visible, [0; 4], visible].as_flattened());
@@ -1748,6 +1762,39 @@ mod tests {
                 [0, 0, 128, 128, 0, 255, 0, 255]
             );
         });
+    }
+
+    #[gpui::test]
+    fn premultiplied_images_upload_their_own_pixels(cx: &mut TestAppContext) {
+        let pixels = [100, 50, 25, 128, 0, 0, 0, 0];
+        for (limit, expected) in [
+            (2, pixels.as_slice()),
+            // Averaging needs no weights, because clear pixels hold no color.
+            (1, &[50, 25, 13, 64]),
+        ] {
+            let image = crate::BgraImage::keep_premultiplied(2, 1, pixels.to_vec()).unwrap();
+            assert!(image.is_premultiplied());
+            let image = Arc::new(RenderImage::from_frames([crate::ImageFrame {
+                image,
+                delay: std::time::Duration::ZERO,
+            }]));
+            let atlas = Rc::new(ImageUploadAtlas {
+                limit: Some(DevicePixels(limit)),
+                ..Default::default()
+            });
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                window.replace_root(cx, |_, _| AtlasTestView {
+                    image: Some(image),
+                    frame_index: Rc::new(Cell::new(0)),
+                    cached_child: None,
+                });
+                window.draw(cx).clear(cx);
+                assert_eq!(*atlas.last_pixels.borrow(), expected);
+                assert_eq!(atlas.last_borrowed.get(), limit == 2);
+            });
+        }
     }
 
     #[gpui::test]
