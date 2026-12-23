@@ -584,6 +584,11 @@ impl Window {
         self.glyph_cache
             .entries
             .retain(|_, glyph| glyph.tile.is_some_and(is_painted));
+        if self.glyph_cache.entries.capacity()
+            > 1024.max(self.glyph_cache.entries.len().saturating_mul(4))
+        {
+            self.glyph_cache.entries.shrink_to_fit();
+        }
         self.glyph_cache.added_tile_bytes = 0;
         // Allow for as much as is in use, so that a large frame doesn't evict every time.
         self.glyph_cache.max_added_tile_bytes = painted_bytes.max(MIN_SPRITE_EVICTION_BYTES);
@@ -1215,6 +1220,78 @@ mod tests {
             for sprite in &window.rendered_frame.scene.monochrome_sprites {
                 assert!(live_tiles.contains(&sprite.tile));
             }
+        });
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn evicting_unused_sprites_shrinks_oversized_glyph_cache(cx: &mut TestAppContext) {
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let (view, cx) = test_cx.add_window_view(|_, _| SizedSprites {
+            extent: Rc::new(Cell::new(16.)),
+            child: None,
+        });
+        view.update(cx, |_, cx| cx.notify());
+
+        let fill_stale = |window: &mut Window| {
+            let stale = super::super::CachedGlyph {
+                raster_bounds: Bounds::default(),
+                tile: None,
+            };
+            for index in 0..4_096u32 {
+                window.glyph_cache.entries.insert(
+                    RenderGlyphParams {
+                        font_id: FontId(1),
+                        glyph_id: GlyphId(100 + index),
+                        font_size: px(16.),
+                        subpixel_variant: Point::default(),
+                        scale_factor: 1.0,
+                        is_emoji: false,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    },
+                    stale,
+                );
+            }
+            window.glyph_cache.entries.capacity()
+        };
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+
+            let peak_capacity = fill_stale(window);
+            assert!(peak_capacity >= 4_096);
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+            assert!(
+                window.glyph_cache.entries.capacity() < peak_capacity / 4,
+                "expected capacity < {}, got {}",
+                peak_capacity / 4,
+                window.glyph_cache.entries.capacity()
+            );
+
+            window.replace_root(cx, |_, _| Empty);
+            window.draw(cx).clear(cx);
+            let peak_capacity = fill_stale(window);
+            assert!(peak_capacity >= 4_096);
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+            assert!(window.glyph_cache.entries.is_empty());
+            assert_eq!(window.glyph_cache.entries.capacity(), 0);
         });
         test_cx.quit();
     }
