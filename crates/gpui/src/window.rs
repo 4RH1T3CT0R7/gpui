@@ -999,6 +999,7 @@ pub(crate) struct Frame {
     window_active: bool,
     pub(crate) element_states: SlotMap<ElementStateId, ElementStateSlot>,
     element_state_ids: FxHashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>>,
+    element_state_ids_retention: BufferRetention,
     pub(crate) records: FrameRecords,
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -1162,6 +1163,7 @@ impl Frame {
             window_active: false,
             element_states: SlotMap::with_key(),
             element_state_ids: FxHashMap::default(),
+            element_state_ids_retention: BufferRetention::default(),
             records: FrameRecords::default(),
             dispatch_tree,
             scene: Scene::default(),
@@ -4452,6 +4454,17 @@ impl Window {
                     }
                 }
             }
+        }
+        if let Some(target) = self
+            .rendered_frame
+            .element_state_ids_retention
+            .shrink_target(
+                self.rendered_frame.element_state_ids.len(),
+                self.rendered_frame.element_state_ids.capacity(),
+                size_of::<(GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>)>(),
+            )
+        {
+            self.rendered_frame.element_state_ids.shrink_to(target);
         }
     }
 
@@ -16928,6 +16941,112 @@ mod tests {
             assert!(window.rendered_frame.window_control_hitboxes.capacity() < peak_controls / 4);
             assert!(window.dirty_views.capacity() < peak_dirty / 4);
         });
+    }
+
+    #[gpui::test]
+    fn element_state_ids_shrinks_after_sustained_low_usage(cx: &mut TestAppContext) {
+        use crate::{ElementId, GlobalElementId};
+        use smallvec::SmallVec;
+        use std::any::TypeId;
+
+        struct StatefulList {
+            count: Rc<Cell<usize>>,
+            kept_draws: Rc<Cell<usize>>,
+        }
+
+        impl Render for StatefulList {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let count = self.count.get();
+                let kept_draws = self.kept_draws.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.with_global_id(ElementId::from("kept"), |global_id, window| {
+                            let next =
+                                window.with_element_state::<usize, _>(global_id, |state, _| {
+                                    let next = state.unwrap_or(0) + 1;
+                                    (next, next)
+                                });
+                            kept_draws.set(next);
+                        });
+                        for index in 0..count {
+                            window.with_global_id(ElementId::from(index), |global_id, window| {
+                                window.with_element_state::<usize, _>(global_id, |state, _| {
+                                    ((), state.unwrap_or(index))
+                                });
+                            });
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let count = Rc::new(Cell::new(512));
+        let kept_draws = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| StatefulList {
+            count: count.clone(),
+            kept_draws: kept_draws.clone(),
+        });
+        view.update(cx, |_, cx| cx.notify());
+
+        let entry_size = size_of::<(
+            GlobalElementId,
+            SmallVec<[(TypeId, super::ElementStateId); 1]>,
+        )>();
+        let peak_capacity = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.element_state_ids.len() >= 512);
+            let peak_capacity = window.rendered_frame.element_state_ids.capacity();
+            assert!(
+                peak_capacity * entry_size > 16 * 1024,
+                "expected element_state_ids bytes > 16 KiB, got {}",
+                peak_capacity * entry_size
+            );
+            peak_capacity
+        });
+
+        count.set(0);
+        cx.update(|window, cx| {
+            // Drain the 512 removed entries on the first low-usage frame; tombstones may lower
+            // hashbrown's reported `capacity()` even though the underlying bucket table is intact.
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.element_state_ids.len(), 1);
+            let retained_capacity = window.rendered_frame.element_state_ids.capacity();
+            assert!(
+                retained_capacity * entry_size > 16 * 1024,
+                "expected retained bytes > 16 KiB, got {}",
+                retained_capacity * entry_size
+            );
+            assert!(retained_capacity <= peak_capacity);
+
+            for _ in 0..62 {
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(window.rendered_frame.element_state_ids.len(), 1);
+            assert_eq!(
+                window.rendered_frame.element_state_ids.capacity(),
+                retained_capacity
+            );
+
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.element_state_ids.len(), 1);
+            assert!(
+                window.rendered_frame.element_state_ids.capacity() < retained_capacity / 4,
+                "expected capacity < {}, got {}",
+                retained_capacity / 4,
+                window.rendered_frame.element_state_ids.capacity()
+            );
+
+            let draws_before_next = kept_draws.get();
+            window.draw(cx).clear(cx);
+            assert_eq!(kept_draws.get(), draws_before_next + 1);
+        });
+        assert!(kept_draws.get() >= 66);
     }
 }
 
