@@ -41,7 +41,7 @@ use std::{
     ops::{Deref, DerefMut, Range},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -57,6 +57,11 @@ pub struct FontFamilyId(pub usize);
 
 /// Number of subpixel glyph variants along the X axis.
 pub const SUBPIXEL_VARIANTS_X: u8 = 4;
+
+/// The dilation of a glyph drawn while [`App::set_font_smoothing`](crate::App::set_font_smoothing)
+/// is off. Even level 0 is slightly thicker than the outline, because CoreGraphics smooths black
+/// text too.
+pub const UNSMOOTHED_GLYPH: u8 = u8::MAX;
 
 /// Number of subpixel glyph variants along the Y axis.
 pub const SUBPIXEL_VARIANTS_Y: u8 = 1;
@@ -319,6 +324,7 @@ pub struct TextSystem {
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+    font_smoothing: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -436,7 +442,12 @@ impl TextSystem {
                 generation: missing_glyph_generation,
                 receiver,
             })),
+            font_smoothing: AtomicBool::new(true),
         }
+    }
+
+    pub(crate) fn set_font_smoothing(&self, enabled: bool) -> bool {
+        self.font_smoothing.swap(enabled, Ordering::Relaxed) != enabled
     }
 
     /// Get sorted, unique font family names available to the platform text system.
@@ -738,6 +749,9 @@ impl TextSystem {
 
     /// Returns the dilation level to use for a glyph painted in the given color.
     pub(crate) fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+        if !self.font_smoothing.load(Ordering::Relaxed) {
+            return UNSMOOTHED_GLYPH;
+        }
         self.platform_text_system.glyph_dilation_for_color(color)
     }
 

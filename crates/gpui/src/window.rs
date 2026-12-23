@@ -2017,6 +2017,7 @@ pub struct Window {
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
     can_use_subpixel_rendering: bool,
+    corner_curve: CornerCurve,
     /// The application's text rendering mode at the start of the last frame.
     drawn_text_rendering_mode: TextRenderingMode,
     rem_size: Pixels,
@@ -3282,6 +3283,7 @@ impl Window {
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             can_use_subpixel_rendering,
+            corner_curve: CornerCurve::default(),
             drawn_text_rendering_mode: cx.text_rendering_mode.get(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -5970,6 +5972,19 @@ impl Window {
         id
     }
 
+    /// Paints the rounded corners of the quads, shadows and images in `f` with `curve`.
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_corner_curve<R>(
+        &mut self,
+        curve: CornerCurve,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = mem::replace(&mut self.corner_curve, curve);
+        let result = f(self);
+        self.corner_curve = previous;
+        result
+    }
+
     /// Invoke the given function with the given content mask after intersecting it
     /// with the current mask. This method should only be called during element drawing.
     // This function is called in a highly recursive manner in editor
@@ -6047,7 +6062,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Multiplies the opacity of what `f` paints by `opacity`, or leaves it alone when that is `None`.
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -6592,7 +6608,7 @@ impl Window {
                 shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
                     .scale(scale_factor),
                 inset: false.into(),
-                corner_curve: CornerCurve::Circular,
+                corner_curve: self.corner_curve,
                 pad: 0,
             });
         }
@@ -6634,7 +6650,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                corner_curve: CornerCurve::Circular,
+                corner_curve: self.corner_curve,
                 pad: 0,
             });
         }
@@ -6728,7 +6744,7 @@ impl Window {
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
-            corner_curve: CornerCurve::Circular,
+            corner_curve: self.corner_curve,
         };
         self.insert_quad(quad);
     }
@@ -7127,7 +7143,7 @@ impl Window {
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
-                corner_curve: CornerCurve::Circular,
+                corner_curve: self.corner_curve,
                 pad: 0,
                 grayscale: false.into(),
                 bounds,
@@ -7371,7 +7387,7 @@ impl Window {
 
         let sprite = PolychromeSprite {
             order: 0,
-            corner_curve: CornerCurve::Circular,
+            corner_curve: self.corner_curve,
             pad: 0,
             grayscale: grayscale.into(),
             bounds: sprite_bounds,
@@ -12034,6 +12050,24 @@ mod tests {
             );
         });
         cx.quit();
+    }
+
+    #[gpui::test]
+    fn corner_curve_applies_inside_its_scope(cx: &mut TestAppContext) {
+        use crate::CornerCurve;
+
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(1.), px(1.)), size(px(20.), px(20.)));
+            window.with_corner_curve(CornerCurve::Continuous, |window| {
+                window.paint_quad(crate::fill(bounds, crate::black()));
+            });
+            window.paint_quad(crate::fill(bounds, crate::black()));
+            let quads = &window.flatten_painted_scene().quads;
+            assert_eq!(
+                quads.iter().map(|q| q.corner_curve).collect::<Vec<_>>(),
+                [CornerCurve::Continuous, CornerCurve::Circular]
+            );
+        });
     }
 
     #[test]

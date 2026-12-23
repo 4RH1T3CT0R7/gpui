@@ -2305,6 +2305,15 @@ impl App {
         self.text_rendering_mode.get()
     }
 
+    /// Sets whether macOS thickens glyphs the way its font smoothing does. Core Animation layers
+    /// draw text without it on Retina displays, so a window that has to match them turns it off.
+    /// It is on by default, and the user's `AppleFontSmoothing` setting can still disable it.
+    pub fn set_font_smoothing(&mut self, enabled: bool) {
+        if self.text_system.set_font_smoothing(enabled) {
+            self.refresh_windows();
+        }
+    }
+
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
     /// when the platform cannot determine it.
     pub fn power_mode(&self) -> PowerMode {
