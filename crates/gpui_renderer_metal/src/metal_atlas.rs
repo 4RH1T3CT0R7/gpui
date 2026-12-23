@@ -325,10 +325,11 @@ impl MetalAtlasTextures {
                 .flatten()
                 .filter(|texture| !texture.dedicated && texture.is_image);
             let full = DEFAULT_ATLAS_SIZE.height.0;
-            let height = match pages.next() {
-                None => DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE,
-                Some(page) if pages.next().is_none() && page.allocator.size().height < full => {
-                    full - page.allocator.size().height
+            let first = DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE;
+            let height = match pages.next().map(|page| page.allocator.size().height) {
+                None => first,
+                Some(used) if (used == first || used == full - first) && pages.next().is_none() => {
+                    full - used
                 }
                 _ => full,
             };
@@ -336,8 +337,14 @@ impl MetalAtlasTextures {
                 height: DevicePixels(height),
                 ..DEFAULT_ATLAS_SIZE
             }
-        } else if !is_image
-            && min_size.width.0 > ITEM_SPLIT_THRESHOLD
+        } else if is_image {
+            texture_list
+                .textures
+                .iter()
+                .flatten()
+                .find_map(|texture| texture.page_for_grid(min_size))
+                .unwrap_or(DEFAULT_ATLAS_SIZE)
+        } else if min_size.width.0 > ITEM_SPLIT_THRESHOLD
             && DEFAULT_ATLAS_SIZE.width.0 / min_size.width.0 % 2 == 0
             && texture_list
                 .textures
@@ -414,6 +421,7 @@ impl MetalAtlasTextures {
             is_image,
             byte_size,
             allocator: AtlasAllocator::new(size_to_etagere(size)),
+            image_grid: None,
             metal_texture,
             live_atlas_keys: 0,
             allocated_tiles: 0,
@@ -439,17 +447,38 @@ struct MetalAtlasTexture {
     is_image: bool,
     byte_size: usize,
     allocator: AtlasAllocator,
+    image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     live_atlas_keys: u32,
     allocated_tiles: u32,
 }
 
 impl MetalAtlasTexture {
+    fn page_for_grid(&self, size: Size<DevicePixels>) -> Option<Size<DevicePixels>> {
+        let (tile, cell) = self.image_grid?;
+        if tile != size || tile.width.0 <= ITEM_SPLIT_THRESHOLD {
+            return None;
+        }
+        let whole = |side: DevicePixels, step: i32| DevicePixels(side.0 / step * step);
+        Some(Size {
+            width: whole(DEFAULT_ATLAS_SIZE.width, cell.width),
+            height: whole(DEFAULT_ATLAS_SIZE.height, cell.height),
+        })
+    }
+
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
         if !self.dedicated && self.allocated_tiles >= MAX_PACKED_TILES_PER_TEXTURE {
             return None;
         }
         let allocation = self.allocator.allocate(size_to_etagere(size))?;
+        if self.is_image && !self.dedicated {
+            if self.allocated_tiles == 0 {
+                // The first allocation includes etagere's shelf padding without any end-of-row slack.
+                self.image_grid = Some((size, allocation.rectangle.size()));
+            } else if self.image_grid.is_some_and(|(tile, _)| tile != size) {
+                self.image_grid = None;
+            }
+        }
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
@@ -575,6 +604,62 @@ mod tests {
     use gpui::{PlatformAtlas, point, size};
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
     use std::borrow::Cow;
+
+    #[test]
+    fn repeated_thumbnails_keep_four_images_per_page_after_the_first_page_leaves() {
+        let atlas = create_atlas();
+        let tile = size(DevicePixels(356), DevicePixels(356));
+        let insert = |i| insert_tile(&atlas, make_image_key(i, 0), tile).texture_id;
+        let first = insert(0);
+        for i in 1..4 {
+            assert_eq!(insert(i), first);
+        }
+        let second = insert(4);
+        assert_ne!(second, first);
+        let texture = atlas.metal_texture(second).unwrap();
+        assert_eq!((texture.width(), texture.height()), (712, 768));
+        for i in 5..8 {
+            assert_eq!(insert(i), second);
+        }
+        for i in 0..4 {
+            atlas.remove(&make_image_key(i, 0));
+        }
+        let third = insert(8);
+        assert_ne!(third, second);
+        let replacement = atlas.metal_texture(third).unwrap();
+        assert_eq!((replacement.width(), replacement.height()), (712, 768));
+        for i in 9..12 {
+            assert_eq!(insert(i), third);
+        }
+    }
+
+    #[test]
+    fn an_avatar_after_a_full_thumbnail_grid_has_room_for_a_whole_row() {
+        let atlas = create_atlas();
+        let thumbnail = size(DevicePixels(356), DevicePixels(112));
+        for i in 0..36 {
+            insert_tile(&atlas, make_image_key(i, 0), thumbnail);
+        }
+        for i in 0..18 {
+            atlas.remove(&make_image_key(i, 0));
+        }
+        let avatar = size(DevicePixels(64), DevicePixels(64));
+        let tile = insert_tile(&atlas, make_image_key(36, 0), avatar);
+        assert_eq!(tile.bounds.size, avatar);
+        let texture = atlas.metal_texture(tile.texture_id).unwrap();
+        assert!(texture.height() >= 64);
+    }
+
+    #[test]
+    fn a_mixed_image_page_does_not_set_the_next_page_size() {
+        let atlas = create_atlas();
+        for (i, width) in [356, 355, 356, 356, 356].into_iter().enumerate() {
+            let tile = size(DevicePixels(width), DevicePixels(356));
+            let id = insert_tile(&atlas, make_image_key(i, 0), tile).texture_id;
+            let texture = atlas.metal_texture(id).unwrap();
+            assert_eq!((texture.width(), texture.height()), (1024, 1024));
+        }
+    }
 
     #[test]
     fn small_image_pages_keep_all_avatar_rows_across_page_reuse() {
