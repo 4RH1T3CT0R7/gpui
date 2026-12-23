@@ -4387,6 +4387,30 @@ impl LineLayoutIndex {
         };
         was_replayed.then(|| moved(&range.start)..moved(&range.end))
     }
+
+    pub(crate) fn has_layouts(range: &Range<Self>) -> bool {
+        range.start.font_generation == range.end.font_generation
+            && (range.start.lines_index < range.end.lines_index
+                || range.start.wrapped_lines_index < range.end.wrapped_lines_index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        font_generation: usize,
+        lines_index: usize,
+        wrapped_lines_index: usize,
+    ) -> Self {
+        Self {
+            font_generation,
+            lines_index,
+            wrapped_lines_index,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines_index(&self) -> usize {
+        self.lines_index
+    }
 }
 
 impl LineLayoutCache {

@@ -1,18 +1,18 @@
 //! Per-subtree frame storage for persistent frames and cached view reuse.
 //!
 //! Each cached view, each deferred draw, and the window root owns a [`FrameRecord`]
-//! stored in a [`SlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
+//! stored in a [`CompactSlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
 //! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
-//! on [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
-//! `cursor_styles`, `tab_stops`, `painted_images`, `window_control_hitboxes`,
-//! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
-//! pay zero bytes and absent lanes skip in O(1).
+//! on [`FrameRecord`]; rare lanes (`line_layouts`, `tooltip_requests`, `deferred_draws`,
+//! `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
+//! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
+//! [`FxHashMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
 #[cfg(any(test, feature = "inspector", debug_assertions))]
 use super::Hitbox;
 use super::{
-    AnyMouseListener, CursorStyleRequest, HitboxId, ImageTileKey, PlatformInputHandler,
-    RecordedHitbox, TooltipRequest,
+    AnyMouseListener, CompactSlotMap, CursorStyleRequest, HitboxId, ImageTileKey,
+    PlatformInputHandler, RecordedHitbox, TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
@@ -25,10 +25,9 @@ use crate::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Bounds, Pixels};
-use gpui_util::collections::{FxBuildHasher, FxHashSet};
-use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
+use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 
-type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
+type SparseMap<V> = FxHashMap<FrameRecordId, V>;
 use smallvec::SmallVec;
 use std::{
     any::TypeId,
@@ -55,9 +54,11 @@ pub(super) struct DragOverHoverBindings {
     pub(super) hover_listeners: SmallVec<[HoverListener; 1]>,
 }
 
-new_key_type! {
-    /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
-    pub(crate) struct FrameRecordId;
+/// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub(crate) struct FrameRecordId {
+    pub(super) index: u32,
+    pub(super) generation: u32,
 }
 
 /// Generational identifier for a [`super::DeferredDraw`] stored on a [`super::Frame`].
@@ -187,6 +188,7 @@ fn shrink_sparse_map<V>(map: &mut SparseMap<V>, retention: &mut BufferRetention)
 
 #[derive(Default)]
 struct SparseMapRetention {
+    line_layouts: BufferRetention,
     tooltip_requests: BufferRetention,
     deferred_draws: BufferRetention,
     input_handlers: BufferRetention,
@@ -324,9 +326,6 @@ pub(crate) struct FrameRecord {
     pub(crate) layout_scopes: Vec<PathHash>,
     pub(crate) prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
-    /// The lines laid out by this record and its descendants, once for prepaint and once
-    /// for paint.
-    line_layouts: SmallVec<[RecordedLineLayouts; 2]>,
     last_used_frame: u64,
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
@@ -601,7 +600,7 @@ const RECORD_POOL_SWEEP_INTERVAL: u64 = 64;
 
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
-    records: SlotMap<FrameRecordId, FrameRecord>,
+    records: CompactSlotMap<FrameRecordId, FrameRecord>,
     root_pool: Option<FrameRecord>,
     record_pool: Vec<FrameRecord>,
     root: FrameRecordId,
@@ -628,6 +627,7 @@ pub(crate) struct FrameRecords {
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
     // Items that must interleave with children store `after_child` = parent's child count
     // at insertion time.
+    line_layouts: SparseMap<SmallVec<[RecordedLineLayouts; 1]>>,
     tooltip_requests: SparseMap<SmallVec<[(u32, TooltipRequest); 1]>>,
     deferred_draws: SparseMap<SmallVec<[(u32, DeferredDrawId); 1]>>,
     input_handlers: SparseMap<SmallVec<[(u32, CheckoutSlot<PlatformInputHandler>); 1]>>,
@@ -645,7 +645,7 @@ pub(crate) struct FrameRecords {
 
 impl Default for FrameRecords {
     fn default() -> Self {
-        let mut records = SlotMap::with_key();
+        let mut records = CompactSlotMap::new();
         let root = records.insert(FrameRecord::default());
         Self {
             records,
@@ -671,6 +671,7 @@ impl Default for FrameRecords {
             reused_in_tx_retention: BufferRetention::default(),
             touched_states_in_tx_retention: BufferRetention::default(),
             taken_input_handler: None,
+            line_layouts: SparseMap::with_hasher(FxBuildHasher),
             tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
             deferred_draws: SparseMap::with_hasher(FxBuildHasher),
             input_handlers: SparseMap::with_hasher(FxBuildHasher),
@@ -704,12 +705,12 @@ impl FrameRecords {
     }
 
     pub(crate) fn push_line_layouts(&mut self, id: FrameRecordId, range: Range<LineLayoutIndex>) {
-        let generation = self.frame_generation;
-        if let Some(record) = self.records.get_mut(id) {
-            record
-                .line_layouts
-                .push(RecordedLineLayouts { generation, range });
+        if !LineLayoutIndex::has_layouts(&range) || self.records.get(id).is_none() {
+            return;
         }
+        let generation = self.frame_generation;
+        Self::sparse_entry(&mut self.line_layouts, id)
+            .push(RecordedLineLayouts { generation, range });
     }
 
     /// Returns the lines of `id` that can be replayed from the previous frame.
@@ -717,14 +718,18 @@ impl FrameRecords {
         &self,
         id: FrameRecordId,
     ) -> SmallVec<[Range<LineLayoutIndex>; 2]> {
-        self.records.get(id).map_or_else(SmallVec::new, |record| {
-            record
-                .line_layouts
-                .iter()
-                .filter(|layouts| layouts.generation == self.frame_generation.wrapping_sub(1))
-                .map(|layouts| layouts.range.clone())
-                .collect()
-        })
+        if self.line_layouts.is_empty() || self.records.get(id).is_none() {
+            return SmallVec::new();
+        }
+        self.line_layouts
+            .get(&id)
+            .map_or_else(SmallVec::new, |entries| {
+                entries
+                    .iter()
+                    .filter(|layouts| layouts.generation == self.frame_generation.wrapping_sub(1))
+                    .map(|layouts| layouts.range.clone())
+                    .collect()
+            })
     }
 
     /// Updates the lines of `id` and its descendants after `from` was replayed as `to`, so
@@ -735,17 +740,19 @@ impl FrameRecords {
         from: &Range<LineLayoutIndex>,
         to: &Range<LineLayoutIndex>,
     ) {
-        let Some(record) = self.records.get_mut(id) else {
+        if self.line_layouts.is_empty() || self.records.get(id).is_none() {
             return;
-        };
-        for layouts in &mut record.line_layouts {
-            if layouts.generation == self.frame_generation.wrapping_sub(1)
-                && let Some(range) = LineLayoutIndex::moved_range(&layouts.range, from, to)
-            {
-                *layouts = RecordedLineLayouts {
-                    generation: self.frame_generation,
-                    range,
-                };
+        }
+        if let Some(entries) = self.line_layouts.get_mut(&id) {
+            for layouts in entries {
+                if layouts.generation == self.frame_generation.wrapping_sub(1)
+                    && let Some(range) = LineLayoutIndex::moved_range(&layouts.range, from, to)
+                {
+                    *layouts = RecordedLineLayouts {
+                        generation: self.frame_generation,
+                        range,
+                    };
+                }
             }
         }
         let mut child_ix = 0;
@@ -865,7 +872,7 @@ impl FrameRecords {
         if !record.has_outer_groups {
             return true;
         }
-        if let Some(bindings) = self.outer_groups.get(id) {
+        if let Some(bindings) = self.outer_groups.get(&id) {
             for binding in bindings {
                 if binding.ancestor_levels <= rel_depth {
                     continue;
@@ -921,7 +928,7 @@ impl FrameRecords {
         if !record.has_outer_groups {
             return;
         }
-        if let Some(bindings) = self.outer_groups.get(id) {
+        if let Some(bindings) = self.outer_groups.get(&id) {
             for binding in bindings {
                 if binding.ancestor_levels > rel_depth {
                     let provider_depth =
@@ -966,9 +973,9 @@ impl FrameRecords {
         None
     }
 
-    /// Starts a new frame while keeping the previous frame's records alive in the [`SlotMap`]
-    /// so clean cached views can be reused in O(1). Returns the previous root to sweep at
-    /// end-of-frame via [`Self::finish_frame`].
+    /// Starts a new frame while keeping the previous frame's records alive in the
+    /// [`CompactSlotMap`] so clean cached views can be reused in O(1). Returns the previous
+    /// root to sweep at end-of-frame via [`Self::finish_frame`].
     pub(crate) fn begin_frame(&mut self) -> FrameRecordId {
         let prev_root = self.root;
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
@@ -1066,10 +1073,15 @@ impl FrameRecords {
                 touched_used,
             );
         }
+        self.records.compact_after_frame();
         self.shrink_sparse_maps();
     }
 
     fn shrink_sparse_maps(&mut self) {
+        shrink_sparse_map(
+            &mut self.line_layouts,
+            &mut self.sparse_retention.line_layouts,
+        );
         shrink_sparse_map(
             &mut self.tooltip_requests,
             &mut self.sparse_retention.tooltip_requests,
@@ -1116,29 +1128,29 @@ impl FrameRecords {
 
     fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
         if !self.input_handlers.is_empty() {
-            self.input_handlers.remove(id);
+            self.input_handlers.remove(&id);
         }
         if !self.cursor_styles.is_empty() {
-            self.cursor_styles.remove(id);
+            self.cursor_styles.remove(&id);
         }
         if !self.tab_stops.is_empty() {
-            self.tab_stops.remove(id);
+            self.tab_stops.remove(&id);
         }
         if !self.painted_images.is_empty() {
-            self.painted_images.remove(id);
+            self.painted_images.remove(&id);
         }
         if !self.window_control_hitboxes.is_empty() {
-            self.window_control_hitboxes.remove(id);
+            self.window_control_hitboxes.remove(&id);
         }
         if !self.outer_groups.is_empty() {
-            self.outer_groups.remove(id);
+            self.outer_groups.remove(&id);
         }
         if !self.drag_over_hover.is_empty() {
-            self.drag_over_hover.remove(id);
+            self.drag_over_hover.remove(&id);
         }
         #[cfg(any(test, feature = "test-support"))]
         if !self.debug_bounds.is_empty() {
-            self.debug_bounds.remove(id);
+            self.debug_bounds.remove(&id);
         }
     }
 
@@ -1174,7 +1186,6 @@ impl FrameRecords {
         record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
-        record.line_layouts.clear();
         record.painted = false;
         record.has_outer_groups = false;
         if is_root {
@@ -1201,18 +1212,21 @@ impl FrameRecords {
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
         freed.layout_scopes.append(&mut record.layout_scopes);
+        if !self.line_layouts.is_empty() {
+            self.line_layouts.remove(&id);
+        }
         if !self.deferred_draws.is_empty()
-            && let Some(mut draws) = self.deferred_draws.remove(id)
+            && let Some(mut draws) = self.deferred_draws.remove(&id)
         {
             freed
                 .deferred_draws
                 .extend(draws.drain(..).map(|(_, dd)| dd));
         }
         if !self.tooltip_requests.is_empty() {
-            self.tooltip_requests.remove(id);
+            self.tooltip_requests.remove(&id);
         }
         if !self.native_view_hitboxes.is_empty() {
-            self.native_view_hitboxes.remove(id);
+            self.native_view_hitboxes.remove(&id);
         }
         self.clear_paint_sparse_lanes(id);
 
@@ -1340,9 +1354,7 @@ impl FrameRecords {
 
     #[inline]
     fn sparse_entry<T: Default>(map: &mut SparseMap<T>, id: FrameRecordId) -> &mut T {
-        map.entry(id)
-            .expect("current record must exist")
-            .or_default()
+        map.entry(id).or_default()
     }
 
     pub(crate) fn push_tooltip_request(&mut self, request: TooltipRequest) {
@@ -1505,11 +1517,11 @@ impl FrameRecords {
             dispatch_nodes: record.dispatch_nodes.len(),
             element_states: record.element_states.len(),
             prepaint_children: record.prepaint_children.len(),
-            tooltip_requests: self.tooltip_requests.get(record_id).map_or(0, |v| v.len()),
-            deferred_draws: self.deferred_draws.get(record_id).map_or(0, |v| v.len()),
+            tooltip_requests: self.tooltip_requests.get(&record_id).map_or(0, |v| v.len()),
+            deferred_draws: self.deferred_draws.get(&record_id).map_or(0, |v| v.len()),
             native_view_hitboxes: self
                 .native_view_hitboxes
-                .get(record_id)
+                .get(&record_id)
                 .map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
@@ -1563,24 +1575,24 @@ impl FrameRecords {
                 .prepaint_children
                 .truncate(checkpoint.prepaint_children);
         }
-        if let Some(tooltips) = self.tooltip_requests.get_mut(record_id) {
+        if let Some(tooltips) = self.tooltip_requests.get_mut(&record_id) {
             tooltips.truncate(checkpoint.tooltip_requests);
             if tooltips.is_empty() {
-                self.tooltip_requests.remove(record_id);
+                self.tooltip_requests.remove(&record_id);
             }
         }
-        if let Some(draws) = self.deferred_draws.get_mut(record_id) {
+        if let Some(draws) = self.deferred_draws.get_mut(&record_id) {
             freed
                 .deferred_draws
                 .extend(draws.drain(checkpoint.deferred_draws..).map(|(_, dd)| dd));
             if draws.is_empty() {
-                self.deferred_draws.remove(record_id);
+                self.deferred_draws.remove(&record_id);
             }
         }
-        if let Some(natives) = self.native_view_hitboxes.get_mut(record_id) {
+        if let Some(natives) = self.native_view_hitboxes.get_mut(&record_id) {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
-                self.native_view_hitboxes.remove(record_id);
+                self.native_view_hitboxes.remove(&record_id);
             }
         }
 
@@ -1674,7 +1686,7 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        let entries = map.get(id).map(SmallVec::as_slice).unwrap_or(&[]);
+        let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
         let mut entry_ix = 0;
         for (child_ix, child) in children(record).iter().enumerate() {
             while let Some((after, item)) = entries.get(entry_ix)
@@ -1700,7 +1712,7 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        if let Some(entries) = map.get(id) {
+        if let Some(entries) = map.get(&id) {
             visit(entries);
         }
         for child in &record.paint_children {
@@ -1719,7 +1731,7 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return ControlFlow::Continue(());
         };
-        let entries = map.get(id).map(SmallVec::as_slice).unwrap_or(&[]);
+        let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
         let mut entry_end = entries.len();
         for (child_ix, child) in children(record).iter().enumerate().rev() {
             while entry_end > 0 && (entries[entry_end - 1].0 as usize) > child_ix {
@@ -1825,7 +1837,7 @@ impl FrameRecords {
         let (record_id, ix) = found?;
         self.taken_input_handler = Some((record_id, ix));
         self.input_handlers
-            .get_mut(record_id)?
+            .get_mut(&record_id)?
             .get_mut(ix)?
             .1
             .checkout()
@@ -1839,7 +1851,7 @@ impl FrameRecords {
         };
         if let Some((_, slot)) = self
             .input_handlers
-            .get_mut(record_id)
+            .get_mut(&record_id)
             .and_then(|entries| entries.get_mut(ix))
         {
             slot.restore(handler);
@@ -2749,14 +2761,14 @@ mod tests {
         assert_eq!(records.window_control_hitboxes.capacity(), peak_wc_cap);
         assert_eq!(records.drag_over_hover.capacity(), peak_drag_cap);
         assert_eq!(records.debug_bounds.capacity(), peak_dbg_cap);
-        assert!(records.window_control_hitboxes.contains_key(kept));
+        assert!(records.window_control_hitboxes.contains_key(&kept));
         assert!(records.debug_bounds.is_empty());
 
         // Frame 64 crosses the hysteresis window and rebuilds both sparse maps smaller.
         step_kept(&mut records, &mut freed);
         assert!(records.drag_over_hover.capacity() < peak_drag_cap / 4);
         assert_eq!(records.drag_over_hover.len(), 1);
-        assert!(records.drag_over_hover.contains_key(kept));
+        assert!(records.drag_over_hover.contains_key(&kept));
         assert!(
             records.window_control_hitboxes.capacity() < peak_wc_cap / 4,
             "expected window_control_hitboxes capacity < {}, got {}",
@@ -2767,7 +2779,7 @@ mod tests {
         assert_eq!(
             records
                 .window_control_hitboxes
-                .get(kept)
+                .get(&kept)
                 .map(|items| items.len()),
             Some(1)
         );
@@ -2895,5 +2907,154 @@ mod tests {
         }
         record.shrink_pooled_child(usage);
         assert_eq!(record.paint_operations.monochrome_sprites.capacity(), 0);
+    }
+
+    #[test]
+    fn frame_record_stays_compact_and_skips_empty_line_layouts() {
+        assert!(
+            size_of::<FrameRecord>() <= 304,
+            "FrameRecord grew to {} bytes",
+            size_of::<FrameRecord>()
+        );
+
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        let prev = records.begin_frame();
+        let child = records.begin_prepaint();
+        records.end_record();
+        // Equal start/end and mismatched font generation must not allocate a sparse entry.
+        records.push_line_layouts(
+            child,
+            LineLayoutIndex::for_test(1, 2, 0)..LineLayoutIndex::for_test(1, 2, 0),
+        );
+        records.push_line_layouts(
+            child,
+            LineLayoutIndex::for_test(1, 0, 0)..LineLayoutIndex::for_test(2, 3, 0),
+        );
+        assert!(records.line_layouts.is_empty());
+
+        let recorded_range = LineLayoutIndex::for_test(1, 2, 0)..LineLayoutIndex::for_test(1, 5, 0);
+        records.push_line_layouts(child, recorded_range.clone());
+        assert_eq!(records.line_layouts.len(), 1);
+        records.finish_frame(prev, &mut freed);
+
+        // Next frame replays the previous range and moves it to the new generation.
+        let prev = records.begin_frame();
+        records.reuse_prepaint(child);
+        records.reuse_paint(child);
+        let previous = records.previous_line_layouts(child);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].start.lines_index(), 2);
+        assert_eq!(previous[0].end.lines_index(), 5);
+        let to = LineLayoutIndex::for_test(1, 10, 0)..LineLayoutIndex::for_test(1, 13, 0);
+        records.move_line_layouts(child, &recorded_range, &to);
+        records.finish_frame(prev, &mut freed);
+
+        // Following frame sees the moved range, then dropping the child removes its entry.
+        let prev = records.begin_frame();
+        let moved = records.previous_line_layouts(child);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].start.lines_index(), 10);
+        assert_eq!(moved[0].end.lines_index(), 13);
+        records.finish_frame(prev, &mut freed);
+        assert!(records.line_layouts.is_empty());
+    }
+
+    #[test]
+    fn frame_records_slot_storage_shrinks_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let count = 2_000usize;
+
+        let prev = records.begin_frame();
+        let mut dropped_ids = Vec::with_capacity(2);
+        for index in 0..count {
+            let child = records.begin_prepaint();
+            records.end_record();
+            if index == count - 1 || index == count - 2 {
+                dropped_ids.push(child);
+            }
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let peak_cap = records.records.capacity();
+        assert!(peak_cap >= count);
+
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.finish_frame(prev, &mut freed);
+        }
+        assert_eq!(records.records.capacity(), peak_cap);
+
+        freed.clear();
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        assert!(
+            records.records.capacity() < peak_cap / 4,
+            "expected records capacity < {}, got {}",
+            peak_cap / 4,
+            records.records.capacity()
+        );
+
+        // Allocating new records after tail truncation must not revive stale IDs.
+        let prev = records.begin_frame();
+        for _ in 0..16 {
+            let _ = records.begin_prepaint();
+            records.end_record();
+        }
+        records.finish_frame(prev, &mut freed);
+        for stale in dropped_ids {
+            assert!(records.get(stale).is_none());
+        }
+    }
+
+    #[test]
+    fn line_layouts_sparse_map_shrinks_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let count = 2_000usize;
+
+        let prev = records.begin_frame();
+        let mut kept = None;
+        for index in 0..count {
+            let child = records.begin_prepaint();
+            records.end_record();
+            records.push_line_layouts(
+                child,
+                LineLayoutIndex::for_test(1, index, 0)..LineLayoutIndex::for_test(1, index + 1, 0),
+            );
+            if index == 0 {
+                kept = Some(child);
+            }
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let kept = kept.expect("kept child");
+        let peak_cap = records.line_layouts.capacity();
+        assert!(peak_cap >= count);
+
+        let step_kept = |records: &mut FrameRecords, freed: &mut FreedRecords| {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.reuse_prepaint(kept);
+            records.reuse_paint(kept);
+            records.finish_frame(prev, freed);
+        };
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+            step_kept(&mut records, &mut freed);
+        }
+        assert_eq!(records.line_layouts.capacity(), peak_cap);
+
+        step_kept(&mut records, &mut freed);
+        assert!(
+            records.line_layouts.capacity() < peak_cap / 4,
+            "expected line_layouts capacity < {}, got {}",
+            peak_cap / 4,
+            records.line_layouts.capacity()
+        );
+        assert_eq!(records.line_layouts.len(), 1);
+        assert!(records.line_layouts.contains_key(&kept));
     }
 }

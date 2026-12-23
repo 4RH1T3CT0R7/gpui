@@ -1088,6 +1088,23 @@ impl CompactSlotKey for ElementStateId {
     }
 }
 
+impl CompactSlotKey for FrameRecordId {
+    #[inline]
+    fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    #[inline]
+    fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
 struct CompactSlot<V> {
     generation: u32,
     value: Option<V>,
@@ -1109,7 +1126,7 @@ pub(crate) struct CompactSlotMap<K, V> {
 }
 
 impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
             free_indices: BinaryHeap::new(),
@@ -1128,16 +1145,16 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
     }
 
     #[cfg(test)]
-    fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.slots.capacity()
     }
 
     #[cfg(test)]
-    fn free_indices_capacity(&self) -> usize {
+    pub(crate) fn free_indices_capacity(&self) -> usize {
         self.free_indices.capacity()
     }
 
-    fn insert(&mut self, value: V) -> K {
+    pub(crate) fn insert(&mut self, value: V) -> K {
         self.len += 1;
         if let Some(Reverse(index)) = self.free_indices.pop() {
             let slot = &mut self.slots[index as usize];
@@ -1155,7 +1172,7 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         }
     }
 
-    fn get(&self, key: K) -> Option<&V> {
+    pub(crate) fn get(&self, key: K) -> Option<&V> {
         let slot = self.slots.get(key.index() as usize)?;
         if slot.generation != key.generation() {
             return None;
@@ -1163,7 +1180,7 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         slot.value.as_ref()
     }
 
-    fn get_mut(&mut self, key: K) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, key: K) -> Option<&mut V> {
         let slot = self.slots.get_mut(key.index() as usize)?;
         if slot.generation != key.generation() {
             return None;
@@ -1171,7 +1188,7 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         slot.value.as_mut()
     }
 
-    fn remove(&mut self, key: K) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: K) -> Option<V> {
         let slot = self.slots.get_mut(key.index() as usize)?;
         if slot.generation != key.generation() {
             return None;
@@ -1184,12 +1201,20 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         Some(value)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.slots.iter().filter_map(|slot| slot.value.as_ref())
     }
 
-    fn compact_after_frame(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            slot.value
+                .as_ref()
+                .map(|value| (K::new(index as u32, slot.generation), value))
+        })
+    }
+
+    pub(crate) fn compact_after_frame(&mut self) {
         if let Some(target) = self.slots_retention.shrink_target(
             self.len,
             self.slots.capacity(),
