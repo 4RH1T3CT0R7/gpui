@@ -322,7 +322,11 @@ impl Scene {
         count_groups(&self.composite.groups, path, viewport)
     }
 
-    pub(super) fn recorded_primitive_is_visible(&self, primitive: &Primitive) -> bool {
+    pub(super) fn recorded_primitive_is_visible(
+        &self,
+        primitive: &Primitive,
+        bounds: Bounds<ScaledPixels>,
+    ) -> bool {
         if self.composite.current_group_is_hidden() {
             return false;
         }
@@ -335,17 +339,10 @@ impl Scene {
         if let Some(clip) = clip {
             mask = mask.intersect(&clip);
         }
-        !primitive
-            .transformation()
-            .transform_bounds(*primitive.bounds())
-            .intersect(&mask)
-            .is_empty()
+        !bounds.intersect(&mask).is_empty()
     }
 
     pub(super) fn apply_nested_clip(&self, primitive: &mut Primitive) -> bool {
-        if self.composite.current_group_is_hidden() {
-            return false;
-        }
         if let Some(clip) = self.composite.current_clip() {
             // An effect's content mask is what it may read, which a clip doesn't limit.
             if let Primitive::Custom(custom) = primitive
@@ -356,7 +353,7 @@ impl Scene {
             let mask = primitive.content_mask_mut();
             mask.bounds = mask.bounds.intersect(&clip);
         }
-        !primitive.clipped_bounds().is_empty()
+        true
     }
 
     pub(super) fn record_composite_content(&mut self, bounds: Bounds<ScaledPixels>) {
