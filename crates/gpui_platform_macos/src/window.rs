@@ -2062,14 +2062,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn get_title(&self) -> String {
-        unsafe {
-            let title: *mut AnyObject = msg_send![self.0.lock().native_window, title];
-            if title.is_null() {
-                "".to_string()
-            } else {
-                title.to_str().to_string()
-            }
-        }
+        window_title(self.0.lock().native_window())
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
@@ -2315,6 +2308,8 @@ impl PlatformWindow for MacWindow {
     }
 
     fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
+        // SAFETY: AppKit's tabbedWindows array holds NSWindow instances. Only
+        // windows of our own class have GPUI state.
         unsafe {
             let windows: *mut AnyObject = msg_send![self.0.lock().native_window, tabbedWindows];
             if windows.is_null() {
@@ -2324,12 +2319,13 @@ impl PlatformWindow for MacWindow {
             let count: NSUInteger = msg_send![windows, count];
             let mut result = Vec::new();
             for i in 0..count {
-                let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
+                let window: *mut NSWindow = msg_send![windows, objectAtIndex:i];
+                let Some(window) = window.as_ref() else {
+                    continue;
+                };
                 if msg_send![window, isKindOfClass: WINDOW_CLASS] {
-                    let handle = get_window_state(&*window).lock().handle;
-                    let title: *mut AnyObject = msg_send![window, title];
-                    let title = SharedString::from(title.to_str().to_string());
-
+                    let handle = get_window_state(window).lock().handle;
+                    let title = SharedString::from(window_title(window));
                     result.push(SystemWindowTab::new(title, handle));
                 }
             }
@@ -2812,6 +2808,12 @@ impl rwh::HasDisplayHandle for MacWindow {
     fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
         Ok(rwh::DisplayHandle::appkit())
     }
+}
+
+fn window_title(window: &NSWindow) -> String {
+    // SAFETY: NSWindow.title returns an NSString. Treat a missing title as empty.
+    let title: Option<Retained<NSString>> = unsafe { msg_send![window, title] };
+    title.map(|title| title.to_string()).unwrap_or_default()
 }
 
 fn get_scale_factor(native_window: *mut AnyObject) -> f32 {
