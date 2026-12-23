@@ -537,14 +537,20 @@ impl RandomizedElementTreeSnapshot {
         node_at_path(&self.children, self.paths_by_element_id.get(&element_id)?)
     }
 
-    /// Returns element IDs for keyed nodes, matching the `"randomized-element"` entries
-    /// whose element state is recorded during `request_layout`.
+    /// Returns element IDs for keyed nodes whose rendered `Div` allocates an
+    /// `InteractiveElementState` during `request_layout` or `prepaint`.
     #[cfg(test)]
     fn keyed_element_ids(&self) -> Vec<u64> {
+        let controls = self.render_options.paint == TreePaint::Controls;
         let mut ids = Vec::new();
         let mut stack = self.children.iter().collect::<Vec<_>>();
         while let Some(node) = stack.pop() {
-            if node.is_keyed() {
+            let control = controls && node.children.is_empty();
+            let needs_interactive_state = control
+                || (self.render_options.hover_styles && !controls)
+                || node.features.key_context
+                || node.features.click_handler;
+            if node.is_keyed() && needs_interactive_state {
                 ids.push(node.id);
             }
             stack.extend(node.children.iter());

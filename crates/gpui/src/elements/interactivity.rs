@@ -2199,6 +2199,42 @@ impl Interactivity {
             .get_or_insert_with(|| ElementBox::new_with(DragDropInteractivity::default))
     }
 
+    fn tracks_active(&self) -> bool {
+        !self.click_listeners.is_empty()
+            || !self.aux_click_listeners.is_empty()
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
+            || self
+                .drag_drop
+                .as_ref()
+                .is_some_and(|drag| drag.drag_listener.is_some())
+    }
+
+    fn needs_element_state(&self) -> bool {
+        (self.focusable && self.tracked_focus_handle.is_none())
+            || (self.tracked_scroll_handle.is_none()
+                && (self.base_style.overflow.x == Some(Overflow::Scroll)
+                    || self.base_style.overflow.y == Some(Overflow::Scroll)))
+            || self.hover_style.is_some()
+            || self.group_hover_style.is_some()
+            || self.hover_listener.is_some()
+            || self.tooltip_builder.is_some()
+            || self.tracks_active()
+    }
+
+    fn with_interactivity_state_mut<R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        window: &mut Window,
+        f: impl FnOnce(&mut Self, Option<&mut InteractiveElementState>, &mut Window) -> R,
+    ) -> R {
+        if self.needs_element_state() {
+            window.with_optional_state_mut(global_id, |state, window| f(self, state, window))
+        } else {
+            window.with_existing_state_mut(global_id, |state, window| f(self, state, window))
+        }
+    }
+
     /// Layout this element according to this interactivity state's configured styles
     pub fn request_layout(
         &mut self,
@@ -2285,76 +2321,71 @@ impl Interactivity {
             },
         );
 
-        window.with_optional_state_mut::<InteractiveElementState, _>(
-            global_id,
-            |mut element_state, window| {
-                if let Some(element_state) = element_state.as_ref() {
-                    let has_active_drag = cx.has_active_drag();
-                    // Отключённый элемент может пропустить отпускание между кадрами.
-                    if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
-                        pending_mouse_down.borrow_mut().take_if(|press| {
-                            has_active_drag
-                                || press.generation.is_none()
-                                || !press.is_current(window)
-                        });
-                    }
-                    if let Some(active_press) = element_state.active_press.as_ref()
-                        && active_press.get().is_some_and(|press| {
-                            has_active_drag
-                                || press.generation != window.mouse_press_generation
-                                || press.button_generation
-                                    != window.button_press_generation(press.button)
-                        })
-                    {
-                        active_press.set(None);
-                    }
+        self.with_interactivity_state_mut(global_id, window, |this, mut element_state, window| {
+            if let Some(element_state) = element_state.as_ref() {
+                let has_active_drag = cx.has_active_drag();
+                // Отключённый элемент может пропустить отпускание между кадрами.
+                if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
+                    pending_mouse_down.borrow_mut().take_if(|press| {
+                        has_active_drag || press.generation.is_none() || !press.is_current(window)
+                    });
                 }
-
-                // Ensure we store a focus handle in our element state if we're focusable.
-                // If there's an explicit focus handle we're tracking, use that. Otherwise
-                // create a new handle and store it in the element state, which lives for as
-                // as frames contain an element with this id.
-                if self.focusable
-                    && self.tracked_focus_handle.is_none()
-                    && let Some(element_state) = element_state.as_mut()
+                if let Some(active_press) = element_state.active_press.as_ref()
+                    && active_press.get().is_some_and(|press| {
+                        has_active_drag
+                            || press.generation != window.mouse_press_generation
+                            || press.button_generation
+                                != window.button_press_generation(press.button)
+                    })
                 {
-                    // The handle outlives the frame, so an index set in an earlier one
-                    // must not stay behind.
-                    let handle = element_state
-                        .focus_handle
-                        .get_or_insert_with(|| cx.focus_handle())
-                        .clone()
-                        .tab_stop(self.tab_stop)
-                        .tab_index(self.tab_index.unwrap_or_default());
-
-                    self.tracked_focus_handle = Some(handle);
+                    active_press.set(None);
                 }
+            }
 
-                if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
-                    let scroll_handle_state = scroll_handle.0.borrow();
-                    self.scroll_offset = Some(scroll_handle_state.offset.clone());
-                    self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
-                } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
-                    || self.base_style.overflow.y == Some(Overflow::Scroll))
-                    && let Some(element_state) = element_state.as_mut()
-                {
-                    self.scroll_offset = Some(
-                        element_state
-                            .scroll_offset
-                            .get_or_insert_with(Rc::default)
-                            .clone(),
-                    );
-                    self.ongoing_scroll = Some(
-                        element_state
-                            .ongoing_scroll
-                            .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
-                            .clone(),
-                    );
-                }
+            // Ensure we store a focus handle in our element state if we're focusable.
+            // If there's an explicit focus handle we're tracking, use that. Otherwise
+            // create a new handle and store it in the element state, which lives for as
+            // as frames contain an element with this id.
+            if this.focusable
+                && this.tracked_focus_handle.is_none()
+                && let Some(element_state) = element_state.as_mut()
+            {
+                // The handle outlives the frame, so an index set in an earlier one
+                // must not stay behind.
+                let handle = element_state
+                    .focus_handle
+                    .get_or_insert_with(|| cx.focus_handle())
+                    .clone()
+                    .tab_stop(this.tab_stop)
+                    .tab_index(this.tab_index.unwrap_or_default());
 
-                f(self, element_state.as_deref(), window, cx)
-            },
-        )
+                this.tracked_focus_handle = Some(handle);
+            }
+
+            if let Some(scroll_handle) = this.tracked_scroll_handle.as_ref() {
+                let scroll_handle_state = scroll_handle.0.borrow();
+                this.scroll_offset = Some(scroll_handle_state.offset.clone());
+                this.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+            } else if (this.base_style.overflow.x == Some(Overflow::Scroll)
+                || this.base_style.overflow.y == Some(Overflow::Scroll))
+                && let Some(element_state) = element_state.as_mut()
+            {
+                this.scroll_offset = Some(
+                    element_state
+                        .scroll_offset
+                        .get_or_insert_with(Rc::default)
+                        .clone(),
+                );
+                this.ongoing_scroll = Some(
+                    element_state
+                        .ongoing_scroll
+                        .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                        .clone(),
+                );
+            }
+
+            f(this, element_state.as_deref(), window, cx)
+        })
     }
 
     /// Commit the bounds of this element according to this interactivity state's configured styles.
@@ -2395,160 +2426,159 @@ impl Interactivity {
             }
         }
 
-        window.with_optional_state_mut::<InteractiveElementState, _>(
-            global_id,
-            |mut element_state, window| {
-                let conditions = self.style_conditions(None, element_state.as_deref(), window, cx);
-                let resolved = self.take_resolved_style(conditions, cx);
-                let computed;
-                let style = if let Some(resolved) = &resolved {
-                    &resolved.style
+        self.with_interactivity_state_mut(global_id, window, |this, mut element_state, window| {
+            let conditions = this.style_conditions(None, element_state.as_deref(), window, cx);
+            let resolved = this.take_resolved_style(conditions, cx);
+            let computed;
+            let style = if let Some(resolved) = &resolved {
+                &resolved.style
+            } else {
+                computed = this.compute_style_for(conditions, None, window, cx);
+                &computed
+            };
+
+            if window.a11y.is_active()
+                && let Some(global_id) = global_id
+            {
+                let node_id = global_id.accesskit_node_id();
+                if style.display == Display::None {
+                    // AccessKit exposes the focused node even when it is marked hidden.
+                    window.a11y.nodes.hide_if_current(node_id);
                 } else {
-                    computed = self.compute_style_for(conditions, None, window, cx);
-                    &computed
-                };
+                    if let Some(focus_handle) = this.tracked_focus_handle.as_ref() {
+                        window.a11y.set_focusable(node_id, focus_handle.id);
+                        if focus_handle.is_focused(window) {
+                            window.a11y.set_focus(node_id);
+                        }
+                    }
+                    if this.report_active_descendant_focus {
+                        window.a11y.set_active_descendant(node_id);
+                    }
+                }
+            }
 
-                if window.a11y.is_active()
-                    && let Some(global_id) = global_id
-                {
-                    let node_id = global_id.accesskit_node_id();
-                    if style.display == Display::None {
-                        // AccessKit exposes the focused node even when it is marked hidden.
-                        window.a11y.nodes.hide_if_current(node_id);
+            if let Some(element_state) = element_state.as_mut() {
+                // До первого нажатия элемент с идентификатором считается неактивным.
+                this.active = Some(
+                    element_state
+                        .active_press
+                        .as_ref()
+                        .and_then(|press| press.get())
+                        .is_some_and(|press| press.clicked.element),
+                );
+                if this.hover_style.is_some() || this.group_hover_style.is_some() {
+                    element_state
+                        .hover_state
+                        .get_or_insert_with(Default::default);
+                }
+                if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
+                    // An invisible element has no listeners left to hide its tooltip.
+                    let invisible = style.visibility == Visibility::Hidden
+                        && !this.pointer_decides_visibility();
+                    if this.tooltip_builder.is_some() && !invisible {
+                        this.tooltip_id = set_tooltip_on_window(active_tooltip, window);
                     } else {
-                        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
-                            window.a11y.set_focusable(node_id, focus_handle.id);
-                            if focus_handle.is_focused(window) {
-                                window.a11y.set_focus(node_id);
-                            }
+                        // If there is nothing to describe, remove the active tooltip.
+                        if let Some(long_press_tooltip_active) =
+                            element_state.long_press_tooltip_active.as_ref()
+                        {
+                            long_press_tooltip_active.set(false);
                         }
-                        if self.report_active_descendant_focus {
-                            window.a11y.set_active_descendant(node_id);
-                        }
+                        element_state.active_tooltip.take();
                     }
                 }
+            } else if global_id.is_some() {
+                this.active = Some(false);
+            }
 
-                if let Some(element_state) = element_state.as_mut() {
-                    // До первого нажатия элемент с идентификатором считается неактивным.
-                    self.active = Some(
-                        element_state
-                            .active_press
-                            .as_ref()
-                            .and_then(|press| press.get())
-                            .is_some_and(|press| press.clicked.element),
-                    );
-                    if self.hover_style.is_some() || self.group_hover_style.is_some() {
-                        element_state
-                            .hover_state
-                            .get_or_insert_with(Default::default);
-                    }
-                    if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
-                        // An invisible element has no listeners left to hide its tooltip.
-                        let invisible = style.visibility == Visibility::Hidden
-                            && !self.pointer_decides_visibility();
-                        if self.tooltip_builder.is_some() && !invisible {
-                            self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
+            let result = window.with_text_style(style.text_style().cloned(), |window| {
+                window.with_content_clip(
+                    // Учитываем точные края рамки при проверке попадания указателя.
+                    window.overflow_clip(bounds, style),
+                    |window| {
+                        let hitbox = if this.should_insert_hitbox(style, window, cx) {
+                            let recorded =
+                                window.insert_recorded_hitbox(bounds, this.hitbox_behavior);
+                            // The listeners share this hitbox. Keep it until they register at paint.
+                            if let Some(first) = this.mouse_listeners.first_mut() {
+                                first.hitbox = Some(recorded);
+                            }
+                            let hitbox = recorded.public_hitbox();
+                            if window.a11y.is_active()
+                                && let Some(global_id) = global_id
+                            {
+                                window.a11y.set_hitbox_if_current(
+                                    global_id.accesskit_node_id(),
+                                    hitbox.id,
+                                );
+                            }
+                            Some(hitbox)
                         } else {
-                            // If there is nothing to describe, remove the active tooltip.
-                            if let Some(long_press_tooltip_active) =
-                                element_state.long_press_tooltip_active.as_ref()
-                            {
-                                long_press_tooltip_active.set(false);
-                            }
-                            element_state.active_tooltip.take();
+                            None
+                        };
+
+                        // Window prepaint checks whether the active tooltip is still hovered
+                        // after this, so it needs the hitbox from this frame rather than the
+                        // one from when the tooltip was scheduled.
+                        if this.tooltip_builder.is_some()
+                            && let Some(hitbox) = hitbox.as_ref()
+                            && let Some(element_state) = element_state.as_mut()
+                        {
+                            element_state
+                                .tooltip_source_hitbox
+                                .get_or_insert_with(Default::default)
+                                .set(Some(hitbox.id));
                         }
-                    }
-                }
 
-                let result = window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_clip(
-                        // Учитываем точные края рамки при проверке попадания указателя.
-                        window.overflow_clip(bounds, style),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(style, window, cx) {
-                                let recorded =
-                                    window.insert_recorded_hitbox(bounds, self.hitbox_behavior);
-                                // The listeners share this hitbox. Keep it until they register at paint.
-                                if let Some(first) = self.mouse_listeners.first_mut() {
-                                    first.hitbox = Some(recorded);
-                                }
-                                let hitbox = recorded.public_hitbox();
-                                if window.a11y.is_active()
-                                    && let Some(global_id) = global_id
-                                {
-                                    window.a11y.set_hitbox_if_current(
-                                        global_id.accesskit_node_id(),
-                                        hitbox.id,
-                                    );
-                                }
-                                Some(hitbox)
+                        let scroll_offset =
+                            this.clamp_scroll_position(bounds, content_size, style, window);
+                        let pushed_group =
+                            if let (Some(group), Some(hitbox)) = (&this.group, &hitbox) {
+                                let position = window.mouse_position();
+                                let contains_mouse = hitbox.bounds.contains(&position)
+                                    && window.content_clip().contains(position);
+                                this.prepaint_group_contains_mouse = contains_mouse;
+                                let depth = window.rendered_frame.records.depth() as u32;
+                                window.prepaint_group_hover.push(EnclosingGroup {
+                                    name: group.clone(),
+                                    hitbox_id: hitbox.id,
+                                    depth,
+                                    contains_mouse,
+                                });
+                                true
                             } else {
-                                None
+                                false
                             };
-
-                            // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the hitbox from this frame rather than the
-                            // one from when the tooltip was scheduled.
-                            if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
-                                && let Some(element_state) = element_state.as_mut()
-                            {
-                                element_state
-                                    .tooltip_source_hitbox
-                                    .get_or_insert_with(Default::default)
-                                    .set(Some(hitbox.id));
-                            }
-
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, style, window);
-                            let pushed_group =
-                                if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
-                                    let position = window.mouse_position();
-                                    let contains_mouse = hitbox.bounds.contains(&position)
-                                        && window.content_clip().contains(position);
-                                    self.prepaint_group_contains_mouse = contains_mouse;
-                                    let depth = window.rendered_frame.records.depth() as u32;
-                                    window.prepaint_group_hover.push(EnclosingGroup {
-                                        name: group.clone(),
-                                        hitbox_id: hitbox.id,
-                                        depth,
-                                        contains_mouse,
-                                    });
-                                    true
-                                } else {
-                                    false
-                                };
-                            let invisible = style.visibility == Visibility::Hidden
-                                && !self.pointer_decides_visibility();
-                            let drag = self.drag_drop.as_mut().filter(|drag| {
-                                cx.has_active_drag()
-                                    && (!drag.drag_over_styles.is_empty()
-                                        || !drag.group_drag_over_styles.is_empty())
-                            });
-                            let prepaint = |window: &mut Window| {
-                                window.with_invisible_contents(invisible, |window| {
-                                    f(style, scroll_offset, hitbox, window, cx)
-                                })
-                            };
-                            let result = if let Some(drag) = drag {
-                                let (result, scope) =
-                                    window.with_drag_opacity_scope(style.opacity, prepaint);
-                                drag.deferred_opacity_scope = Some(scope);
-                                result
-                            } else {
-                                window.with_element_opacity(style.opacity, prepaint)
-                            };
-                            if pushed_group {
-                                window.prepaint_group_hover.pop();
-                            }
+                        let invisible = style.visibility == Visibility::Hidden
+                            && !this.pointer_decides_visibility();
+                        let drag = this.drag_drop.as_mut().filter(|drag| {
+                            cx.has_active_drag()
+                                && (!drag.drag_over_styles.is_empty()
+                                    || !drag.group_drag_over_styles.is_empty())
+                        });
+                        let prepaint = |window: &mut Window| {
+                            window.with_invisible_contents(invisible, |window| {
+                                f(style, scroll_offset, hitbox, window, cx)
+                            })
+                        };
+                        let result = if let Some(drag) = drag {
+                            let (result, scope) =
+                                window.with_drag_opacity_scope(style.opacity, prepaint);
+                            drag.deferred_opacity_scope = Some(scope);
                             result
-                        },
-                    )
-                });
-                self.resolved_style = resolved;
-                result
-            },
-        )
+                        } else {
+                            window.with_element_opacity(style.opacity, prepaint)
+                        };
+                        if pushed_group {
+                            window.prepaint_group_hover.pop();
+                        }
+                        result
+                    },
+                )
+            });
+            this.resolved_style = resolved;
+            result
+        })
     }
 
     /// Whether the visibility depends on what the pointer is over, which is only known in paint.
@@ -2715,177 +2745,154 @@ impl Interactivity {
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
         self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
-        window.with_optional_state_mut::<InteractiveElementState, _>(
-            global_id,
-            |element_state, window| {
-                let conditions =
-                    self.style_conditions(hitbox, element_state.as_deref(), window, cx);
-                // Layout asks the last frame whether the element is inside the focused one, which
-                // is wrong in the frame it appears or moves. Lay it out again if the next layout
-                // gets another answer. It doesn't when another element tracks the same handle
-                // elsewhere, and then this must not redraw forever.
-                if let Some(laid_out_in_focus) = self.laid_out_in_focus
-                    && laid_out_in_focus != conditions.in_focus
-                    && let Some(handle) = self.tracked_focus_handle.clone()
-                {
-                    let current_view = window.current_view();
-                    window.defer(cx, move |window, cx| {
-                        if handle.within_focused(window, cx) != laid_out_in_focus {
-                            cx.notify(current_view);
-                        }
-                    });
-                }
-                let resolved = self.take_resolved_style(conditions, cx);
-                let computed;
-                let style = if let Some(resolved) = &resolved {
-                    &resolved.style
-                } else {
-                    computed = self.compute_style_for(conditions, hitbox, window, cx);
-                    &computed
-                };
-                if let Some(scope) = self
-                    .drag_drop
-                    .as_mut()
-                    .and_then(|drag| drag.deferred_opacity_scope.take())
-                {
-                    scope.set_painted(style.opacity);
-                }
+        self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
+            let conditions = this.style_conditions(hitbox, element_state.as_deref(), window, cx);
+            // Layout asks the last frame whether the element is inside the focused one, which
+            // is wrong in the frame it appears or moves. Lay it out again if the next layout
+            // gets another answer. It doesn't when another element tracks the same handle
+            // elsewhere, and then this must not redraw forever.
+            if let Some(laid_out_in_focus) = this.laid_out_in_focus
+                && laid_out_in_focus != conditions.in_focus
+                && let Some(handle) = this.tracked_focus_handle.clone()
+            {
+                let current_view = window.current_view();
+                window.defer(cx, move |window, cx| {
+                    if handle.within_focused(window, cx) != laid_out_in_focus {
+                        cx.notify(current_view);
+                    }
+                });
+            }
+            let resolved = this.take_resolved_style(conditions, cx);
+            let computed;
+            let style = if let Some(resolved) = &resolved {
+                &resolved.style
+            } else {
+                computed = this.compute_style_for(conditions, hitbox, window, cx);
+                &computed
+            };
+            if let Some(scope) = this
+                .drag_drop
+                .as_mut()
+                .and_then(|drag| drag.deferred_opacity_scope.take())
+            {
+                scope.set_painted(style.opacity);
+            }
 
-                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-                if let Some(debug_selector) = &self.debug_selector {
-                    window
-                        .rendered_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+            if let Some(debug_selector) = &this.debug_selector {
+                window
+                    .rendered_frame
+                    .record_debug_bounds(debug_selector.clone(), bounds);
+            }
+
+            this.paint_drag_over_handler(hitbox, window, cx);
+
+            if style.visibility == Visibility::Hidden {
+                this.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
+                // A hover or an active style can show the element, or be what hides it.
+                if let Some(hitbox) = hitbox {
+                    this.paint_hover_listener(hitbox, element_state.as_deref(), window);
                 }
-
-                self.paint_drag_over_handler(hitbox, window, cx);
-
-                if style.visibility == Visibility::Hidden {
-                    self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
-                    // A hover or an active style can show the element, or be what hides it.
+                if let Some(element_state) = element_state {
                     if let Some(hitbox) = hitbox {
-                        self.paint_hover_listener(hitbox, element_state.as_deref(), window);
+                        this.paint_on_hover_listeners(
+                            hitbox,
+                            element_state,
+                            style.visibility,
+                            window,
+                            cx,
+                        );
                     }
-                    if let Some(element_state) = element_state {
-                        if let Some(hitbox) = hitbox {
-                            self.paint_on_hover_listeners(
-                                hitbox,
-                                element_state,
-                                style.visibility,
-                                window,
-                                cx,
-                            );
-                        }
-                        if self.active_style.is_some() || self.group_active_style.is_some() {
-                            self.paint_active_state_listeners(None, element_state, window, cx);
-                        }
+                    if this.active_style.is_some() || this.group_active_style.is_some() {
+                        this.paint_active_state_listeners(None, element_state, window, cx);
                     }
-                    return;
                 }
-                if hitbox.is_none() {
-                    self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
-                }
+                return;
+            }
+            if hitbox.is_none() {
+                this.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
+            }
 
-                let mut tab_group = None;
-                if self.tab_group {
-                    tab_group = self.tab_index;
-                }
+            let mut tab_group = None;
+            if this.tab_group {
+                tab_group = this.tab_index;
+            }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_clip(
-                                window.overflow_clip(bounds, style),
-                                |window| {
-                                    let focus_handle = self
-                                        .tracked_focus_handle
-                                        .clone()
-                                        .filter(|_| style.display != Display::None);
-                                    let paint = |window: &mut Window| {
-                                        if let Some(hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
-                                            self.paint_debug_info(
-                                                global_id, hitbox, style, window, cx,
-                                            );
+            window.with_element_opacity(style.opacity, |window| {
+                style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        window.with_content_clip(window.overflow_clip(bounds, style), |window| {
+                            let focus_handle = this
+                                .tracked_focus_handle
+                                .clone()
+                                .filter(|_| style.display != Display::None);
+                            let paint = |window: &mut Window| {
+                                if let Some(hitbox) = hitbox {
+                                    #[cfg(debug_assertions)]
+                                    this.paint_debug_info(global_id, hitbox, style, window, cx);
 
-                                            if cx.has_active_drag() {
-                                                if let Some(mouse_cursor) =
-                                                    cx.active_drag_cursor_style()
-                                                {
-                                                    window.set_window_cursor_style(mouse_cursor);
-                                                }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
-                                            }
-
-                                            if let Some(area) = self.window_control {
-                                                window
-                                                    .insert_window_control_hitbox(area, hitbox.id);
-                                            }
-
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state,
-                                                window,
-                                                cx,
-                                            );
-
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(
-                                                    group,
-                                                    hitbox.id,
-                                                    self.prepaint_group_contains_mouse,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-
-                                            self.paint_scroll_listener(hitbox, style, window, cx);
+                                    if cx.has_active_drag() {
+                                        if let Some(mouse_cursor) = cx.active_drag_cursor_style() {
+                                            window.set_window_cursor_style(mouse_cursor);
                                         }
+                                    } else {
+                                        if let Some(mouse_cursor) = style.mouse_cursor {
+                                            window.set_cursor_style(mouse_cursor, hitbox);
+                                        }
+                                    }
 
-                                        self.paint_keyboard_listeners(window, cx);
+                                    if let Some(area) = this.window_control {
+                                        window.insert_window_control_hitbox(area, hitbox.id);
+                                    }
 
-                                        if window.a11y.is_active() {
-                                            if let Some(global_id) = global_id {
-                                                let node_id = global_id.accesskit_node_id();
-                                                window.a11y.mark_hitbox_painted(node_id);
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    for (action, listener) in
-                                                        self.a11y_action_listeners.drain(..)
-                                                    {
-                                                        window.on_a11y_action(
-                                                            node_id, action, listener,
-                                                        );
-                                                    }
-                                                }
+                                    this.paint_mouse_listeners(hitbox, element_state, window, cx);
+
+                                    if let Some(group) = this.group.clone() {
+                                        GroupHitboxes::push(
+                                            group,
+                                            hitbox.id,
+                                            this.prepaint_group_contains_mouse,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+
+                                    this.paint_scroll_listener(hitbox, style, window, cx);
+                                }
+
+                                this.paint_keyboard_listeners(window, cx);
+
+                                if window.a11y.is_active() {
+                                    if let Some(global_id) = global_id {
+                                        let node_id = global_id.accesskit_node_id();
+                                        window.a11y.mark_hitbox_painted(node_id);
+                                        if !this.a11y_action_listeners.is_empty() {
+                                            for (action, listener) in
+                                                this.a11y_action_listeners.drain(..)
+                                            {
+                                                window.on_a11y_action(node_id, action, listener);
                                             }
                                         }
+                                    }
+                                }
 
-                                        f(style, window, cx);
+                                f(style, window, cx);
 
-                                        if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
+                                if let Some(_hitbox) = hitbox {
+                                    #[cfg(any(feature = "inspector", debug_assertions))]
+                                    window.insert_inspector_hitbox(_hitbox.id, _inspector_id, cx);
 
-                                            if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
-                                            }
-                                        }
-                                    };
-                                    window.with_element_tab_group(tab_group, focus_handle, paint)
-                                },
-                            );
+                                    if let Some(group) = this.group.as_ref() {
+                                        GroupHitboxes::pop(group, cx);
+                                    }
+                                }
+                            };
+                            window.with_element_tab_group(tab_group, focus_handle, paint)
                         });
                     });
                 });
-            },
-        );
+            });
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -3018,8 +3025,9 @@ impl Interactivity {
             .map(|handle| handle.is_focused(window))
             .unwrap_or(false);
 
+        let tracks_active = self.tracks_active();
         let merge_focus_into_mouse_down =
-            element_state.is_some() && self.mouse_listeners.is_empty();
+            element_state.is_some() && self.mouse_listeners.is_empty() && tracks_active;
         let merged_focus_handle = if merge_focus_into_mouse_down {
             self.tracked_focus_handle.clone()
         } else {
@@ -3172,293 +3180,264 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
-            // We unconditionally maintain active state for identified elements with a hitbox
-            // because we might not get a chance to render a frame before the mouse up event arrives.
-            let active_press = element_state
-                .active_press
-                .get_or_insert_with(Default::default)
-                .clone();
-            let active_group_hitbox = self.group_active_style.as_ref().and_then(|group_active| {
-                self.styling_group(&group_active.group, Some(hitbox), window, cx)
-            });
-            let has_click_or_drag = !click_listeners.is_empty()
-                || !aux_click_listeners.is_empty()
-                || drag_listener.is_some();
-
-            if has_click_or_drag {
-                let pending_mouse_down = element_state
-                    .pending_mouse_down
+            if tracks_active {
+                let active_press = element_state
+                    .active_press
                     .get_or_insert_with(Default::default)
                     .clone();
-                let has_aux_click_listeners = !aux_click_listeners.is_empty();
-
-                if active_group_hitbox.is_none() && merged_focus_handle.is_none() {
-                    let pending_mouse_down = pending_mouse_down.clone();
-                    let active_press = active_press.clone();
-                    let hitbox = hitbox.clone();
-                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
-                        if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                            if !window.default_prevented() {
-                                record_active_press(&active_press, event, false, true, window);
-                            }
-                            if event.button == MouseButton::Left || has_aux_click_listeners {
-                                record_pending_mouse_down(&pending_mouse_down, event, window);
-                            }
-                        }
+                let active_group_hitbox =
+                    self.group_active_style.as_ref().and_then(|group_active| {
+                        self.styling_group(&group_active.group, Some(hitbox), window, cx)
                     });
-                } else {
-                    let pending_mouse_down = pending_mouse_down.clone();
-                    let active_press = active_press.clone();
-                    let hitbox = hitbox.clone();
-                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let element_hovered = hitbox.is_hovered(window);
-                            if !window.default_prevented() {
-                                let group_hovered =
-                                    active_group_hitbox.as_ref().is_some_and(|group_hitbox_id| {
-                                        group_hitbox_id.is_hovered(window)
-                                    });
-                                if group_hovered || element_hovered {
-                                    record_active_press(
-                                        &active_press,
-                                        event,
-                                        group_hovered,
-                                        element_hovered,
-                                        window,
-                                    );
-                                }
-                            }
-                            if element_hovered
-                                && (event.button == MouseButton::Left || has_aux_click_listeners)
-                            {
-                                record_pending_mouse_down(&pending_mouse_down, event, window);
-                            }
-                            if element_hovered
-                                && !window.default_prevented()
-                                && let Some(focus_handle) = &merged_focus_handle
-                            {
-                                window.focus(focus_handle, cx);
-                                window.prevent_default();
-                            }
-                        }
-                    });
-                }
+                let has_click_or_drag = !click_listeners.is_empty()
+                    || !aux_click_listeners.is_empty()
+                    || drag_listener.is_some();
 
-                if drag_listener.is_some() {
-                    let active_press = active_press.clone();
-                    let drag_cursor_style = self.base_style.mouse_cursor;
-                    let pending_mouse_down = pending_mouse_down.clone();
-                    let origin = hitbox.origin;
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            // The button may have been released while the pointer was outside.
-                            if event.pressed_button.is_none()
-                                && pending_mouse_down.borrow_mut().take().is_some()
-                            {
-                                active_press.set(None);
-                                window.refresh();
-                            }
-                            return;
-                        }
-
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if event.dragging()
-                            && let Some(press) = pending_mouse_down.as_ref()
-                            && press.event.button == MouseButton::Left
-                            && press.is_current(window)
-                            && !cx.has_active_drag()
-                            && (event.position - press.event.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
-                        {
-                            let mouse_down = &press.event;
-                            active_press.set(None);
-                            let cursor_offset = mouse_down.position - origin;
-                            let drag = (listener.render)(
-                                listener.value.as_ref(),
-                                cursor_offset,
-                                window,
-                                cx,
-                            );
-                            let external_payload_source =
-                                listener.external_payload.map(|external_payload| {
-                                    let value = listener.value.clone();
-                                    Box::new(move |window: &mut Window, cx: &mut App| {
-                                        external_payload(value.as_ref(), window, cx)
-                                    })
-                                        as ExternalDragPayloadSource
-                                });
-                            window.track_preheld_drag_buttons(mouse_down.button);
-                            cx.start_local_drag(
-                                window.window_handle().window_id(),
-                                AnyDrag {
-                                    view: drag,
-                                    value: listener.value,
-                                    cursor_offset,
-                                    cursor_style: drag_cursor_style,
-                                    external_payload_source,
-                                },
-                            );
-                            pending_mouse_down.take();
-                            window.refresh();
-                            cx.stop_propagation();
-                        }
-                    });
-                }
-
-                if is_focused {
-                    let pending_keyboard_down = element_state
-                        .pending_keyboard_down
+                if has_click_or_drag {
+                    let pending_mouse_down = element_state
+                        .pending_mouse_down
                         .get_or_insert_with(Default::default)
                         .clone();
+                    let has_aux_click_listeners = !aux_click_listeners.is_empty();
 
-                    // Run this button's handlers between tracking the press and dispatching
-                    // the default click. They can move focus or stop an intervening key event.
-                    let (down_listeners, up_listeners) = self
-                        .keyboard
-                        .as_mut()
-                        .map(|keyboard| {
-                            (
-                                mem::take(&mut keyboard.key_down_listeners),
-                                mem::take(&mut keyboard.key_up_listeners),
-                            )
-                        })
-                        .unwrap_or_default();
-
-                    window.on_key_event({
-                        let pending_keyboard_down = pending_keyboard_down.clone();
-                        move |event: &KeyDownEvent, phase, window, cx| {
-                            let stroke = &event.keystroke;
-                            let activation = matches!(stroke.key.as_str(), "enter" | "space")
-                                && !stroke.modifiers.modified();
-                            // A repeat belongs to the original press, even if focus moved.
-                            let repeat = activation && event.is_held;
-                            if phase.bubble() && !repeat {
-                                // Track the original generation before a handler can move focus
-                                // away and back, or dispatch another key that cancels the press.
-                                pending_keyboard_down.set(
-                                    (activation && !window.default_prevented())
-                                        .then_some(window.focus_generation()),
-                                );
-                            }
-                            for listener in &down_listeners {
-                                listener(event, phase, window, cx);
-                                if !cx.is_propagating() {
-                                    break;
+                    if active_group_hitbox.is_none() && merged_focus_handle.is_none() {
+                        let pending_mouse_down = pending_mouse_down.clone();
+                        let active_press = active_press.clone();
+                        let hitbox = hitbox.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                                if !window.default_prevented() {
+                                    record_active_press(&active_press, event, false, true, window);
+                                }
+                                if event.button == MouseButton::Left || has_aux_click_listeners {
+                                    record_pending_mouse_down(&pending_mouse_down, event, window);
                                 }
                             }
-                            if !repeat && (window.default_prevented() || !cx.is_propagating()) {
-                                pending_keyboard_down.set(None);
-                            }
-                        }
-                    });
-
-                    window.on_key_event({
-                        let click_listeners = click_listeners.clone();
+                        });
+                    } else {
+                        let pending_mouse_down = pending_mouse_down.clone();
+                        let active_press = active_press.clone();
                         let hitbox = hitbox.clone();
-                        move |event: &KeyUpEvent, phase, window, cx| {
-                            let pending = if phase.bubble() {
-                                pending_keyboard_down.take()
-                            } else {
-                                None
-                            };
-                            for listener in &up_listeners {
-                                listener(event, phase, window, cx);
-                                if !cx.is_propagating() {
-                                    if phase.capture() {
-                                        pending_keyboard_down.set(None);
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let element_hovered = hitbox.is_hovered(window);
+                                if !window.default_prevented() {
+                                    let group_hovered = active_group_hitbox.as_ref().is_some_and(
+                                        |group_hitbox_id| group_hitbox_id.is_hovered(window),
+                                    );
+                                    if group_hovered || element_hovered {
+                                        record_active_press(
+                                            &active_press,
+                                            event,
+                                            group_hovered,
+                                            element_hovered,
+                                            window,
+                                        );
                                     }
+                                }
+                                if element_hovered
+                                    && (event.button == MouseButton::Left
+                                        || has_aux_click_listeners)
+                                {
+                                    record_pending_mouse_down(&pending_mouse_down, event, window);
+                                }
+                                if element_hovered
+                                    && !window.default_prevented()
+                                    && let Some(focus_handle) = &merged_focus_handle
+                                {
+                                    window.focus(focus_handle, cx);
+                                    window.prevent_default();
+                                }
+                            }
+                        });
+                    }
+
+                    if drag_listener.is_some() {
+                        let active_press = active_press.clone();
+                        let drag_cursor_style = self.base_style.mouse_cursor;
+                        let pending_mouse_down = pending_mouse_down.clone();
+                        let origin = hitbox.origin;
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                // The button may have been released while the pointer was outside.
+                                if event.pressed_button.is_none()
+                                    && pending_mouse_down.borrow_mut().take().is_some()
+                                {
+                                    active_press.set(None);
+                                    window.refresh();
+                                }
+                                return;
+                            }
+
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if event.dragging()
+                                && let Some(press) = pending_mouse_down.as_ref()
+                                && press.event.button == MouseButton::Left
+                                && press.is_current(window)
+                                && !cx.has_active_drag()
+                                && (event.position - press.event.position).magnitude()
+                                    > DRAG_THRESHOLD
+                                && let Some(listener) = drag_listener.take()
+                            {
+                                let mouse_down = &press.event;
+                                active_press.set(None);
+                                let cursor_offset = mouse_down.position - origin;
+                                let drag = (listener.render)(
+                                    listener.value.as_ref(),
+                                    cursor_offset,
+                                    window,
+                                    cx,
+                                );
+                                let external_payload_source =
+                                    listener.external_payload.map(|external_payload| {
+                                        let value = listener.value.clone();
+                                        Box::new(move |window: &mut Window, cx: &mut App| {
+                                            external_payload(value.as_ref(), window, cx)
+                                        })
+                                            as ExternalDragPayloadSource
+                                    });
+                                window.track_preheld_drag_buttons(mouse_down.button);
+                                cx.start_local_drag(
+                                    window.window_handle().window_id(),
+                                    AnyDrag {
+                                        view: drag,
+                                        value: listener.value,
+                                        cursor_offset,
+                                        cursor_style: drag_cursor_style,
+                                        external_payload_source,
+                                    },
+                                );
+                                pending_mouse_down.take();
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+
+                    if is_focused {
+                        let pending_keyboard_down = element_state
+                            .pending_keyboard_down
+                            .get_or_insert_with(Default::default)
+                            .clone();
+
+                        // Run this button's handlers between tracking the press and dispatching
+                        // the default click. They can move focus or stop an intervening key event.
+                        let (down_listeners, up_listeners) = self
+                            .keyboard
+                            .as_mut()
+                            .map(|keyboard| {
+                                (
+                                    mem::take(&mut keyboard.key_down_listeners),
+                                    mem::take(&mut keyboard.key_up_listeners),
+                                )
+                            })
+                            .unwrap_or_default();
+
+                        window.on_key_event({
+                            let pending_keyboard_down = pending_keyboard_down.clone();
+                            move |event: &KeyDownEvent, phase, window, cx| {
+                                let stroke = &event.keystroke;
+                                let activation = matches!(stroke.key.as_str(), "enter" | "space")
+                                    && !stroke.modifiers.modified();
+                                // A repeat belongs to the original press, even if focus moved.
+                                let repeat = activation && event.is_held;
+                                if phase.bubble() && !repeat {
+                                    // Track the original generation before a handler can move focus
+                                    // away and back, or dispatch another key that cancels the press.
+                                    pending_keyboard_down.set(
+                                        (activation && !window.default_prevented())
+                                            .then_some(window.focus_generation()),
+                                    );
+                                }
+                                for listener in &down_listeners {
+                                    listener(event, phase, window, cx);
+                                    if !cx.is_propagating() {
+                                        break;
+                                    }
+                                }
+                                if !repeat && (window.default_prevented() || !cx.is_propagating()) {
+                                    pending_keyboard_down.set(None);
+                                }
+                            }
+                        });
+
+                        window.on_key_event({
+                            let click_listeners = click_listeners.clone();
+                            let hitbox = hitbox.clone();
+                            move |event: &KeyUpEvent, phase, window, cx| {
+                                let pending = if phase.bubble() {
+                                    pending_keyboard_down.take()
+                                } else {
+                                    None
+                                };
+                                for listener in &up_listeners {
+                                    listener(event, phase, window, cx);
+                                    if !cx.is_propagating() {
+                                        if phase.capture() {
+                                            pending_keyboard_down.set(None);
+                                        }
+                                        return;
+                                    }
+                                }
+                                if pending != Some(window.focus_generation())
+                                    || window.default_prevented()
+                                {
                                     return;
                                 }
+                                let stroke = &event.keystroke;
+                                if stroke.modifiers.modified() {
+                                    return;
+                                }
+                                let button = match stroke.key.as_str() {
+                                    "enter" => KeyboardButton::Enter,
+                                    "space" => KeyboardButton::Space,
+                                    _ => return,
+                                };
+                                let click = ClickEvent::Keyboard(KeyboardClickEvent {
+                                    button,
+                                    bounds: hitbox.bounds,
+                                });
+                                for listener in &click_listeners {
+                                    listener(&click, window, cx);
+                                }
                             }
-                            if pending != Some(window.focus_generation())
-                                || window.default_prevented()
-                            {
-                                return;
-                            }
-                            let stroke = &event.keystroke;
-                            if stroke.modifiers.modified() {
-                                return;
-                            }
-                            let button = match stroke.key.as_str() {
-                                "enter" => KeyboardButton::Enter,
-                                "space" => KeyboardButton::Space,
-                                _ => return,
-                            };
-                            let click = ClickEvent::Keyboard(KeyboardClickEvent {
-                                button,
-                                bounds: hitbox.bounds,
-                            });
-                            for listener in &click_listeners {
-                                listener(&click, window, cx);
-                            }
-                        }
-                    });
-                }
+                        });
+                    }
 
-                if drop_listeners.is_empty() {
-                    let mut captured_mouse_down = None;
-                    let hitbox = hitbox.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                        handle_click_and_active_mouse_up(
-                            event,
-                            phase,
-                            &hitbox,
-                            &pending_mouse_down,
-                            &active_press,
-                            &mut captured_mouse_down,
-                            &click_listeners,
-                            &aux_click_listeners,
-                            window,
-                            cx,
-                        );
-                    });
-                } else {
-                    let mut captured_mouse_down = None;
-                    let hitbox = hitbox.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                        handle_click_and_active_mouse_up(
-                            event,
-                            phase,
-                            &hitbox,
-                            &pending_mouse_down,
-                            &active_press,
-                            &mut captured_mouse_down,
-                            &click_listeners,
-                            &aux_click_listeners,
-                            window,
-                            cx,
-                        );
-                        if phase == DispatchPhase::Bubble && cx.is_propagating() {
-                            dispatch_drop_listeners(
-                                &drop_listeners,
-                                can_drop_predicate.as_ref(),
+                    if drop_listeners.is_empty() {
+                        let mut captured_mouse_down = None;
+                        let hitbox = hitbox.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            handle_click_and_active_mouse_up(
                                 event,
+                                phase,
                                 &hitbox,
+                                &pending_mouse_down,
+                                &active_press,
+                                &mut captured_mouse_down,
+                                &click_listeners,
+                                &aux_click_listeners,
                                 window,
                                 cx,
                             );
-                        }
-                    });
-                }
-            } else {
-                if drop_listeners.is_empty() {
-                    let active_press = active_press.clone();
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                        if phase == DispatchPhase::Capture && active_press.take().is_some() {
-                            window.refresh();
-                        }
-                    });
-                } else {
-                    let active_press = active_press.clone();
-                    let hitbox = hitbox.clone();
-                    window.on_mouse_event(
-                        move |event: &MouseUpEvent, phase, window, cx| match phase {
-                            DispatchPhase::Capture => {
-                                if active_press.take().is_some() {
-                                    window.refresh();
-                                }
-                            }
-                            DispatchPhase::Bubble => {
+                        });
+                    } else {
+                        let mut captured_mouse_down = None;
+                        let hitbox = hitbox.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            handle_click_and_active_mouse_up(
+                                event,
+                                phase,
+                                &hitbox,
+                                &pending_mouse_down,
+                                &active_press,
+                                &mut captured_mouse_down,
+                                &click_listeners,
+                                &aux_click_listeners,
+                                window,
+                                cx,
+                            );
+                            if phase == DispatchPhase::Bubble && cx.is_propagating() {
                                 dispatch_drop_listeners(
                                     &drop_listeners,
                                     can_drop_predicate.as_ref(),
@@ -3468,30 +3447,75 @@ impl Interactivity {
                                     cx,
                                 );
                             }
-                        },
-                    );
-                }
+                        });
+                    }
+                } else {
+                    if drop_listeners.is_empty() {
+                        let active_press = active_press.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Capture && active_press.take().is_some() {
+                                window.refresh();
+                            }
+                        });
+                    } else {
+                        let active_press = active_press.clone();
+                        let hitbox = hitbox.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            match phase {
+                                DispatchPhase::Capture => {
+                                    if active_press.take().is_some() {
+                                        window.refresh();
+                                    }
+                                }
+                                DispatchPhase::Bubble => {
+                                    dispatch_drop_listeners(
+                                        &drop_listeners,
+                                        can_drop_predicate.as_ref(),
+                                        event,
+                                        &hitbox,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    }
 
+                    let hitbox = hitbox.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && !window.default_prevented() {
+                            let group_hovered = active_group_hitbox
+                                .as_ref()
+                                .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
+                            let element_hovered = hitbox.is_hovered(window);
+                            if group_hovered || element_hovered {
+                                record_active_press(
+                                    &active_press,
+                                    event,
+                                    group_hovered,
+                                    element_hovered,
+                                    window,
+                                );
+                            }
+                            if element_hovered && let Some(focus_handle) = &merged_focus_handle {
+                                window.focus(focus_handle, cx);
+                                window.prevent_default();
+                            }
+                        }
+                    });
+                }
+            } else if !drop_listeners.is_empty() {
                 let hitbox = hitbox.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                        let group_hovered = active_group_hitbox
-                            .as_ref()
-                            .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                        let element_hovered = hitbox.is_hovered(window);
-                        if group_hovered || element_hovered {
-                            record_active_press(
-                                &active_press,
-                                event,
-                                group_hovered,
-                                element_hovered,
-                                window,
-                            );
-                        }
-                        if element_hovered && let Some(focus_handle) = &merged_focus_handle {
-                            window.focus(focus_handle, cx);
-                            window.prevent_default();
-                        }
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        dispatch_drop_listeners(
+                            &drop_listeners,
+                            can_drop_predicate.as_ref(),
+                            event,
+                            &hitbox,
+                            window,
+                            cx,
+                        );
                     }
                 });
             }
@@ -3958,7 +3982,7 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) -> Style {
-        window.with_optional_state_mut(global_id, |element_state, window| {
+        window.with_existing_state_mut(global_id, |element_state, window| {
             self.compute_style_internal(hitbox, element_state.as_deref(), window, cx)
         })
     }
@@ -5214,22 +5238,22 @@ mod tests {
                     .child(canvas(
                         |_, _, _| (),
                         |_, _, window, _| {
-                            for id in ["label", "button"] {
-                                window.with_global_id(id.into(), |global_id, window| {
-                                    window.with_element_state::<InteractiveElementState, _>(
-                                        global_id,
-                                        |state, _| {
-                                            let state = state.unwrap();
-                                            assert_eq!(
-                                                state.active_press.is_some(),
-                                                id == "button"
-                                            );
-                                            assert!(state.pending_keyboard_down.is_none());
-                                            ((), state)
-                                        },
-                                    );
-                                });
-                            }
+                            window.with_global_id("label".into(), |global_id, window| {
+                                window.with_existing_state_mut::<InteractiveElementState, _>(
+                                    Some(global_id),
+                                    |state, _| assert!(state.is_none()),
+                                );
+                            });
+                            window.with_global_id("button".into(), |global_id, window| {
+                                window.with_existing_state_mut::<InteractiveElementState, _>(
+                                    Some(global_id),
+                                    |state, _| {
+                                        let state = state.unwrap();
+                                        assert!(state.active_press.is_some());
+                                        assert!(state.pending_keyboard_down.is_none());
+                                    },
+                                );
+                            });
                         },
                     ))
             }
@@ -12253,7 +12277,7 @@ mod tests {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
         });
-        assert_eq!(hover_listeners, 3);
+        assert_eq!(hover_listeners, 1);
 
         let (_, cx_drop) = cx.add_window_view(|_, _| ClickAndDrop);
         let drop_listeners = cx_drop.update(|window, cx| {
@@ -12633,5 +12657,147 @@ mod tests {
                 "with_on_hover={with_on_hover}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn stateless_identified_elements_skip_element_state_and_active_listeners(
+        cx: &mut TestAppContext,
+    ) {
+        struct View {
+            focus: FocusHandle,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(200.))
+                    .child(div().id("plain").size(px(20.)))
+                    .child(
+                        div()
+                            .id("cursor-group")
+                            .size(px(20.))
+                            .cursor_pointer()
+                            .group("g"),
+                    )
+                    .child(
+                        div()
+                            .id("focus-drop")
+                            .size(px(40.))
+                            .track_focus(&self.focus)
+                            .on_drop::<()>(|_, _, _| {}),
+                    )
+                    .child(
+                        div()
+                            .id("hover-only")
+                            .size(px(20.))
+                            .hover(|style| style.opacity(0.5)),
+                    )
+                    .child(canvas(
+                        |_, _, _| (),
+                        |_, _, window, _| {
+                            for id in ["plain", "cursor-group", "focus-drop"] {
+                                window.with_global_id(id.into(), |global_id, window| {
+                                    window.with_existing_state_mut::<InteractiveElementState, _>(
+                                        Some(global_id),
+                                        |state, _| {
+                                            assert!(state.is_none(), "{id} allocated state");
+                                        },
+                                    );
+                                });
+                            }
+                            window.with_global_id("hover-only".into(), |global_id, window| {
+                                window.with_existing_state_mut::<InteractiveElementState, _>(
+                                    Some(global_id),
+                                    |state, _| {
+                                        let state = state.expect("hover-only needs state");
+                                        assert!(state.active_press.is_none());
+                                    },
+                                );
+                            });
+                        },
+                    ))
+            }
+        }
+
+        let focus = Rc::new(RefCell::new(None));
+        let focus_slot = focus.clone();
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let handle = cx.focus_handle();
+            *focus_slot.borrow_mut() = Some(handle.clone());
+            View { focus: handle }
+        });
+        let focus = focus.borrow().clone().unwrap();
+
+        let (state_count, listener_count) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            (
+                window.rendered_frame.element_states.len(),
+                window.rendered_frame.records.count_mouse_listeners(),
+            )
+        });
+        assert_eq!(state_count, 1);
+        assert_eq!(listener_count, 3);
+
+        cx.simulate_click(point(px(20.), px(60.)), Modifiers::default());
+        cx.update(|window, _| {
+            assert!(focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn removing_tooltip_still_clears_existing_element_state_tooltip(cx: &mut TestAppContext) {
+        struct TooltipView {
+            with_tooltip: bool,
+            active_tooltip_present: Rc<Cell<Option<bool>>>,
+        }
+
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut el = div().id("tip-target").size(px(40.));
+                if self.with_tooltip {
+                    el = el.tooltip(|_, cx| cx.new(|_| TooltipText).into());
+                }
+                let active_tooltip_present = self.active_tooltip_present.clone();
+                div().child(el).child(canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.with_global_id("tip-target".into(), |global_id, window| {
+                            window.with_existing_state_mut::<InteractiveElementState, _>(
+                                Some(global_id),
+                                |state, _| {
+                                    active_tooltip_present
+                                        .set(state.map(|state| state.active_tooltip.is_some()));
+                                },
+                            );
+                        });
+                    },
+                ))
+            }
+        }
+
+        struct TooltipText;
+
+        impl Render for TooltipText {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child("tip")
+            }
+        }
+
+        let active_tooltip_present = Rc::new(Cell::new(None));
+        let (view, cx) = cx.add_window_view(|_, _| TooltipView {
+            with_tooltip: true,
+            active_tooltip_present: active_tooltip_present.clone(),
+        });
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(active_tooltip_present.get(), Some(true));
+
+        view.update(cx, |view, cx| {
+            view.with_tooltip = false;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(active_tooltip_present.get(), Some(false));
     }
 }

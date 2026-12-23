@@ -6353,6 +6353,43 @@ impl Window {
         }
     }
 
+    /// Borrows existing state for an identified element without allocating a slot
+    /// when none has been stored yet.
+    pub(crate) fn with_existing_state_mut<S: 'static, R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        f: impl FnOnce(Option<&mut S>, &mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let Some(global_id) = global_id else {
+            return f(None, self);
+        };
+        let Some((id, mut state)) = self.take_existing_element_state(global_id, TypeId::of::<S>())
+        else {
+            return f(None, self);
+        };
+        let slot = state.inner.downcast_mut::<Option<S>>().unwrap_or_else(|| {
+            #[cfg(debug_assertions)]
+            panic!(
+                "invalid element state type for id, requested {:?}, actual: {:?}",
+                std::any::type_name::<S>(),
+                state.type_name
+            );
+            #[cfg(not(debug_assertions))]
+            panic!(
+                "invalid element state type for id, requested {:?}",
+                std::any::type_name::<S>()
+            );
+        });
+        let result = f(slot.as_mut(), self);
+        assert!(
+            slot.is_some(),
+            "element state must be initialized before returning"
+        );
+        self.insert_element_state(ElementStateHandle::Existing(id), state);
+        result
+    }
+
     /// A variant of `with_element_state` that allows the element's id to be optional. This is a convenience
     /// method for elements where the element id may or may not be assigned. Prefer using `with_element_state`
     /// when the element is guaranteed to have an id.
@@ -10129,6 +10166,34 @@ impl Window {
             pressed_button: None,
         });
         let _ = self.dispatch_event(event, cx);
+    }
+
+    #[inline(never)]
+    fn take_existing_element_state(
+        &mut self,
+        global_id: &GlobalElementId,
+        state_type: TypeId,
+    ) -> Option<(ElementStateId, ElementStateBox)> {
+        let id = self
+            .rendered_frame
+            .element_state_ids
+            .get(global_id)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find_map(|&(ty, id)| (ty == state_type).then_some(id))
+            })?;
+        let current_record = self.rendered_frame.records.current_id();
+        let slot = &mut self.rendered_frame.element_states[id];
+        let state = slot.value.checkout()?;
+        if slot.owner != current_record {
+            let prev_owner = slot.owner;
+            slot.owner = current_record;
+            self.rendered_frame
+                .records
+                .push_element_state(id, prev_owner);
+        }
+        Some((id, state))
     }
 
     #[inline(never)]
