@@ -2354,7 +2354,7 @@ impl WgpuRendererCore {
         let depth_scale = quad_depth_scale(scene.quads.len());
         let depth_format = scene_depth_format(scene, depth_scale);
         self.use_depth_format(depth_format);
-        // Эффект может читать пиксели вне изменённой области. Сначала выбираем
+        // Эффект может читать пиксели вне изменённой области. Сначала расширяем
         // области отрисовки, затем по ним же отбираем загружаемые пути.
         let mut effects = scene
             .customs
@@ -2362,7 +2362,10 @@ impl WgpuRendererCore {
             .filter_map(gpui::PaintCustom::effect)
             .peekable();
         let effects_on = effects.peek().is_some() && self.effects.usable(frame_texture);
-        let scissors = redraw_scissors(damage.filter(|_| !effects_on), size);
+        let covered = damage
+            .filter(|_| effects_on)
+            .map(|regions| effect::cover_reads(scene, regions, size));
+        let scissors = redraw_scissors(covered.as_deref().or(damage), size);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances_for_scissors(scene, &mut instance_offset, &scissors)
@@ -2470,10 +2473,16 @@ impl WgpuRendererCore {
     ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
         // above it. These are the ends of those ranges, one for each effect.
+        let runs_effect = |custom: &gpui::PaintCustom| {
+            effects_on
+                && custom.effect().is_some_and(|placed| {
+                    effect::effect_scissor_in(placed, size, scissor).is_some()
+                })
+        };
         let mut effect_quads = scene
             .customs
             .iter()
-            .filter(|custom| effects_on && custom.effect().is_some())
+            .filter(|custom| runs_effect(custom))
             .map(|custom| {
                 scene
                     .quads
@@ -2528,7 +2537,8 @@ impl WgpuRendererCore {
                 &mut pass,
             );
             if let Some((x, y, w, h)) = scissor {
-                for (x, y, w, h) in uncovered(&scene.quads, (x, y, w, h)) {
+                // The quads above an effect aren't drawn yet, and it would read what they will hide.
+                for (x, y, w, h) in uncovered(&scene.quads[..painted], (x, y, w, h)) {
                     let pipeline = if clear_color.a >= 1.0 {
                         self.resources()
                             .pipelines
@@ -2817,12 +2827,10 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::Customs(range) => {
-                        let is_effect =
-                            |custom: &gpui::PaintCustom| effects_on && custom.effect().is_some();
                         for run in scene.customs[range]
-                            .chunk_by(|a, b| a.order == b.order && is_effect(a) == is_effect(b))
+                            .chunk_by(|a, b| a.order == b.order && runs_effect(a) == runs_effect(b))
                         {
-                            if !run.first().is_some_and(is_effect) {
+                            if !run.first().is_some_and(runs_effect) {
                                 custom::draw(run, &mut pass, size, minimum_depth, scissor);
                                 continue;
                             }
@@ -2837,6 +2845,7 @@ impl WgpuRendererCore {
                                 texture: frame_texture,
                                 view: frame_view,
                                 view_format: self.target_format,
+                                scissor,
                             };
                             for group in effect::groups(&effects) {
                                 self.effects.run(
@@ -2854,11 +2863,14 @@ impl WgpuRendererCore {
                                 wgpu::LoadOp::Load,
                                 queries,
                             );
+                            if let Some((x, y, w, h)) = scissor {
+                                pass.set_scissor_rect(x, y, w, h);
+                            }
                             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                             self.draw_opaque_quads(
                                 &scene.quads,
                                 start..painted,
-                                None,
+                                damage_rect,
                                 instance_bindings,
                                 &mut pass,
                             );
@@ -7188,7 +7200,7 @@ mod tests {
             renderer.render_scene_damaged(&scene_a, viewport, Some(offscreen_damage))?;
             assert_eq!(renderer.read_image()?.as_bytes(), full_c.as_bytes());
 
-            // Backdrop effect bypasses partial culling when supported and matches full redraw.
+            // An effect that reads the frame widens the damage to its bounds, so the change on the right is drawn too.
             let backdrop_a = make_scene(0xe05a47, 0x4698e0, true);
             let backdrop_b = make_scene(
                 0x3bc26f,

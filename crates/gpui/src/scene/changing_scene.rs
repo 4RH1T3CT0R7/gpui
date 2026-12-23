@@ -1,6 +1,9 @@
+use std::rc::Rc;
+
 use crate::{
-    AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, PolychromeSprite, Primitive,
-    Quad, ScaledPixels, Scene, Shadow, Underline, hsla, point, size,
+    AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, EffectImage, Hsla, PaintCustom,
+    PolychromeSprite, Primitive, Quad, ScaledPixels, Scene, Shadow, Underline, hsla, point, size,
+    test_effects,
 };
 
 /// A scene that changes a little in every frame, the same way in every run, to compare drawing
@@ -8,6 +11,7 @@ use crate::{
 pub struct ChangingScene {
     random: Random,
     tile: AtlasTile,
+    effect_image: Option<Rc<EffectImage>>,
     primitives: Vec<Primitive>,
 }
 
@@ -19,8 +23,18 @@ impl ChangingScene {
         Self {
             random,
             tile,
+            effect_image: None,
             primitives,
         }
+    }
+
+    /// Also changes backdrop effects, some of which read the frame.
+    pub fn with_effects(mut self) -> Self {
+        let image = self.effect_image.insert(test_effects::green_image());
+        for at in [6, 12, 18] {
+            self.primitives.insert(at, self.random.effect(image));
+        }
+        self
     }
 
     /// Adds, removes, replaces or reorders a few primitives and paints them.
@@ -28,19 +42,24 @@ impl ChangingScene {
         let Self {
             random,
             tile,
+            effect_image,
             primitives,
         } = self;
+        let mut new_primitive = |random: &mut Random| match effect_image {
+            Some(image) if random.below(6) == 0 => random.effect(image),
+            _ => random.primitive(*tile),
+        };
         for _ in 0..=random.below(2) {
             let at = random.below(primitives.len() as u32) as usize;
             let other = random.below(primitives.len() as u32) as usize;
             match random.below(4) {
                 0 => primitives.swap(at, other),
-                1 => primitives[at] = random.primitive(*tile),
-                2 => primitives.insert(at, random.primitive(*tile)),
+                1 => primitives[at] = new_primitive(random),
+                2 => primitives.insert(at, new_primitive(random)),
                 _ => drop(primitives.remove(at)),
             }
             if primitives.len() < 12 {
-                primitives.push(random.primitive(*tile));
+                primitives.push(new_primitive(random));
             }
         }
         let mut scene = Scene::default();
@@ -77,15 +96,37 @@ impl Random {
         hsla(self.below(100) as f32 / 100.0, 1.0, 0.5, alpha)
     }
 
-    fn primitive(&mut self, tile: AtlasTile) -> Primitive {
-        let bounds = self.bounds();
-        let content_mask = ContentMask {
+    fn content_mask(&mut self) -> ContentMask<ScaledPixels> {
+        ContentMask {
             bounds: if self.below(3) == 0 {
                 self.bounds()
             } else {
                 scaled_bounds(0.0, 0.0, 128.0, 128.0)
             },
+        }
+    }
+
+    fn effect(&mut self, image: &Rc<EffectImage>) -> Primitive {
+        const FRAME: [u32; 2] = [128, 128];
+        let bounds = self.bounds();
+        let area = [
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0 + 1.0,
+            bounds.size.height.0 + 1.0,
+        ];
+        let effect = match self.below(4) {
+            0 => test_effects::inversion(area, FRAME),
+            1 => test_effects::channel_rotation(area, FRAME),
+            2 => test_effects::image_over(image.clone(), area, FRAME),
+            _ => test_effects::mirror(area, FRAME),
         };
+        PaintCustom::backdrop_effect(Rc::new(effect), self.content_mask()).into()
+    }
+
+    fn primitive(&mut self, tile: AtlasTile) -> Primitive {
+        let bounds = self.bounds();
+        let content_mask = self.content_mask();
         let color = self.color();
         let corner_radii = Corners::all((self.below(12) as f32).into());
         match self.below(5) {

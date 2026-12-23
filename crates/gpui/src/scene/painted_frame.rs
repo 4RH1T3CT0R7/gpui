@@ -1,7 +1,8 @@
 use super::{
-    CompositeGroup, MonochromeSprite, PaintedPath, PolychromeSprite, Quad, Scene, Shadow,
-    SubpixelSprite, Underline,
+    CompositeGroup, DrawOrder, MonochromeSprite, PaintCustom, PaintedPath, PolychromeSprite, Quad,
+    Scene, Shadow, SubpixelSprite, Underline,
 };
+use crate::effect::EffectImages;
 
 /// What a scene painted, kept to tell whether a later scene looks the same.
 #[derive(Default)]
@@ -13,6 +14,8 @@ pub struct PaintedFrame {
     monochrome_sprites: Vec<MonochromeSprite>,
     subpixel_sprites: Vec<SubpixelSprite>,
     polychrome_sprites: Vec<PolychromeSprite>,
+    effects: Vec<(DrawOrder, u64)>,
+    effect_images: EffectImages,
     groups: Vec<CompositeGroup>,
     root_opacity: f32,
 }
@@ -33,6 +36,9 @@ impl PaintedFrame {
         record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
+        self.effects.clear();
+        self.effects.extend(effects(scene));
+        self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
         true
@@ -51,6 +57,9 @@ impl PaintedFrame {
             && self.monochrome_sprites.len() == scene.monochrome_sprites.len()
             && self.subpixel_sprites.len() == scene.subpixel_sprites.len()
             && self.polychrome_sprites.len() == scene.polychrome_sprites.len()
+            && self.effects.len() == scene.customs.len()
+            // An animated effect is often the only difference.
+            && self.effects.iter().copied().eq(effects(scene))
             && self.groups == scene.composite.groups
             && self.quads == scene.quads
             && self.monochrome_sprites == scene.monochrome_sprites
@@ -60,6 +69,13 @@ impl PaintedFrame {
             && self.underlines == scene.underlines
             && self.paths == scene.paths
     }
+}
+
+fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
+    scene
+        .customs
+        .iter()
+        .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
@@ -73,14 +89,25 @@ fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
 }
 
 /// Whether the scene shows content that isn't in it and can change without it.
+///
+/// A backdrop effect doesn't: it can't change once it is painted, and besides that it only
+/// depends on the pixels below it.
 pub(super) fn has_outside_content(scene: &Scene) -> bool {
-    !(scene.customs.is_empty() && scene.surfaces.is_empty() && scene.native_views.is_empty())
+    !(scene
+        .customs
+        .iter()
+        .all(|custom| PaintCustom::effect(custom).is_some())
+        && scene.surfaces.is_empty()
+        && scene.native_views.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Bounds, ContentMask, PaintCustom, ScaledPixels, point, px, size};
+    use crate::{
+        BackdropEffect, Bounds, ContentMask, EffectBinding, EffectBlend, EffectImage, EffectStep,
+        PaintCustom, ScaledPixels, point, px, size, test_effects,
+    };
     use std::rc::Rc;
 
     fn bounds(x: f32) -> Bounds<ScaledPixels> {
@@ -154,6 +181,106 @@ mod tests {
         assert!(painted.record(&faded(0.5)));
         assert!(painted.matches(&faded(0.5)));
         assert!(!painted.matches(&faded(0.25)));
+    }
+
+    #[test]
+    fn a_rebuilt_effect_matches_until_something_in_it_changes() {
+        let image = test_effects::green_image();
+        let with_effect = |image: &Rc<EffectImage>, left, clip| {
+            let mut scene = scene(&[]);
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(test_effects::image_over(
+                    image.clone(),
+                    [left, 0., 8., 8.],
+                    [64, 64],
+                )),
+                ContentMask {
+                    bounds: bounds(clip),
+                },
+            ));
+            scene.finish();
+            scene
+        };
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&with_effect(&image, 0., 0.)));
+        assert!(painted.matches(&with_effect(&image, 0., 0.)));
+        assert!(!painted.matches(&with_effect(&image, 1., 0.)), "moved");
+        assert!(!painted.matches(&with_effect(&image, 0., 1.)), "clipped");
+        assert!(!painted.matches(&scene(&[])), "removed");
+
+        // A dropped image must not lend its address to the next one.
+        drop(image);
+        for _ in 0..8 {
+            let image = test_effects::green_image();
+            assert!(!painted.matches(&with_effect(&image, 0., 0.)), "replaced");
+        }
+    }
+
+    #[test]
+    fn an_effect_matches_only_with_the_same_content() {
+        let with_effect = |change: fn(&mut BackdropEffect)| {
+            let mut effect = test_effects::channel_rotation([0., 0., 8., 8.], [64, 64]);
+            change(&mut effect);
+            let mut scene = scene(&[]);
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(effect),
+                ContentMask { bounds: bounds(0.) },
+            ));
+            scene.finish();
+            scene
+        };
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&with_effect(|_| {})));
+        assert!(painted.matches(&with_effect(|_| {})));
+
+        let changes: [(&str, fn(&mut BackdropEffect)); 8] = [
+            ("texture", |effect| effect.textures[0].size[0] += 1),
+            ("steps", |effect| {
+                effect.steps.pop();
+            }),
+            ("workgroups", |effect| {
+                if let EffectStep::Compute { workgroups, .. } = &mut effect.steps[0] {
+                    workgroups[0] += 1;
+                }
+            }),
+            ("binding", |effect| {
+                if let EffectStep::Compute { bindings, .. } = &mut effect.steps[0] {
+                    bindings[0] = EffectBinding::Texture(0);
+                }
+            }),
+            ("uniform", |effect| {
+                if let EffectStep::Draw { bindings, .. } = &mut effect.steps[1] {
+                    for binding in bindings {
+                        if let EffectBinding::Uniform(values) = binding {
+                            let mut changed = values.to_vec();
+                            changed[0] += 0.5;
+                            *values = changed.into();
+                        }
+                    }
+                }
+            }),
+            ("shader", |effect| {
+                if let EffectStep::Draw { shader, .. } = &mut effect.steps[1] {
+                    shader.source = "another";
+                }
+            }),
+            ("blend", |effect| {
+                if let EffectStep::Draw { blend, .. } = &mut effect.steps[1] {
+                    *blend = match blend {
+                        EffectBlend::Replace => EffectBlend::SourceOver,
+                        EffectBlend::SourceOver => EffectBlend::Replace,
+                    };
+                }
+            }),
+            ("vertices", |effect| {
+                if let EffectStep::Draw { vertices, .. } = &mut effect.steps[1] {
+                    vertices.end += 1;
+                }
+            }),
+        ];
+        for (name, change) in changes {
+            assert!(!painted.matches(&with_effect(change)), "{name}");
+        }
     }
 
     #[test]

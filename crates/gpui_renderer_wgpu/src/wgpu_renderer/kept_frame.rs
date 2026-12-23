@@ -1,4 +1,4 @@
-use super::{Scissor, WgpuRendererCore};
+use super::{Scissor, WgpuRendererCore, effect};
 use anyhow::Result;
 use gpui::{
     Bounds, Corners, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
@@ -65,8 +65,16 @@ impl WgpuRendererCore {
             },
             1,
         );
-        let regions = damage.separate_regions();
-        let changed = regions.iter().map(|region| region.area()).sum::<i64>() as f64;
+        let regions = damage
+            .separate_regions()
+            .into_iter()
+            .map(Bounds::from)
+            .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
+        let regions = effect::cover_reads(scene, &regions, size);
+        let changed = regions
+            .iter()
+            .map(|region| f64::from(region.size.width.0) * f64::from(region.size.height.0))
+            .sum::<f64>();
         let mostly_changed =
             changed >= MOSTLY_CHANGED * f64::from(extent.width) * f64::from(extent.height);
         let last_mostly_changed = std::mem::replace(&mut self.mostly_changed, mostly_changed);
@@ -92,12 +100,6 @@ impl WgpuRendererCore {
                 (KeptFrame::new(device, self.target_format, extent), None)
             }
         };
-        let regions = regions.map(|regions| {
-            regions
-                .into_iter()
-                .map(Bounds::from)
-                .collect::<SmallVec<[_; MAX_DAMAGE_REGIONS]>>()
-        });
         self.render_frame_damaged(
             scene,
             &kept.texture,
@@ -198,10 +200,12 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     use gpui::{
-        AtlasKey, AtlasTile, BgraImage, ChangingScene, ContentMask, Hsla, ImageId,
-        PlatformAtlas as _, PlatformHeadlessRenderer as _, PolychromeSprite, Primitive, Quad,
-        RenderImageParams, ScaledPixels, point, size,
+        AtlasKey, AtlasTile, BackdropEffect, BgraImage, ChangingScene, ContentMask, EffectBinding,
+        EffectStep, Hsla, ImageId, PaintCustom, PlatformAtlas as _, PlatformHeadlessRenderer as _,
+        PolychromeSprite, Primitive, Quad, RenderImageParams, ScaledPixels, point, size,
+        test_effects,
     };
+    use std::rc::Rc;
 
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         size(DevicePixels(width), DevicePixels(height))
@@ -328,6 +332,159 @@ mod tests {
             assert!(partial == full, "frame {frame} differs");
         }
         Ok(())
+    }
+
+    #[test]
+    fn redrawing_changes_matches_redrawing_everything_with_effects() -> Result<()> {
+        let mut renderer = renderer(128, 128)?;
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let (mut partly_drawn, mut skipped) = (0, 0);
+        for seed in 1..=4 {
+            let mut scenes = ChangingScene::new(seed, tile).with_effects();
+            for frame in 0..100 {
+                let scene = scenes.next_frame();
+                let kept = renderer.core.kept_frame.is_some();
+                let runs = renderer.core.effects.runs();
+                let partial = redraw_changes(&mut renderer, &scene)?;
+                let partial_runs = renderer.core.effects.runs() - runs;
+                let full = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
+                let full_runs = renderer.core.effects.runs() - runs - partial_runs;
+                assert!(partial == full, "frame {frame} of seed {seed} differs");
+                if kept && renderer.core.kept_frame.is_some() {
+                    partly_drawn += 1;
+                    skipped += usize::from(partial_runs < full_runs);
+                }
+            }
+        }
+        assert!(
+            partly_drawn > 200 && skipped > 100,
+            "too few frames were drawn in part to compare: {partly_drawn}, {skipped}"
+        );
+        Ok(())
+    }
+
+    fn effect(effect: BackdropEffect, clip: Bounds<ScaledPixels>) -> Primitive {
+        PaintCustom::backdrop_effect(Rc::new(effect), ContentMask { bounds: clip }).into()
+    }
+
+    #[test]
+    fn a_change_redraws_only_the_effects_that_read_it() -> Result<()> {
+        const FRAME: [u32; 2] = [256, 64];
+        let mut renderer = renderer(256, 64)?;
+        let whole = bounds(0.0, 0.0, 256.0, 64.0);
+        // The left effect reads the left half, but only draws the first quarter of it.
+        let make_scene = |left, right| {
+            scene([
+                quad(whole, gpui::white()),
+                quad(bounds(100.0, 8.0, 8.0, 8.0), left),
+                quad(bounds(200.0, 8.0, 8.0, 8.0), right),
+                effect(
+                    test_effects::mirror([0.0, 0.0, 128.0, 64.0], FRAME),
+                    bounds(0.0, 0.0, 32.0, 64.0),
+                ),
+                effect(
+                    test_effects::inversion([144.0, 32.0, 16.0, 16.0], FRAME),
+                    whole,
+                ),
+            ])
+        };
+        keep_frame(&mut renderer, &make_scene(gpui::red(), gpui::red()))?;
+        let mut redraw = |left, right| -> Result<u64> {
+            let scene = make_scene(left, right);
+            let runs = renderer.core.effects.runs();
+            let partial = redraw_changes(&mut renderer, &scene)?;
+            let runs = renderer.core.effects.runs() - runs;
+            assert!(renderer.core.kept_frame.is_some());
+            assert!(partial == renderer.render_scene_to_image(&scene, device_size(256, 64))?);
+            Ok(runs)
+        };
+        assert_eq!(redraw(gpui::red(), gpui::red())?, 0, "nothing changed");
+        assert_eq!(redraw(gpui::red(), gpui::blue())?, 0, "no effect reads it");
+        assert_eq!(
+            redraw(gpui::blue(), gpui::blue())?,
+            1,
+            "one effect reads it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_does_not_read_what_a_later_quad_hides() -> Result<()> {
+        const FRAME: [u32; 2] = [128, 128];
+        let mut renderer = renderer(128, 128)?;
+        // Nothing lies below the left half of the effect, and a quad above it hides that half.
+        let make_scene = |color| {
+            scene([
+                quad(bounds(24.0, 0.0, 8.0, 8.0), color),
+                effect(
+                    test_effects::mirror([0.0, 0.0, 32.0, 32.0], FRAME),
+                    bounds(0.0, 0.0, 128.0, 128.0),
+                ),
+                quad(bounds(0.0, 0.0, 16.0, 32.0), gpui::green()),
+            ])
+        };
+        keep_frame(&mut renderer, &make_scene(gpui::red()))?;
+        let (partial, full) = partial_and_full(&mut renderer, &make_scene(gpui::blue()))?;
+        assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
+    fn effects_that_share_a_pixel_see_each_other_whatever_else_runs() -> Result<()> {
+        const FRAME: [u32; 2] = [128, 128];
+        let mut renderer = renderer(128, 128)?;
+        let whole = bounds(0.0, 0.0, 128.0, 128.0);
+        // Both draw or read column 10, although their bounds only touch. The effect between them in the scene is far
+        // from the change, so it doesn't run in a partial frame.
+        let make_scene = |color| {
+            scene([
+                quad(whole, gpui::white()),
+                quad(bounds(4.0, 4.0, 2.0, 2.0), color),
+                effect(
+                    test_effects::inversion([0.0, 0.0, 10.7, 20.0], FRAME),
+                    whole,
+                ),
+                effect(
+                    test_effects::inversion([60.0, 60.0, 10.0, 10.0], FRAME),
+                    whole,
+                ),
+                effect(test_effects::mirror([10.7, 0.0, 20.0, 20.0], FRAME), whole),
+            ])
+        };
+        keep_frame(&mut renderer, &make_scene(gpui::red()))?;
+        let (partial, full) = partial_and_full(&mut renderer, &make_scene(gpui::blue()))?;
+        assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
+    fn changes_below_an_effect_with_textures_are_joined() {
+        let changes = [0, 40, 90].map(|x| Bounds {
+            origin: point(DevicePixels(x), DevicePixels(0)),
+            size: device_size(8, 8),
+        });
+        let covered = |fills: bool| {
+            let area = [0.0, 0.0, 60.0, 60.0];
+            let mut over = test_effects::channel_rotation(area, [128, 128]);
+            for step in &mut over.steps {
+                if let EffectStep::Compute { bindings, .. } = step {
+                    bindings[0] = EffectBinding::Image(test_effects::green_image());
+                }
+            }
+            if !fills {
+                over = test_effects::image_over(test_effects::green_image(), area, [128, 128]);
+            }
+            let scene = scene([effect(over, bounds(0.0, 0.0, 128.0, 128.0))]);
+            let mut covered = effect::cover_reads(&scene, &changes, device_size(128, 128));
+            covered.sort_by_key(|region| region.left());
+            covered.to_vec()
+        };
+        let joined = Bounds {
+            origin: changes[0].origin,
+            size: device_size(48, 8),
+        };
+        assert_eq!(covered(true), [joined, changes[2]]);
+        assert_eq!(covered(false), changes);
     }
 
     #[test]

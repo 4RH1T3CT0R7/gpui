@@ -1,6 +1,10 @@
-use std::{ops::Range, rc::Rc};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    rc::{Rc, Weak},
+};
 
-use crate::{Bounds, ContentMask, ScaledPixels};
+use crate::{Bounds, ContentMask, ScaledPixels, Scene};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
 ///
@@ -88,7 +92,7 @@ pub enum EffectContents {
 }
 
 /// What an [`EffectStep`] writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectTarget {
     /// The frame. Only draws can target it.
     Frame,
@@ -203,6 +207,122 @@ pub struct PlacedEffect {
     pub clip: ContentMask<ScaledPixels>,
 }
 
+impl PlacedEffect {
+    /// Identifies everything that decides what the effect draws, except the pixels below it.
+    ///
+    /// An image counts by its address, so a key is only good while an [`EffectImages`] of its scene is kept.
+    pub(crate) fn content_key(&self) -> u64 {
+        let Self { effect, clip } = self;
+        let BackdropEffect {
+            bounds,
+            textures,
+            steps,
+        } = &**effect;
+        let mut hasher = DefaultHasher::new();
+        (bounds, clip, textures, steps.len()).hash(&mut hasher);
+        for step in steps {
+            step.hash_content(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
+impl EffectStep {
+    fn hash_content(&self, hasher: &mut impl Hasher) {
+        std::mem::discriminant(self).hash(hasher);
+        let bindings = match self {
+            Self::Compute {
+                shader,
+                entry,
+                bindings,
+                target,
+                workgroups,
+            } => {
+                shader.hash_address(hasher);
+                (entry, target, workgroups).hash(hasher);
+                bindings
+            }
+            Self::Draw {
+                shader,
+                vertex,
+                fragment,
+                bindings,
+                target,
+                blend,
+                vertices,
+                area,
+            } => {
+                shader.hash_address(hasher);
+                (vertex, fragment, target, blend, vertices, area).hash(hasher);
+                bindings
+            }
+        };
+        bindings.len().hash(hasher);
+        for binding in bindings {
+            binding.hash_content(hasher);
+        }
+    }
+}
+
+impl EffectShader {
+    /// The sources are static, and renderers tell them apart by address too.
+    fn hash_address(&self, hasher: &mut impl Hasher) {
+        let Self {
+            label: _,
+            source,
+            half_source,
+        } = self;
+        (source.as_ptr(), half_source.map(str::as_ptr)).hash(hasher);
+    }
+}
+
+impl EffectBinding {
+    fn hash_content(&self, hasher: &mut impl Hasher) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            Self::Frame | Self::LinearSampler | Self::Target => {}
+            Self::Texture(index) => index.hash(hasher),
+            Self::TextureMip(index, mip) => (index, mip).hash(hasher),
+            Self::Image(image) => Rc::as_ptr(image).hash(hasher),
+            Self::Uniform(values) | Self::Storage(values) => {
+                values.len().hash(hasher);
+                for value in values.iter() {
+                    value.to_bits().hash(hasher);
+                }
+            }
+        }
+    }
+}
+
+/// Keeps the addresses of the images in a scene's effects from being reused, but not their contents.
+#[derive(Default)]
+pub(crate) struct EffectImages(Vec<Weak<EffectImage>>);
+
+impl EffectImages {
+    /// Replaces what is kept with the images of `scene`.
+    pub(crate) fn keep(&mut self, scene: &Scene) {
+        self.0.clear();
+        self.0.extend(
+            scene
+                .customs
+                .iter()
+                .filter_map(crate::PaintCustom::effect)
+                .flat_map(|placed| &placed.effect.steps)
+                .flat_map(EffectStep::bindings)
+                .filter_map(|binding| match binding {
+                    EffectBinding::Image(image) => Some(Rc::downgrade(image)),
+                    EffectBinding::Frame
+                    | EffectBinding::Texture(_)
+                    | EffectBinding::TextureMip(..)
+                    | EffectBinding::LinearSampler
+                    | EffectBinding::Uniform(_)
+                    | EffectBinding::Storage(_)
+                    | EffectBinding::Target => None,
+                }),
+        );
+    }
+}
+
 /// Clips `bounds` to `clip` and to a `width` by `height` target, as x, y, width and height in whole pixels.
 pub fn effect_scissor(
     bounds: Bounds<ScaledPixels>,
@@ -255,6 +375,18 @@ pub mod test_effects {
             fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 let color = textureLoad(source, vec2<i32>(position.xy), 0);
                 return vec4<f32>(vec3<f32>(1.0) - color.rgb, 1.0);
+            }
+        ",
+        half_source: None,
+    };
+
+    const MIRROR: EffectShader = EffectShader {
+        label: "test_mirror",
+        source: "
+            @fragment
+            fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                let x = 2.0 * params.area.x + params.area.z - position.x;
+                return textureLoad(source, vec2<i32>(vec2<f32>(ceil(x) - 1.0, position.y)), 0);
             }
         ",
         half_source: None,
@@ -365,6 +497,16 @@ pub mod test_effects {
             bounds: pixels(x, y, width, height),
             textures: Vec::new(),
             steps: vec![draw_over(INVERT, area, frame_size, EffectBinding::Frame)],
+        }
+    }
+
+    /// Swaps the left and the right of what is below `area`, so that most pixels depend on distant ones.
+    pub fn mirror(area: [f32; 4], frame_size: [u32; 2]) -> BackdropEffect {
+        let [x, y, width, height] = area;
+        BackdropEffect {
+            bounds: pixels(x, y, width, height),
+            textures: Vec::new(),
+            steps: vec![draw_over(MIRROR, area, frame_size, EffectBinding::Frame)],
         }
     }
 

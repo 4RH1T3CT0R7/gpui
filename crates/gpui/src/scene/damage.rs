@@ -8,9 +8,9 @@ use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
 use crate::{
-    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, MonochromeSprite, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TransformationMatrix,
-    Underline, point,
+    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintCustom,
+    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite,
+    TransformationMatrix, Underline, effect::EffectImages, point,
 };
 
 /// A rectangle of the render target, in whole device pixels.
@@ -189,6 +189,7 @@ struct Painted {
 pub struct FrameDamage {
     target: Option<FrameTarget>,
     painted: Vec<Painted>,
+    effect_images: EffectImages,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
     /// The buffer about to be drawn into was last drawn that many frames ago.
     recent: VecDeque<Damage>,
@@ -199,6 +200,7 @@ impl FrameDamage {
     pub fn reset(&mut self) {
         self.target = None;
         self.painted = Vec::new();
+        self.effect_images = EffectImages::default();
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
@@ -206,6 +208,9 @@ impl FrameDamage {
     ///
     /// What custom passes, surfaces and native views show isn't part of the scene. A frame
     /// with them is redrawn in full, and so is the one after it.
+    ///
+    /// A changed pixel below a backdrop effect can change everything that the effect draws.
+    /// The regions don't include that. A renderer that draws effects has to add it.
     pub fn advance(
         &mut self,
         scene: &Scene,
@@ -251,6 +256,8 @@ impl FrameDamage {
             }
         }
         self.painted = painted;
+        // Until here the last ones were kept, so that a new image could not have the address of one of them.
+        self.effect_images.keep(scene);
         let mut redraw = Damage::default();
         for frame in &self.recent {
             for &region in frame.regions() {
@@ -361,10 +368,17 @@ fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
                     push(key, &sprite.bounds, &sprite.content_mask, None);
                 }
             }
+            PrimitiveBatch::Customs(range) => painted.extend(
+                scene.customs[range]
+                    .iter()
+                    .filter_map(PaintCustom::effect)
+                    .map(|placed| Painted {
+                        key: key(7, &placed.content_key()),
+                        region: DamageRegion::painted(&placed.effect.bounds, &placed.clip),
+                    }),
+            ),
             // Their content can change while the scene stays the same.
-            PrimitiveBatch::Customs(_)
-            | PrimitiveBatch::Surfaces(_)
-            | PrimitiveBatch::NativeViews(_) => {}
+            PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
         }
     }
     painted
@@ -543,7 +557,7 @@ fn visit_repainted_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PaintCustom;
+    use crate::{BackdropEffect, EffectImage, test_effects};
     use std::rc::Rc;
 
     const TARGET: FrameTarget = FrameTarget {
@@ -1061,38 +1075,45 @@ mod tests {
     }
 
     #[test]
-    fn a_backdrop_effect_discards_the_snapshot_until_regular_frames_resume() {
-        let tile = quad(10.0, 10.0);
-        let mut mixed = Scene::default();
-        mixed.insert_primitive(tile);
-        mixed.insert_primitive(PaintCustom::backdrop_effect(
-            Rc::new(crate::BackdropEffect {
-                bounds: tile.bounds,
-                textures: Vec::new(),
-                steps: Vec::new(),
-            }),
-            tile.content_mask,
-        ));
-        mixed.finish();
+    fn a_backdrop_effect_is_damaged_where_it_draws_when_it_changes() {
+        let image = test_effects::green_image();
+        let with_effect = |effect: Option<BackdropEffect>| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0.0, 10.0));
+            if let Some(effect) = effect {
+                let mut clip = quad(0.0, 0.0).content_mask;
+                clip.bounds.size = crate::size(50.0.into(), 50.0.into());
+                scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+            }
+            scene.finish();
+            scene
+        };
+        let over = |image: &Rc<EffectImage>, left| {
+            let area = [left, 20.0, 40.0, 8.0];
+            Some(test_effects::image_over(image.clone(), area, [100, 100]))
+        };
+        let mut damage = FrameDamage::default();
+        let mut advance = |effect| {
+            damage
+                .advance(&with_effect(effect), &AtlasChanges::default(), TARGET, 1)
+                .bounds
+        };
+        advance(None);
+        assert_eq!(advance(over(&image, 30.0)), region(29, 19, 51, 29), "added");
+        assert!(advance(over(&image, 30.0)).is_empty(), "painted again");
+        assert_eq!(advance(over(&image, 32.0)), region(29, 19, 51, 29), "moved");
+        let other_image = test_effects::green_image();
+        assert_eq!(
+            advance(over(&other_image, 32.0)),
+            region(31, 19, 51, 29),
+            "another image"
+        );
+        assert_eq!(advance(None), region(31, 19, 51, 29), "removed");
 
-        let whole = region(0, 0, 100, 100);
-        for buffers in [0, 1, 3] {
-            let mut damage = FrameDamage::default();
-            advance(&mut damage, &[tile], TARGET, buffers);
-            let expected = if buffers == 0 {
-                DamageRegion::default()
-            } else {
-                whole
-            };
-            for _ in 0..2 {
-                let changes = damage.advance(&mixed, &AtlasChanges::default(), TARGET, buffers);
-                assert_eq!(changes.bounds, expected);
-                assert_eq!(damage.painted.capacity(), 0);
-            }
-            for _ in 0..buffers {
-                assert_eq!(advance(&mut damage, &[tile], TARGET, buffers), whole);
-            }
-            assert!(advance(&mut damage, &[tile], TARGET, buffers).is_empty());
+        // A dropped image must not lend its address to the next one.
+        for _ in 0..8 {
+            let image = test_effects::green_image();
+            assert!(!advance(over(&image, 32.0)).is_empty(), "replaced");
         }
     }
 

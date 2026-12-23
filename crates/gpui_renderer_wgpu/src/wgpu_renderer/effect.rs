@@ -82,6 +82,92 @@ pub(super) struct Frame<'a> {
     pub view: &'a wgpu::TextureView,
     /// The format of `view`.
     pub view_format: wgpu::TextureFormat,
+    /// The part of the frame to redraw. `None` is all of it.
+    pub scissor: Option<Scissor>,
+}
+
+/// Joins `regions` until none overlap and each contains the bounds of every effect that it touches and that reads the
+/// frame.
+///
+/// Such an effect needs the pixels below it again, not the ones that it left there in the last frame, and may change
+/// everything that it draws. One that doesn't read the frame draws each pixel on its own, so any part of it will do.
+/// If it fills textures first, the regions that it draws in are joined too, so that it fills them once.
+pub(super) fn cover_reads(
+    scene: &Scene,
+    regions: &[Bounds<DevicePixels>],
+    size: Size<DevicePixels>,
+) -> SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]> {
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let device_bounds = |[x, y, width, height]: [u32; 4]| {
+        let [x, y, width, height] = [x, y, width, height].map(|side| DevicePixels(side as i32));
+        Bounds::new(gpui::point(x, y), gpui::size(width, height))
+    };
+    let mut reads = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
+    let mut fills = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
+    for placed in scene.customs.iter().filter_map(gpui::PaintCustom::effect) {
+        let Some(drawn) = effect_scissor_in(placed, size, None) else {
+            continue;
+        };
+        let steps = &placed.effect.steps;
+        if steps.iter().any(EffectStep::reads_frame) {
+            let area = effect_scissor(placed.effect.bounds, None, width, height);
+            reads.extend(area.map(device_bounds));
+        } else if steps
+            .iter()
+            .any(|step| step.target() != EffectTarget::Frame)
+        {
+            fills.push(device_bounds(drawn));
+        }
+    }
+    let mut covered = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
+    for &region in regions {
+        let mut region = region;
+        loop {
+            // A region that grew can reach what it missed before.
+            if let Some(read) = reads
+                .iter()
+                .find(|read| region.intersects(read) && region.union(read) != region)
+            {
+                region = region.union(read);
+            } else if let Some(at) = covered.iter().position(|other| {
+                other.intersects(&region)
+                    || fills
+                        .iter()
+                        .any(|fill| fill.intersects(other) && fill.intersects(&region))
+            }) {
+                region = region.union(&covered.swap_remove(at));
+            } else {
+                break;
+            }
+        }
+        covered.push(region);
+    }
+    covered
+}
+
+/// The pixels in `scissor` that the effect may draw, or in the whole frame.
+pub(super) fn effect_scissor_in(
+    placed: &PlacedEffect,
+    size: Size<DevicePixels>,
+    scissor: Option<Scissor>,
+) -> Option<[u32; 4]> {
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let drawn = effect_scissor(placed.effect.bounds, Some(&placed.clip), width, height)?;
+    clip_scissor(drawn, scissor)
+}
+
+/// The part of a rectangle, given as x, y, width and height, that is in `scissor`.
+pub(super) fn clip_scissor(
+    [x, y, width, height]: [u32; 4],
+    scissor: Option<Scissor>,
+) -> Option<[u32; 4]> {
+    let Some((clip_x, clip_y, clip_width, clip_height)) = scissor else {
+        return Some([x, y, width, height]);
+    };
+    let (left, top) = (x.max(clip_x), y.max(clip_y));
+    let right = (x + width).min(clip_x + clip_width);
+    let bottom = (y + height).min(clip_y + clip_height);
+    (left < right && top < bottom).then(|| [left, top, right - left, bottom - top])
 }
 
 /// The state of one effect while a group of effects runs.
@@ -132,15 +218,19 @@ enum Resource {
 
 /// Splits effects that follow each other into groups in which no effect reads what another draws.
 pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffect>> {
+    // Two effects can share a pixel at an edge even if their bounds don't meet.
+    let pixels = |placed: &PlacedEffect| {
+        let bounds = placed.effect.bounds;
+        Bounds::from_corners(
+            gpui::point(bounds.left().floor(), bounds.top().floor()),
+            gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
+        )
+    };
     let mut groups: Vec<Vec<&PlacedEffect>> = Vec::new();
     for &placed in effects {
-        let bounds = &placed.effect.bounds;
+        let bounds = pixels(placed);
         match groups.last_mut() {
-            Some(group)
-                if group
-                    .iter()
-                    .all(|other| !other.effect.bounds.intersects(bounds)) =>
-            {
+            Some(group) if group.iter().all(|other| !pixels(other).intersects(&bounds)) => {
                 group.push(placed)
             }
             _ => groups.push(vec![placed]),
@@ -248,6 +338,12 @@ impl Effects {
     fn clear_views(&mut self) {
         self.groups.clear();
         self.views.clear();
+    }
+
+    /// How many groups of effects ran so far.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn runs(&self) -> u64 {
+        self.run
     }
 
     /// Drops the textures that are only needed while a frame is drawn.
@@ -826,7 +922,8 @@ impl Effects {
                     Some(&run.placed.clip),
                     frame.texture.width(),
                     frame.texture.height(),
-                );
+                )
+                .and_then(|drawn| clip_scissor(drawn, frame.scissor));
                 if let Some(scissor) = scissor {
                     let sources = run.sources(snapshot);
                     self.encode_draw(device, &mut pass, step, scissor, &sources)?;
@@ -1615,16 +1712,30 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_frame_with_an_effect_is_drawn_in_full() -> anyhow::Result<()> {
+    fn a_damaged_corner_redraws_everything_that_the_effect_draws() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
-        renderer.render_scene(&scene(gpui::red(), 64.), size())?;
+        let scene = |corner| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(quad(8., 8., 4., 4., corner));
+            paint(
+                &mut scene,
+                test_effects::mirror([8., 8., 48., 48.], SIZE),
+                64.,
+            );
+            scene.finish();
+            scene
+        };
+        renderer.render_scene(&scene(gpui::red()), size())?;
         let damage = Bounds {
             origin: gpui::point(DevicePixels(0), DevicePixels(0)),
             size: gpui::size(DevicePixels(12), DevicePixels(12)),
         };
-        renderer.render_scene_damaged(&scene(gpui::blue(), 64.), size(), Some(damage))?;
+        let blue = scene(gpui::blue());
+        renderer.render_scene_damaged(&blue, size(), Some(damage))?;
         let damaged = renderer.read_image()?;
-        let full = renderer.render_scene_to_image(&scene(gpui::blue(), 64.), size())?;
+        assert_eq!(pixel(&damaged, 54, 10), BLUE);
+        let full = renderer.render_scene_to_image(&blue, size())?;
         assert!(damaged == full);
         Ok(())
     }
