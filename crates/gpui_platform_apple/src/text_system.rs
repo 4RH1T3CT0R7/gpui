@@ -40,8 +40,8 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink,
     Pixels, PlatformTextSystem, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph,
-    ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, point, px, size,
-    swap_rgba_pa_to_bgra,
+    ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, UNSMOOTHED_GLYPH, point, px,
+    size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
@@ -781,13 +781,24 @@ impl AppleTextSystem {
                 let subpixel_shift = params
                     .subpixel_variant
                     .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
-                if cfg!(target_os = "macos") && params.dilation > 0 {
+                if params.dilation == UNSMOOTHED_GLYPH {
+                    cx.set_should_smooth_fonts(false);
+                    cx.set_gray_fill_color(0.0, 1.0);
+                } else if cfg!(target_os = "macos") && params.dilation > 0 {
                     let luminance = params.dilation as f64 * 0.25;
                     cx.set_should_smooth_fonts(true);
                     cx.set_gray_fill_color(luminance, 1.0);
                 } else {
                     cx.set_gray_fill_color(0.0, 1.0);
                 }
+                // Core Graphics snaps color bitmaps to whole pixels. When the bottom edge falls
+                // halfway, it rounds up for text drawn above the origin and down at the origin.
+                // Lift the baseline a little so a cached glyph lands where a line of text would.
+                let lift = if params.is_emoji {
+                    1. / (1024. * params.scale_factor as CGFloat)
+                } else {
+                    0.
+                };
                 self.sized_fonts.with(
                     params.font_id,
                     params.font_size,
@@ -797,7 +808,7 @@ impl AppleTextSystem {
                             &[params.glyph_id.0 as CGGlyph],
                             &[CGPoint::new(
                                 (subpixel_shift.x / params.scale_factor) as CGFloat,
-                                (subpixel_shift.y / params.scale_factor) as CGFloat,
+                                (subpixel_shift.y / params.scale_factor) as CGFloat + lift,
                             )],
                             cx,
                         )
@@ -2061,6 +2072,85 @@ mod tests {
         params.dilation = 3;
         rasterize(&params);
         assert_eq!(rasterize(&original), first);
+    }
+
+    #[test]
+    fn test_unsmoothed_glyphs_are_thinner() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let ink = |dilation| {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: fonts.glyph_for_char(font_id, 'o').unwrap(),
+                font_size: px(13.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let (_, bitmap) = fonts.rasterize_glyph(&params, bounds).unwrap();
+            bitmap.iter().map(|&a| a as u32).sum::<u32>()
+        };
+        assert!(ink(gpui::UNSMOOTHED_GLYPH) > 0);
+        assert!(ink(gpui::UNSMOOTHED_GLYPH) <= ink(0));
+        assert!(ink(gpui::UNSMOOTHED_GLYPH) < ink(4));
+    }
+
+    #[test]
+    fn test_emoji_sit_where_a_line_of_text_puts_them() {
+        let fonts = AppleTextSystem::new();
+        let text = "😀";
+        let system_font = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let run = FontRun {
+            len: text.len(),
+            font_id: system_font,
+        };
+        let line = fonts.layout_line(text, px(26.), &[run]);
+        let (font_id, glyph) = (line.runs[0].font_id, &line.runs[0].glyphs[0]);
+        assert!(glyph.is_emoji);
+        let glyph_id = glyph.id;
+        for font_size in [12., 13., 15., 18., 22., 26., 30., 32.] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(font_size),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let (size, bitmap) = fonts.rasterize_glyph(&params, bounds).unwrap();
+            let rows = |bitmap: &[u8], width: usize| {
+                bitmap
+                    .chunks_exact(width * 4)
+                    .rposition(|row| row.chunks_exact(4).any(|pixel| pixel[3] > 0))
+                    .unwrap() as i32
+            };
+            let last = rows(&bitmap, size.width.0 as usize) + bounds.origin.y.0;
+
+            const SIDE: usize = 128;
+            const BASELINE: i32 = 32;
+            let mut context = crate::text_system::glyph_context(None, SIDE, SIDE, true);
+            context.scale(2., 2.);
+            let native = fonts.state.read().fonts[font_id.0]
+                .font
+                .native_font()
+                .clone_with_font_size(font_size as f64);
+            native.draw_glyphs(
+                &[glyph_id.0 as _],
+                &[core_graphics::geometry::CGPoint::new(
+                    8.,
+                    BASELINE as f64 / 2.,
+                )],
+                context.clone(),
+            );
+            let line = rows(context.data(), SIDE) - (SIDE as i32 - BASELINE);
+            assert_eq!(last, line, "{font_size}");
+        }
     }
 
     #[test]
