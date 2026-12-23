@@ -82,8 +82,11 @@ const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
 fn scene_depth_format(scene: &Scene, depth_scale: f32) -> wgpu::TextureFormat {
     // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
     // quantize together. Keep adjacent ordering depths at least two steps apart.
-    // Custom passes are compiled before their scene is complete and use depth32.
-    if scene.customs.is_empty() && depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP {
+    // Custom passes are compiled before their scene is complete and use depth32;
+    // backdrop effects run outside the main depth pass and do not need depth32.
+    if scene.customs.iter().all(|custom| custom.effect().is_some())
+        && depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP
+    {
         DEPTH16_FORMAT
     } else {
         DEPTH32_FORMAT
@@ -7428,6 +7431,106 @@ fn fs_main() -> @location(0) vec4<f32> {
             compilations_before_custom
         );
 
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn backdrop_effect_keeps_depth16_and_skips_pipeline_rebuilds() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(64, 48);
+        let clip = ContentMask {
+            bounds: Bounds {
+                origin: Point::new(0.0.into(), 0.0.into()),
+                size: Size::new(64.0.into(), 48.0.into()),
+            },
+        };
+
+        let mut plain_scene = Scene::default();
+        plain_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        plain_scene.finish();
+        renderer.render_scene(&plain_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        assert_eq!(
+            renderer.core.resources.pipelines.depth_format,
+            DEPTH16_FORMAT
+        );
+        let compilations = renderer.core.pipeline_compilations;
+
+        let mut effect_scene = Scene::default();
+        effect_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        effect_scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            std::rc::Rc::new(gpui::test_effects::inversion(
+                [8.0, 8.0, 48.0, 32.0],
+                [64, 48],
+            )),
+            clip,
+        ));
+        let mut front = composite_quad(24.0, 16.0, 16.0, 16.0);
+        front.background = gpui::rgb(0x00ff00).into();
+        front.border_color = gpui::rgb(0x00ff00).into();
+        effect_scene.insert_primitive(front);
+        effect_scene.finish();
+
+        let image = renderer.render_scene_to_image(&effect_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        assert_eq!(
+            renderer.core.resources.pipelines.depth_format,
+            DEPTH16_FORMAT
+        );
+        assert_eq!(renderer.core.pipeline_compilations, compilations);
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        assert_eq!(pixel(2, 2), [0, 0, 255, 255]);
+        assert_eq!(pixel(12, 12), [255, 255, 0, 255]);
+        assert_eq!(pixel(30, 22), [0, 255, 0, 255]);
+
+        // Returning to a scene without backdrop effects does not rebuild pipelines.
+        renderer.render_scene(&plain_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        assert_eq!(renderer.core.pipeline_compilations, compilations);
+
+        // A real custom pass still switches to Depth32Float.
+        let mut custom_scene = Scene::default();
+        let uniforms = [0.0; 4];
+        renderer.paint_custom(
+            &mut custom_scene,
+            CustomPass {
+                bounds: clip.bounds,
+                content_mask: clip,
+                source: r#"
+struct Uniforms {
+    values: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(positions[index], 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.values.x, 0.0, 0.0, 1.0);
+}
+"#,
+                vertex: "vs_main",
+                fragment: "fs_main",
+                uniforms: &uniforms,
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        custom_scene.finish();
+        renderer.render_scene(&custom_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        assert_eq!(
+            renderer.core.resources.pipelines.depth_format,
+            DEPTH32_FORMAT
+        );
         Ok(())
     }
 
