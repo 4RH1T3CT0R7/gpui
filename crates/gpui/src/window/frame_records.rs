@@ -324,7 +324,7 @@ pub(crate) struct FrameRecord {
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
     /// Consecutive recycles where each lane of this pooled child record was oversized at low usage.
-    low_usage_frames: [u8; 10],
+    low_usage_frames: [u8; 11],
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +332,7 @@ struct RecordUsage {
     hitboxes: usize,
     mouse_listeners: usize,
     paint_operations: usize,
+    primitives: usize,
     monochrome_sprites: usize,
     subpixel_sprites: usize,
     dispatch_nodes: usize,
@@ -347,6 +348,7 @@ impl FrameRecord {
             hitboxes: self.hitboxes.len(),
             mouse_listeners: self.mouse_listeners.len(),
             paint_operations: self.paint_operations.operations.len(),
+            primitives: self.paint_operations.primitives.len(),
             monochrome_sprites: self.paint_operations.monochrome_sprites.len(),
             subpixel_sprites: self.paint_operations.subpixel_sprites.len(),
             dispatch_nodes: self.dispatch_nodes.len(),
@@ -388,39 +390,44 @@ impl FrameRecord {
             &mut counters[2],
         );
         shrink_lane(
+            &mut self.paint_operations.primitives,
+            usage.primitives,
+            &mut counters[3],
+        );
+        shrink_lane(
             &mut self.paint_operations.monochrome_sprites,
             usage.monochrome_sprites,
-            &mut counters[3],
+            &mut counters[4],
         );
         shrink_lane(
             &mut self.paint_operations.subpixel_sprites,
             usage.subpixel_sprites,
-            &mut counters[4],
+            &mut counters[5],
         );
         shrink_lane(
             &mut self.dispatch_nodes,
             usage.dispatch_nodes,
-            &mut counters[5],
+            &mut counters[6],
         );
         shrink_lane(
             &mut self.element_states,
             usage.element_states,
-            &mut counters[6],
+            &mut counters[7],
         );
         shrink_lane(
             &mut self.layout_scopes,
             usage.layout_scopes,
-            &mut counters[7],
+            &mut counters[8],
         );
         shrink_lane(
             &mut self.prepaint_children,
             usage.prepaint_children,
-            &mut counters[8],
+            &mut counters[9],
         );
         shrink_lane(
             &mut self.paint_children,
             usage.paint_children,
-            &mut counters[9],
+            &mut counters[10],
         );
     }
 }
@@ -430,6 +437,7 @@ struct RootRecordRetention {
     hitboxes: BufferRetention,
     mouse_listeners: BufferRetention,
     paint_operations: BufferRetention,
+    primitives: BufferRetention,
     monochrome_sprites: BufferRetention,
     subpixel_sprites: BufferRetention,
     dispatch_nodes: BufferRetention,
@@ -440,6 +448,7 @@ struct RootRecordRetention {
     pending_hitboxes: Option<usize>,
     pending_mouse_listeners: Option<usize>,
     pending_paint_operations: Option<usize>,
+    pending_primitives: Option<usize>,
     pending_monochrome_sprites: Option<usize>,
     pending_subpixel_sprites: Option<usize>,
     pending_dispatch_nodes: Option<usize>,
@@ -503,6 +512,13 @@ impl RootRecordRetention {
             &mut self.paint_operations,
             &mut self.pending_paint_operations,
             usage.paint_operations,
+        );
+        Self::shrink_lane(
+            &mut record.paint_operations.primitives,
+            other.map_or(0, |r| r.paint_operations.primitives.capacity()),
+            &mut self.primitives,
+            &mut self.pending_primitives,
+            usage.primitives,
         );
         Self::shrink_lane(
             &mut record.paint_operations.monochrome_sprites,
@@ -2812,6 +2828,7 @@ mod tests {
             hitboxes: 0,
             mouse_listeners: 0,
             paint_operations: 0,
+            primitives: 0,
             monochrome_sprites: 0,
             subpixel_sprites: 0,
             dispatch_nodes: 0,
@@ -2847,6 +2864,7 @@ mod tests {
             hitboxes: 0,
             mouse_listeners: 0,
             paint_operations: 0,
+            primitives: 0,
             monochrome_sprites: 0,
             subpixel_sprites: 0,
             dispatch_nodes: 0,

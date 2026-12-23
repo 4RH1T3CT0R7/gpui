@@ -800,8 +800,10 @@ impl Scene {
         let mut operations = recorded.operations.as_slice();
         while let [operation, rest @ ..] = operations {
             match operation {
-                PaintOperation::Primitive(primitive) => {
-                    self.try_insert_primitive(Cow::Borrowed(primitive), None);
+                PaintOperation::Primitives(range) => {
+                    for primitive in &recorded.primitives[range.as_range()] {
+                        self.try_insert_primitive(Cow::Borrowed(primitive), None);
+                    }
                     operations = rest;
                 }
                 PaintOperation::MonochromeSprites(range) => {
@@ -822,7 +824,7 @@ impl Scene {
                     operations = rest;
                 }
                 PaintOperation::FlatLayer(header) => {
-                    let body_len = header.len;
+                    let body_len = header.len as usize;
                     if self.layer_stack.is_empty() && !self.composite.recording {
                         if body_len > 0 {
                             let order = self.primitive_bounds.insert(
@@ -832,8 +834,10 @@ impl Scene {
                             );
                             for op in &rest[..body_len] {
                                 match op {
-                                    PaintOperation::Primitive(primitive) => {
-                                        self.push_primitive(primitive, order);
+                                    PaintOperation::Primitives(range) => {
+                                        for primitive in &recorded.primitives[range.as_range()] {
+                                            self.push_primitive(primitive, order);
+                                        }
                                     }
                                     PaintOperation::MonochromeSprites(range) => {
                                         let sprites =
@@ -903,8 +907,9 @@ impl Scene {
         self.push_layer();
         for operation in body {
             match operation {
-                PaintOperation::Primitive(primitive) => {
-                    self.layer_primitives.push(primitive.clone())
+                PaintOperation::Primitives(range) => {
+                    let primitives = &recorded.primitives[range.as_range()];
+                    self.layer_primitives.extend_from_slice(primitives);
                 }
                 PaintOperation::MonochromeSprites(range) => {
                     let sprites = &recorded.monochrome_sprites[range.as_range()];
@@ -1482,17 +1487,18 @@ pub(crate) struct FlatLayerHeader {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// The number of operations in the layer, where a run of sprites is one.
-    len: usize,
+    /// The number of operations in the layer, where a run of primitives or sprites is one.
+    len: u32,
 }
 
 /// Paint operations in exact paint order.
 ///
-/// Almost every primitive of a typical view is a glyph. Runs of them are stored apart from
-/// the other operations, so that they take no more memory than the sprite itself, are copied
-/// into the scene together and cost nothing to drop.
+/// Primitives and runs of glyphs are stored apart from the operation stream so every entry in
+/// `operations` stays compact, contiguous runs are copied into the scene together, and sprite
+/// slices cost nothing to drop.
 pub(crate) struct PaintOperations<C = ()> {
     pub(crate) operations: Vec<PaintOperation<C>>,
+    pub(crate) primitives: Vec<Primitive>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) subpixel_sprites: Vec<SubpixelSprite>,
 }
@@ -1501,6 +1507,7 @@ impl<C> Default for PaintOperations<C> {
     fn default() -> Self {
         Self {
             operations: Vec::new(),
+            primitives: Vec::new(),
             monochrome_sprites: Vec::new(),
             subpixel_sprites: Vec::new(),
         }
@@ -1511,10 +1518,12 @@ impl<C> PaintOperations<C> {
     pub(crate) fn clear(&mut self) {
         let Self {
             operations,
+            primitives,
             monochrome_sprites,
             subpixel_sprites,
         } = self;
         operations.clear();
+        primitives.clear();
         monochrome_sprites.clear();
         subpixel_sprites.clear();
     }
@@ -1530,7 +1539,18 @@ impl<C> PaintOperations<C> {
                 self.subpixel_sprites.push(sprite);
                 SubpixelSprite::end_run(self, 1);
             }
-            primitive => self.operations.push(PaintOperation::Primitive(primitive)),
+            primitive => {
+                self.primitives.push(primitive);
+                let end = self.primitives.len() as u32;
+                if let Some(PaintOperation::Primitives(run)) = self.operations.last_mut() {
+                    run.end = end;
+                } else {
+                    self.operations.push(PaintOperation::Primitives(SpriteRun {
+                        start: end - 1,
+                        end,
+                    }));
+                }
+            }
         }
     }
 
@@ -1551,19 +1571,26 @@ impl<C> PaintOperations<C> {
 
     /// The atlas tiles of all sprites, in no particular order.
     pub(crate) fn tiles(&self) -> impl Iterator<Item = AtlasTile> + '_ {
-        let others = self
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => Some(sprite.tile),
-                PaintOperation::AnimatedSprite(animated) => Some(animated.0.tile),
-                _ => None,
-            });
+        let polychrome = self.primitives.iter().filter_map(|primitive| {
+            if let Primitive::PolychromeSprite(sprite) = primitive {
+                Some(sprite.tile)
+            } else {
+                None
+            }
+        });
+        let animated = self.operations.iter().filter_map(|operation| {
+            if let PaintOperation::AnimatedSprite(animated) = operation {
+                Some(animated.0.tile)
+            } else {
+                None
+            }
+        });
         self.monochrome_sprites
             .iter()
             .map(|sprite| sprite.tile)
             .chain(self.subpixel_sprites.iter().map(|sprite| sprite.tile))
-            .chain(others)
+            .chain(polychrome)
+            .chain(animated)
     }
 
     pub(crate) fn push_layer(&mut self) -> OpenLayer {
@@ -1583,6 +1610,7 @@ impl<C> PaintOperations<C> {
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.operations.capacity()
+            + self.primitives.capacity()
             + self.monochrome_sprites.capacity()
             + self.subpixel_sprites.capacity()
     }
@@ -1700,8 +1728,8 @@ impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
 
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C> {
-    /// Any primitive but the sprites that are kept in runs.
-    Primitive(Primitive),
+    /// A contiguous run of non-glyph primitives stored in `PaintOperations::primitives`.
+    Primitives(SpriteRun),
     MonochromeSprites(SpriteRun),
     SubpixelSprites(SpriteRun),
     AnimatedSprite(Box<(MonochromeSprite, SpriteAnimation)>),
@@ -1805,8 +1833,9 @@ impl OpenLayer {
 
     #[inline]
     fn finish<C>(self, operations: &mut [PaintOperation<C>]) {
-        if self.flat {
-            let len = operations.len() - self.start_ix - 1;
+        if self.flat
+            && let Ok(len) = u32::try_from(operations.len() - self.start_ix - 1)
+        {
             operations[self.start_ix] = PaintOperation::FlatLayer(FlatLayerHeader {
                 bounds: self.bounds,
                 max_kind: self.max_kind,
@@ -4849,5 +4878,127 @@ mod tests {
             assert!(Weak::ptr_eq(&tiles, &Arc::downgrade(&second.tiles)));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn paint_operation_is_compact_and_replays_merged_primitives_and_flat_layers() {
+        assert!(
+            std::mem::size_of::<PaintOperation<u64>>() <= 32,
+            "PaintOperation<u64> grew to {} bytes",
+            std::mem::size_of::<PaintOperation<u64>>()
+        );
+        assert!(
+            std::mem::size_of::<FlatLayerHeader>() <= 24,
+            "FlatLayerHeader grew to {} bytes",
+            std::mem::size_of::<FlatLayerHeader>()
+        );
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(10.), ScaledPixels(20.)),
+            size: size(ScaledPixels(30.), ScaledPixels(40.)),
+        };
+        let mask = ContentMask { bounds };
+        let make_tile = |id: u32, kind: crate::AtlasTextureKind| AtlasTile {
+            texture_id: AtlasTextureId { index: 0, kind },
+            tile_id: crate::TileId(id),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        let mono_tile = make_tile(1, crate::AtlasTextureKind::Monochrome);
+        let poly_tile = make_tile(2, crate::AtlasTextureKind::Polychrome);
+        let anim_tile = make_tile(3, crate::AtlasTextureKind::Monochrome);
+        let quad = Quad {
+            order: 0,
+            bounds,
+            content_mask: mask,
+            background: crate::black().into(),
+            ..Default::default()
+        };
+        let shadow = Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(4.),
+            bounds,
+            shape_bounds: bounds,
+            content_mask: mask,
+            color: crate::black(),
+            corner_radii: Corners::default(),
+            shape_corner_radii: Corners::default(),
+            inset: Default::default(),
+            corner_curve: Default::default(),
+            pad: 0,
+        };
+        let mono = MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: mono_tile,
+            bounds,
+            content_mask: mask,
+            color: crate::white(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let poly = PolychromeSprite {
+            order: 0,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask: mask,
+            corner_radii: Corners::default(),
+            tile: poly_tile,
+            corner_curve: Default::default(),
+            pad: 0,
+        };
+        let anim_sprite = MonochromeSprite {
+            tile: anim_tile,
+            ..mono
+        };
+        let timed = TimedTransformation::new(Duration::from_secs(1)).to(
+            crate::Transformation::translate(point(crate::px(50.), crate::px(0.))),
+        );
+        let anim = SpriteAnimation::new(timed, point(crate::px(4.), crate::px(4.)), 1.);
+
+        let mut ops: PaintOperations = PaintOperations::default();
+        ops.push_primitive(quad.into());
+        ops.push_primitive(shadow.into());
+        ops.push_primitive(mono.into());
+        let mut layer = ops.push_layer();
+        layer.record_primitive(&quad.into(), bounds);
+        ops.push_primitive(quad.into());
+        layer.record_primitive(&shadow.into(), bounds);
+        ops.push_primitive(shadow.into());
+        layer.record_primitive(&mono.into(), bounds);
+        ops.push_primitive(mono.into());
+        ops.pop_layer(Some(layer));
+        ops.push_primitive(poly.into());
+        ops.push_animated_sprite(anim_sprite, anim);
+
+        // Consecutive non-sprite primitives merge into one Primitives op both outside and inside FlatLayer.
+        assert_eq!(ops.primitives.len(), 5);
+        assert!(matches!(
+            ops.operations.as_slice(),
+            [
+                PaintOperation::Primitives(SpriteRun { start: 0, end: 2 }),
+                PaintOperation::MonochromeSprites(SpriteRun { start: 0, end: 1 }),
+                PaintOperation::FlatLayer(FlatLayerHeader { len: 2, .. }),
+                PaintOperation::Primitives(SpriteRun { start: 2, end: 4 }),
+                PaintOperation::MonochromeSprites(SpriteRun { start: 1, end: 2 }),
+                PaintOperation::EndLayer,
+                PaintOperation::Primitives(SpriteRun { start: 4, end: 5 }),
+                PaintOperation::AnimatedSprite(_),
+            ]
+        ));
+
+        let tiles: Vec<_> = ops.tiles().collect();
+        assert_eq!(tiles.len(), 4);
+        assert!(tiles.contains(&mono_tile));
+        assert!(tiles.contains(&poly_tile));
+        assert!(tiles.contains(&anim_tile));
+
+        let mut replayed = Scene::default();
+        replayed.replay_operations(&ops, &mut |_, _| {});
+        replayed.finish();
+        assert_eq!(replayed.quads.len(), 2);
+        assert_eq!(replayed.shadows.len(), 2);
+        assert_eq!(replayed.monochrome_sprites.len(), 3);
+        assert_eq!(replayed.polychrome_sprites.len(), 1);
     }
 }
