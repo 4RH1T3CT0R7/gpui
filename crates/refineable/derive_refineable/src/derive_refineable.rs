@@ -412,7 +412,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
             ),*
         }
 
-        impl #impl_generics Refineable for #ident #ty_generics
+        impl #impl_generics ::refineable::Refineable for #ident #ty_generics
             #where_clause
         {
             type Refinement = #refinement_ident #ty_generics;
@@ -440,7 +440,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
             }
         }
 
-        impl #impl_generics Refineable for #refinement_ident #ty_generics
+        impl #impl_generics ::refineable::Refineable for #refinement_ident #ty_generics
             #where_clause
         {
             type Refinement = #refinement_ident #ty_generics;
