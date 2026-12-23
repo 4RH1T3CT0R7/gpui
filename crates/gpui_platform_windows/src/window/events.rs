@@ -871,47 +871,58 @@ impl WindowsWindowInner {
             return Some(0);
         }
         let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        self.handle_ime_composition_inner(
+            lparam,
+            |kind| parse_ime_composition_string(*ctx, kind),
+            || {
+                let pos = retrieve_composition_cursor_position(*ctx);
+                should_use_ime_cursor_position(*ctx, pos).then_some(pos)
+            },
+        )
     }
 
-    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
+    pub(super) fn handle_ime_composition_inner(
+        &self,
+        lparam: LPARAM,
+        read_string: impl Fn(IME_COMPOSITION_STRING) -> Option<Vec<u16>>,
+        read_cursor: impl FnOnce() -> Option<usize>,
+    ) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             self.state.ime_composing.set(false);
-            // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+            // An IME can cancel after the field ended composition and selected
+            // other text. An empty replacement with no range would delete it.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if let Some(marked) = input_handler.marked_text_range() {
+                    input_handler.replace_text_in_range(Some(marked), "");
+                }
             })?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 self.state.ime_composing.set(false);
-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                let comp_result = read_string(GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
                     input_handler
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                let comp_string = read_string(GCS_COMPSTR)?;
                 self.state.ime_composing.set(!comp_string.is_empty());
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
-                        } else {
-                            comp_string.len()
-                        };
+                        let pos = read_cursor().unwrap_or(comp_string.len());
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(
-                        None,
-                        &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
-                    );
+                    if !comp_string.is_empty() || input_handler.marked_text_range().is_some() {
+                        input_handler.replace_and_mark_text_in_range(
+                            None,
+                            &String::from_utf16_lossy(&comp_string),
+                            caret_pos,
+                        );
+                    }
                 })?;
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {

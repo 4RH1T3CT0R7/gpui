@@ -626,6 +626,162 @@ impl InputHandler for Commit {
     }
 }
 
+#[test]
+fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (clears, missing, composing, committed, combined) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let edit = |flags: u32, text: Option<&str>, marked: Option<Range<usize>>| {
+                let (send, mut edits) = mpsc::unbounded();
+                // The field either still marks "kana" or has ended composition
+                // and selected "ABC" before the IME clears its text.
+                let repeat_cancel = text == Some("") && marked.is_none();
+                let field = TextInput {
+                    send,
+                    text: "kanaABCDE".encode_utf16().collect(),
+                    selected: if marked.is_some() { 4..4 } else { 4..7 },
+                    marked,
+                };
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                // Supply IMM's response independently of installed input methods.
+                let handled = inner.handle_ime_composition_inner(
+                    LPARAM(flags as isize),
+                    |kind| {
+                        assert_ne!(kind.0 & flags, 0);
+                        if kind == GCS_COMPSTR && flags & GCS_RESULTSTR.0 != 0 {
+                            return Some(Vec::new());
+                        }
+                        text.map(|text| text.encode_utf16().collect())
+                    },
+                    || None,
+                );
+                if repeat_cancel {
+                    inner.handle_msg(hwnd, WM_IME_COMPOSITION, WPARAM(0), LPARAM(0));
+                }
+                inner.handle_msg(hwnd, WM_CHAR, WPARAM('Ж' as usize), LPARAM(1));
+                let mut changes = Vec::new();
+                while let Ok(change) = edits.try_recv() {
+                    changes.push(change);
+                }
+                (handled, changes)
+            };
+            (
+                [0, GCS_COMPSTR.0]
+                    .map(|flags| [Some(0..4), None].map(|marked| edit(flags, Some(""), marked))),
+                edit(GCS_COMPSTR.0, None, None),
+                edit(GCS_COMPSTR.0, Some("新"), None),
+                edit(GCS_RESULTSTR.0, Some("新"), None),
+                edit(GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some("新"), Some(0..4)),
+            )
+        },
+    )?;
+    for [active, ended] in clears {
+        assert_eq!(active.0, Some(0));
+        assert_eq!(active.1, ["ABCDE", "ЖABCDE"]);
+        assert_eq!(ended.0, Some(0));
+        assert_eq!(ended.1, ["kanaЖDE"]);
+    }
+    assert_eq!(missing.0, None);
+    assert_eq!(missing.1, ["kanaЖDE"]);
+    assert_eq!(composing.0, Some(0));
+    assert_eq!(composing.1, ["kana新DE", "kanaЖDE"]);
+    assert_eq!(committed.0, Some(0));
+    assert_eq!(committed.1, ["kana新DE", "kana新ЖDE"]);
+    assert_eq!(combined.0, Some(0));
+    assert_eq!(combined.1, ["新ABCDE", "新ЖABCDE"]);
+    Ok(())
+}
+
+struct TextInput {
+    send: mpsc::UnboundedSender<String>,
+    text: Vec<u16>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+}
+
+impl InputHandler for TextInput {
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        let range = range
+            .or(self.marked.take())
+            .unwrap_or(self.selected.clone());
+        let end = range.start + text.encode_utf16().count();
+        self.text.splice(range, text.encode_utf16());
+        self.selected = end..end;
+        let _ = self
+            .send
+            .unbounded_send(String::from_utf16(&self.text).unwrap());
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.selected.clone(),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.replace_text_in_range(range, text, window, cx);
+        let end = self.selected.end;
+        self.marked = (!text.is_empty()).then(|| end - text.encode_utf16().count()..end);
+    }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.marked = None;
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
 /// Returns the effect that each step answered and the input events that the window got.
 fn drag_over_window(
