@@ -9,7 +9,6 @@ use std::{
     num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
-    str::FromStr,
     sync::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
@@ -1779,11 +1778,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             {
                 let hdrop = HDROP(idata.u.hGlobal.0);
                 let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
+                with_file_names(hdrop, |name| paths.push(PathBuf::from(name)));
                 ReleaseStgMedium(&mut idata);
                 if !paths.is_empty() {
                     self.1.set(DROPEFFECT_COPY);
@@ -5655,6 +5650,20 @@ pub(crate) mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn drop_files_preserve_unpaired_surrogates() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        // Windows file names can contain UTF-16 units that are not valid Unicode.
+        let mut path = PathBuf::from(r"C:\Temp");
+        path.push(OsString::from_wide(&[b'a' as u16, 0xd800, b'b' as u16]));
+        let paths = FileDragPaths::new([(path.clone(), false)]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(PathBuf::from(name)));
+        assert_eq!(names, [path]);
     }
 
     #[test]
