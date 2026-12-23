@@ -34,7 +34,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::SpriteAnimation,
+    scene::{BufferRetention, SpriteAnimation, shrink_vec},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -951,9 +951,12 @@ pub(crate) struct Frame {
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
+    window_control_hitboxes_retention: BufferRetention,
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
+    active_deferred_draws_retention: BufferRetention,
     painted_images: Vec<ImageTileKey>,
+    painted_images_retention: BufferRetention,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1111,9 +1114,12 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             window_control_hitboxes: Vec::new(),
+            window_control_hitboxes_retention: BufferRetention::default(),
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
+            active_deferred_draws_retention: BufferRetention::default(),
             painted_images: Vec::new(),
+            painted_images_retention: BufferRetention::default(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1402,6 +1408,7 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    dirty_views_retention: BufferRetention,
     processed_view_notifications: usize,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -2624,6 +2631,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            dirty_views_retention: BufferRetention::default(),
             processed_view_notifications: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -4142,7 +4150,13 @@ impl Window {
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
         let prev_root = self.rendered_frame.records.begin_frame();
+        let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
+        shrink_vec(
+            &mut self.rendered_frame.active_deferred_draws,
+            &mut self.rendered_frame.active_deferred_draws_retention,
+            active_deferred_draws_used,
+        );
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
@@ -4169,7 +4183,15 @@ impl Window {
 
         self.sweep_freed_records(prev_root);
 
+        let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
+        if let Some(target) = self.dirty_views_retention.shrink_target(
+            dirty_views_used,
+            self.dirty_views.capacity(),
+            size_of::<EntityId>(),
+        ) {
+            self.dirty_views.shrink_to(target);
+        }
         self.rendered_frame.window_active = self.active.get();
 
         // Register the last painted input handler with the platform window.
@@ -4219,9 +4241,23 @@ impl Window {
             self.rendered_frame.scene.clear();
             self.rendered_frame.tab_stops.clear();
         }
+        let painted_images_used = self.rendered_frame.painted_images.len();
+        self.rendered_frame.painted_images.clear();
+        shrink_vec(
+            &mut self.rendered_frame.painted_images,
+            &mut self.rendered_frame.painted_images_retention,
+            painted_images_used,
+        );
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
+        let window_control_hitboxes_used = self.rendered_frame.window_control_hitboxes.len();
+        self.rendered_frame.window_control_hitboxes.clear();
+        shrink_vec(
+            &mut self.rendered_frame.window_control_hitboxes,
+            &mut self.rendered_frame.window_control_hitboxes_retention,
+            window_control_hitboxes_used,
+        );
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
@@ -16620,6 +16656,52 @@ mod tests {
                 size(px(500.), px(400.))
             ))
         );
+    }
+
+    #[gpui::test]
+    fn frame_per_frame_buffers_shrink_after_sustained_low_usage(cx: &mut TestAppContext) {
+        use crate::{EntityId, HitboxId, WindowControlArea};
+        let window = cx.add_empty_window();
+        let (peak_deferred, peak_images, peak_controls, peak_dirty) = window.update(|window, _| {
+            window.rendered_frame.active_deferred_draws.reserve(4_096);
+            window.rendered_frame.painted_images.reserve(4_096);
+            window.rendered_frame.window_control_hitboxes.reserve(4_096);
+            window.dirty_views.reserve(4_096);
+
+            let peak_deferred = window.rendered_frame.active_deferred_draws.capacity();
+            let peak_images = window.rendered_frame.painted_images.capacity();
+            let peak_controls = window.rendered_frame.window_control_hitboxes.capacity();
+            let peak_dirty = window.dirty_views.capacity();
+
+            assert!(peak_deferred * size_of::<super::DeferredDrawId>() > 16 * 1024);
+            assert!(peak_images * size_of::<super::ImageTileKey>() > 16 * 1024);
+            assert!(peak_controls * size_of::<(WindowControlArea, HitboxId)>() > 16 * 1024);
+            assert!(peak_dirty * size_of::<EntityId>() > 16 * 1024);
+
+            (peak_deferred, peak_images, peak_controls, peak_dirty)
+        });
+
+        window.update(|window, cx| {
+            for _ in 0..63 {
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(
+                window.rendered_frame.active_deferred_draws.capacity(),
+                peak_deferred
+            );
+            assert_eq!(window.rendered_frame.painted_images.capacity(), peak_images);
+            assert_eq!(
+                window.rendered_frame.window_control_hitboxes.capacity(),
+                peak_controls
+            );
+            assert_eq!(window.dirty_views.capacity(), peak_dirty);
+
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.active_deferred_draws.capacity() < peak_deferred / 4);
+            assert!(window.rendered_frame.painted_images.capacity() < peak_images / 4);
+            assert!(window.rendered_frame.window_control_hitboxes.capacity() < peak_controls / 4);
+            assert!(window.dirty_views.capacity() < peak_dirty / 4);
+        });
     }
 }
 
