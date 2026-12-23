@@ -204,21 +204,12 @@ impl WindowInvalidator {
     }
 
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
-        self.invalidate_view_with(entity, cx, |cx| {
-            cx.push_effect(Effect::Notify { emitter: entity });
-        })
+        // Observers still need the change when this frame can render it.
+        cx.push_effect(Effect::Notify { emitter: entity });
+        self.invalidate_view_locally(entity, cx)
     }
 
-    fn invalidate_view_locally(&self, entity: EntityId, cx: &mut App) {
-        self.invalidate_view_with(entity, cx, |_| {});
-    }
-
-    fn invalidate_view_with(
-        &self,
-        entity: EntityId,
-        cx: &mut App,
-        on_frame_required: impl FnOnce(&mut App),
-    ) -> bool {
+    fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -231,7 +222,7 @@ impl WindowInvalidator {
         };
         if needs_frame {
             #[cfg(feature = "profiler")]
-            let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
+            let dirty_at = Self::record_frame_dirty(&mut inner, || _cx.background_executor().now());
             let became_dirty = !inner.dirty;
             inner.dirty = true;
             let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
@@ -242,7 +233,6 @@ impl WindowInvalidator {
             if became_dirty {
                 profiler::journal::record_frame_pending(window_id, dirty_at);
             }
-            on_frame_required(cx);
             if let Some(waker) = waker {
                 waker();
             }
