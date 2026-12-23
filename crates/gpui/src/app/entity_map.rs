@@ -23,7 +23,7 @@ use std::{
 };
 
 use super::Context;
-use crate::util::atomic_incr_if_not_zero;
+use crate::{scene::BufferRetention, util::atomic_incr_if_not_zero};
 
 slotmap::new_key_type! {
     /// A unique identifier for a entity across the application.
@@ -73,6 +73,7 @@ struct AccessedEntities {
     /// scope ends. It is the innermost set only while no scope is open, and
     /// unlike a scope it is never ended.
     frame: FxHashSet<EntityId>,
+    frame_retention: BufferRetention,
     /// The scopes currently recording, innermost last.
     scopes: Vec<FxHashSet<EntityId>>,
 }
@@ -101,6 +102,7 @@ impl EntityMap {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(AccessedEntities {
                 frame: FxHashSet::default(),
+                frame_retention: BufferRetention::default(),
                 scopes: Vec::new(),
             }),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
@@ -231,7 +233,15 @@ impl EntityMap {
     pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
+        let frame_used = accessed_entities.frame.len();
         accessed_entities.frame.clear();
+        if let Some(target) = accessed_entities.frame_retention.shrink_target(
+            frame_used,
+            accessed_entities.frame.capacity(),
+            size_of::<EntityId>(),
+        ) {
+            accessed_entities.frame.shrink_to(target);
+        }
     }
 
     pub(super) fn push_access_scope(&mut self) {
@@ -1328,6 +1338,43 @@ mod test {
             entity_map.take_accessed(),
             FxHashSet::from_iter([first.entity_id()]),
             "a released entity shouldn't be recorded again"
+        );
+    }
+
+    #[test]
+    fn accessed_entities_frame_shrinks_after_sustained_low_usage() {
+        let mut entity_map = EntityMap::new();
+        let slot = entity_map.reserve::<TestEntity>();
+        let entity = entity_map.insert(slot, TestEntity { i: 42 });
+
+        entity_map.accessed_entities.get_mut().frame.reserve(4_096);
+        let peak_capacity = entity_map.accessed_entities.get_mut().frame.capacity();
+        assert!(
+            peak_capacity * size_of::<super::EntityId>() > 16 * 1024,
+            "expected frame bytes > 16 KiB, got {}",
+            peak_capacity * size_of::<super::EntityId>()
+        );
+
+        for _ in 0..63 {
+            entity_map.clear_accessed();
+        }
+        assert_eq!(
+            entity_map.accessed_entities.get_mut().frame.capacity(),
+            peak_capacity
+        );
+
+        entity_map.clear_accessed();
+        let shrunk_capacity = entity_map.accessed_entities.get_mut().frame.capacity();
+        assert!(
+            shrunk_capacity < peak_capacity / 4,
+            "expected capacity < {}, got {shrunk_capacity}",
+            peak_capacity / 4
+        );
+
+        entity_map.read(&entity);
+        assert_eq!(
+            entity_map.take_accessed(),
+            FxHashSet::from_iter([entity.entity_id()])
         );
     }
 
