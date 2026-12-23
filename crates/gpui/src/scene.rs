@@ -29,6 +29,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -274,6 +275,14 @@ impl SortScratch {
 
 #[expect(missing_docs)]
 impl Scene {
+    pub(crate) fn reusable_path_tiles(&self) -> Vec<Arc<PathTiles>> {
+        self.paths
+            .iter()
+            .filter(|path| Arc::weak_count(&path.tiles) != 0)
+            .map(|path| path.tiles.clone())
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         let has_activity = self.has_activity
             || !self.shadows.is_empty()
@@ -2273,7 +2282,7 @@ pub struct PathPaint {
 pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
+    tiles: Arc<PathTiles>,
     paint: PathPaint,
 }
 
@@ -2296,8 +2305,7 @@ impl PaintedPath {
         content_mask: ContentMask<ScaledPixels>,
         color: Background,
     ) -> Self {
-        let mut tiles = path.bin(scale_factor);
-        tiles.retain_visible(content_mask.bounds);
+        let tiles = path.visible_tiles(scale_factor, content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
@@ -2308,7 +2316,7 @@ impl PaintedPath {
         Self {
             order: 0,
             bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            tiles,
             paint,
         }
     }
@@ -4024,5 +4032,140 @@ mod tests {
         let placed = custom.effect().expect("an effect");
         assert_eq!(placed.clip.bounds, bounds(0., 20.));
         assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
+    }
+
+    #[test]
+    fn repeated_path_paints_reuse_live_tiles_for_the_same_scale_and_mask() {
+        use crate::{PathBuilder, black, px, white};
+
+        let build_path = || {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(px(4.), px(6.)));
+            builder.line_to(point(px(260.), px(6.)));
+            builder.line_to(point(px(260.), px(198.)));
+            builder.line_to(point(px(4.), px(198.)));
+            builder.close();
+            builder.build().expect("прямоугольный контур")
+        };
+        let mask = |x: f32, width: f32| ContentMask {
+            bounds: Bounds {
+                origin: point(px(x), px(0.)),
+                size: size(px(width), px(250.)),
+            },
+        };
+        let left = mask(0., 96.).scale(1.);
+        let right = mask(160., 120.).scale(1.);
+        let path = build_path();
+        let first = PaintedPath::scaled(path.clone(), 1., left, black().into());
+        let expected_first = PaintedPath::scaled(build_path(), 1., left, black().into());
+        assert!(first.tile_count() > 1);
+
+        let recolored = PaintedPath::scaled(path.clone(), 1., left, white().into());
+        assert!(Arc::ptr_eq(&first.tiles, &recolored.tiles));
+        assert_eq!(
+            recolored,
+            PaintedPath::scaled(build_path(), 1., left, white().into())
+        );
+
+        let scaled = PaintedPath::scaled(path.clone(), 1.25, left, black().into());
+        assert_ne!(scaled.tiles, first.tiles);
+        assert_eq!(
+            scaled,
+            PaintedPath::scaled(build_path(), 1.25, left, black().into())
+        );
+        let clipped = PaintedPath::scaled(path.clone(), 1.25, right, black().into());
+        assert_ne!(clipped.tiles, scaled.tiles);
+        let expected = PaintedPath::scaled(build_path(), 1.25, right, black().into());
+        assert_eq!(clipped, expected);
+        assert_eq!(first, expected_first);
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(clipped);
+        scene.insert_primitive(expected.clone());
+        let previous = scene.reusable_path_tiles();
+        assert_eq!(previous.len(), 1);
+        scene.clear();
+        let next = PaintedPath::scaled(path.clone(), 1.25, right, white().into());
+        assert!(Arc::ptr_eq(&previous[0], &next.tiles));
+        let released = Arc::downgrade(&next.tiles);
+        drop(previous);
+        drop(next);
+        assert!(released.upgrade().is_none());
+        let partial = PaintedPath::scaled(path.clone(), 1.25, right, black().into());
+        assert_eq!(partial, expected);
+
+        let wide = mask(0., 360.).scale(1.);
+        let narrower = mask(0., 340.).scale(1.);
+        let full = PaintedPath::scaled(path.clone(), 1.25, wide, black().into());
+        assert!(full.tile_count() > partial.tile_count());
+        assert_eq!(
+            full,
+            PaintedPath::scaled(build_path(), 1.25, wide, black().into())
+        );
+        let resized = PaintedPath::scaled(path.clone(), 1.25, narrower, black().into());
+        assert!(Arc::ptr_eq(&resized.tiles, &full.tiles));
+        assert_eq!(
+            resized,
+            PaintedPath::scaled(build_path(), 1.25, narrower, black().into())
+        );
+        assert_eq!(
+            PaintedPath::scaled(path, 1.25, right, black().into()),
+            expected
+        );
+    }
+
+    #[gpui::test]
+    fn uncached_root_reuses_path_tiles_across_frames(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, IntoElement, PathBuilder, Styled as _, black, px, white};
+        use std::sync::Weak;
+
+        struct Root {
+            path: Path,
+            color: Hsla,
+        }
+
+        impl crate::Render for Root {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl IntoElement {
+                let path = self.path.clone();
+                let color = self.color;
+                crate::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| window.paint_path(path, color),
+                )
+                .size_full()
+            }
+        }
+
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(4.), px(4.)));
+        builder.line_to(point(px(64.), px(4.)));
+        builder.line_to(point(px(4.), px(64.)));
+        builder.close();
+        let path = builder.build().expect("треугольный контур");
+        let window = cx.add_window(|_, _| Root {
+            path,
+            color: black(),
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let first = &window.rendered_frame.scene.paths[0];
+            assert_eq!(first.paint.color, Background::from(black()));
+            let tiles = Arc::downgrade(&first.tiles);
+
+            root.downcast::<Root>()
+                .unwrap()
+                .update(cx, |root, _| root.color = white());
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let second = &window.rendered_frame.scene.paths[0];
+            assert_eq!(second.paint.color, Background::from(white()));
+            assert!(Weak::ptr_eq(&tiles, &Arc::downgrade(&second.tiles)));
+        })
+        .unwrap();
     }
 }

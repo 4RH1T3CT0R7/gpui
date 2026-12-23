@@ -87,17 +87,18 @@ impl PathTiles {
         &self.curves
     }
 
+    pub(super) fn all_visible(&self, mask: Bounds<ScaledPixels>) -> bool {
+        self.tiles.iter().all(|tile| visible(tile, mask))
+    }
+
     /// Drops the tiles that lie entirely outside `mask`, along with their curves.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         let curves = &mut self.curves;
         let mut kept = 0;
         // Tiles are in the order of their curve lists, so the lists only move down.
         self.tiles.retain_mut(|tile| {
-            let visible = tile.top_left.x < mask.right().0
-                && tile.top_left.y < mask.bottom().0
-                && tile.bottom_right.x > mask.origin.x.0
-                && tile.bottom_right.y > mask.origin.y.0;
-            if visible {
+            let keep = visible(tile, mask);
+            if keep {
                 let start = tile.curve_start as usize;
                 let count = tile.curve_count as usize;
                 if start != kept {
@@ -106,10 +107,17 @@ impl PathTiles {
                 }
                 kept += count;
             }
-            visible
+            keep
         });
         curves.truncate(kept);
     }
+}
+
+fn visible(tile: &PathTile, mask: Bounds<ScaledPixels>) -> bool {
+    tile.top_left.x < mask.right().0
+        && tile.top_left.y < mask.bottom().0
+        && tile.bottom_right.x > mask.origin.x.0
+        && tile.bottom_right.y > mask.origin.y.0
 }
 
 pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
@@ -742,7 +750,7 @@ mod tests {
     fn single_cell_lists_all_curves_in_shader_order() {
         let path = square(-5., 1., 5., 11.);
         let tiles = path.bin(1.);
-        let mut expected = path.curves.to_vec();
+        let mut expected = path.data.curves.to_vec();
         expected.sort_by(|a, b| a.min_x().total_cmp(&b.min_x()));
         assert_eq!(tiles.tiles().len(), 1);
         assert_eq!(tiles.tiles.capacity(), 1);
