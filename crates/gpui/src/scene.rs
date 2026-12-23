@@ -99,13 +99,13 @@ const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Default)]
-pub(super) struct BufferRetention {
+pub(crate) struct BufferRetention {
     low_usage_frames: u32,
     peak_low_len: usize,
 }
 
 impl BufferRetention {
-    pub(super) fn shrink_target(
+    pub(crate) fn shrink_target(
         &mut self,
         used: usize,
         capacity: usize,
@@ -134,10 +134,24 @@ impl BufferRetention {
     }
 }
 
-pub(super) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+pub(crate) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
     debug_assert!(vec.is_empty());
     if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
         vec.shrink_to(target);
+    }
+}
+
+pub(crate) fn shrink_map<K, V, S>(
+    map: &mut std::collections::HashMap<K, V, S>,
+    retention: &mut BufferRetention,
+    used: usize,
+) where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    debug_assert!(map.is_empty());
+    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
+        map.shrink_to(target);
     }
 }
 

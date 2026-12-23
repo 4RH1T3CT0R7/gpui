@@ -2,7 +2,15 @@ use std::fmt::Debug;
 
 use gpui_util::collections::FxHashMap;
 
+use crate::scene::{BufferRetention, shrink_map, shrink_vec};
 use crate::{FocusHandle, FocusId};
+
+#[derive(Debug, Default)]
+struct TabStopRetention {
+    insertion_history: BufferRetention,
+    by_id: BufferRetention,
+    nodes: BufferRetention,
+}
 
 /// Represents a collection of focus handles using the tab-index APIs.
 ///
@@ -17,6 +25,7 @@ pub(super) struct TabStopMap {
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
     sorted: bool,
+    retention: TabStopRetention,
 }
 
 #[derive(Debug, Clone)]
@@ -110,10 +119,27 @@ impl TabStopMap {
     }
 
     pub(super) fn clear(&mut self) {
+        let used_history = self.insertion_history.len();
+        let used_by_id = self.by_id.len();
+        let used_nodes = self.nodes.len();
         self.insertion_history.clear();
         self.by_id.clear();
         self.nodes.clear();
         self.sorted = false;
+        shrink_vec(
+            &mut self.insertion_history,
+            &mut self.retention.insertion_history,
+            used_history,
+        );
+        shrink_map(&mut self.by_id, &mut self.retention.by_id, used_by_id);
+        shrink_vec(&mut self.nodes, &mut self.retention.nodes, used_nodes);
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.insertion_history.capacity() * size_of::<TabStopOperation>()
+            + self.by_id.capacity() * size_of::<(FocusId, usize)>()
+            + self.nodes.capacity() * size_of::<TabStopNode>()
     }
 
     pub(super) fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
@@ -608,5 +634,42 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn buffers_shrink_after_sustained_low_usage() {
+        let registry = FocusRegistry::default();
+        let handles: Vec<_> = (0..2_000)
+            .map(|_| registry.allocate().tab_stop(true))
+            .collect();
+        let mut map = TabStopMap::default();
+        for handle in &handles {
+            map.insert(handle.clone());
+        }
+        assert!(map.next(None).is_some());
+        let peak_bytes = map.allocated_bytes();
+        assert!(peak_bytes > 200 * 1024, "expected large peak: {peak_bytes}");
+
+        map.clear();
+        for _ in 0..63 {
+            map.insert(handles[0].clone());
+            map.clear();
+            assert_eq!(map.allocated_bytes(), peak_bytes);
+        }
+
+        map.insert(handles[0].clone());
+        map.clear();
+        let shrunk_bytes = map.allocated_bytes();
+        assert!(
+            shrunk_bytes <= 16 * 1024,
+            "expected buffers to shrink from {peak_bytes}, got {shrunk_bytes}"
+        );
+        map.insert(handles[0].clone());
+        map.insert(handles[1].clone());
+        assert_eq!(map.next(None).as_ref().map(|h| h.id), Some(handles[0].id));
+        assert_eq!(
+            map.next(Some(&handles[0].id)).as_ref().map(|h| h.id),
+            Some(handles[1].id)
+        );
     }
 }
