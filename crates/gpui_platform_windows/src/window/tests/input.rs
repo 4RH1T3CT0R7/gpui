@@ -174,6 +174,42 @@ fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
 }
 
 #[test]
+fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let moves = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let moves = moves.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseMove(e) => moves.borrow_mut().push(Some(e.position)),
+                    PlatformInput::MouseExited(_) => moves.borrow_mut().push(None),
+                    _ => {}
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let position = LPARAM(16 | (32 << 16));
+        // SAFETY: The test owns this hidden window. No message carries pointers.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+        }
+        moves.take()
+    })?;
+    assert!(
+        matches!(moves.as_slice(), [Some(first), None, Some(last)] if first == last),
+        "{moves:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, ParentElement, Render,
