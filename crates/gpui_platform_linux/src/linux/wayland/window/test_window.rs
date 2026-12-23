@@ -44,6 +44,7 @@ impl WaylandWindow {
             kde_blur: None,
             background_effects: None,
             viewport: None,
+            fractional_scale: None,
             outputs: FxHashMap::default(),
             display: None,
             globals,
