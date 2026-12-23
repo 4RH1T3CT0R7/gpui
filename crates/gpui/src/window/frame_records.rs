@@ -111,6 +111,7 @@ pub(crate) struct Child {
 const FRAME_RECORD_SHRINK_DIVISOR: usize = 4;
 const FRAME_RECORD_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_FRAME_RECORD_BYTES: usize = 16 * 1024;
+const MAX_IDLE_POOLED_RECORD_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
 struct BufferRetention {
@@ -322,8 +323,8 @@ pub(crate) struct FrameRecord {
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
-    /// Consecutive recycles where this pooled child record had oversized lanes at low usage.
-    low_usage_frames: u8,
+    /// Consecutive recycles where each lane of this pooled child record was oversized at low usage.
+    low_usage_frames: [u8; 10],
 }
 
 #[derive(Clone, Copy)]
@@ -357,69 +358,70 @@ impl FrameRecord {
     }
 
     fn shrink_pooled_child(&mut self, usage: RecordUsage) {
-        fn lane_status<T>(vec: &Vec<T>, used: usize) -> (bool, bool) {
+        fn shrink_lane<T>(vec: &mut Vec<T>, used: usize, low_usage_frames: &mut u8) {
             let cap = vec.capacity();
-            let oversized = cap > min_capacity_for::<T>();
-            let low = !oversized || used <= cap / FRAME_RECORD_SHRINK_DIVISOR;
-            (oversized, low)
-        }
-        fn shrink_lane<T>(vec: &mut Vec<T>, used: usize) {
-            let cap = vec.capacity();
-            if cap > min_capacity_for::<T>() && used <= cap / FRAME_RECORD_SHRINK_DIVISOR {
-                let target = used.saturating_mul(2);
-                if target <= cap / 2 {
-                    vec.shrink_to(target);
+            let min_cap = MAX_IDLE_POOLED_RECORD_BYTES / size_of::<T>().max(1);
+            if cap > min_cap && used <= cap / FRAME_RECORD_SHRINK_DIVISOR {
+                *low_usage_frames = low_usage_frames.saturating_add(1);
+                if u32::from(*low_usage_frames) >= FRAME_RECORD_SHRINK_FRAMES {
+                    let target = used.saturating_mul(2);
+                    if target <= cap / 2 {
+                        vec.shrink_to(target);
+                    }
+                    *low_usage_frames = 0;
                 }
+            } else {
+                *low_usage_frames = 0;
             }
         }
 
-        let lanes = [
-            lane_status(&self.hitboxes, usage.hitboxes),
-            lane_status(&self.mouse_listeners, usage.mouse_listeners),
-            lane_status(&self.paint_operations.operations, usage.paint_operations),
-            lane_status(
-                &self.paint_operations.monochrome_sprites,
-                usage.monochrome_sprites,
-            ),
-            lane_status(
-                &self.paint_operations.subpixel_sprites,
-                usage.subpixel_sprites,
-            ),
-            lane_status(&self.dispatch_nodes, usage.dispatch_nodes),
-            lane_status(&self.element_states, usage.element_states),
-            lane_status(&self.layout_scopes, usage.layout_scopes),
-            lane_status(&self.prepaint_children, usage.prepaint_children),
-            lane_status(&self.paint_children, usage.paint_children),
-        ];
-        let any_oversized = lanes.iter().any(|&(oversized, _)| oversized);
-        let all_low = lanes.iter().all(|&(_, low)| low);
-        if any_oversized && all_low {
-            self.low_usage_frames = self.low_usage_frames.saturating_add(1);
-            if u32::from(self.low_usage_frames) >= FRAME_RECORD_SHRINK_FRAMES {
-                shrink_lane(&mut self.hitboxes, usage.hitboxes);
-                shrink_lane(&mut self.mouse_listeners, usage.mouse_listeners);
-                shrink_lane(
-                    &mut self.paint_operations.operations,
-                    usage.paint_operations,
-                );
-                shrink_lane(
-                    &mut self.paint_operations.monochrome_sprites,
-                    usage.monochrome_sprites,
-                );
-                shrink_lane(
-                    &mut self.paint_operations.subpixel_sprites,
-                    usage.subpixel_sprites,
-                );
-                shrink_lane(&mut self.dispatch_nodes, usage.dispatch_nodes);
-                shrink_lane(&mut self.element_states, usage.element_states);
-                shrink_lane(&mut self.layout_scopes, usage.layout_scopes);
-                shrink_lane(&mut self.prepaint_children, usage.prepaint_children);
-                shrink_lane(&mut self.paint_children, usage.paint_children);
-                self.low_usage_frames = 0;
-            }
-        } else {
-            self.low_usage_frames = 0;
-        }
+        let counters = &mut self.low_usage_frames;
+        shrink_lane(&mut self.hitboxes, usage.hitboxes, &mut counters[0]);
+        shrink_lane(
+            &mut self.mouse_listeners,
+            usage.mouse_listeners,
+            &mut counters[1],
+        );
+        shrink_lane(
+            &mut self.paint_operations.operations,
+            usage.paint_operations,
+            &mut counters[2],
+        );
+        shrink_lane(
+            &mut self.paint_operations.monochrome_sprites,
+            usage.monochrome_sprites,
+            &mut counters[3],
+        );
+        shrink_lane(
+            &mut self.paint_operations.subpixel_sprites,
+            usage.subpixel_sprites,
+            &mut counters[4],
+        );
+        shrink_lane(
+            &mut self.dispatch_nodes,
+            usage.dispatch_nodes,
+            &mut counters[5],
+        );
+        shrink_lane(
+            &mut self.element_states,
+            usage.element_states,
+            &mut counters[6],
+        );
+        shrink_lane(
+            &mut self.layout_scopes,
+            usage.layout_scopes,
+            &mut counters[7],
+        );
+        shrink_lane(
+            &mut self.prepaint_children,
+            usage.prepaint_children,
+            &mut counters[8],
+        );
+        shrink_lane(
+            &mut self.paint_children,
+            usage.paint_children,
+            &mut counters[9],
+        );
     }
 }
 
@@ -2793,5 +2795,74 @@ mod tests {
         let prev = records.begin_frame();
         records.finish_frame(prev, &mut freed);
         assert!(!records.has_native_view_hitboxes());
+    }
+
+    #[test]
+    fn pooled_child_shrinks_idle_lane_while_another_lane_stays_busy() {
+        let mut record = FrameRecord::default();
+        let hitbox_cap = (MAX_IDLE_FRAME_RECORD_BYTES / size_of::<RecordedHitbox>()) * 2;
+        let child_cap = (MAX_IDLE_FRAME_RECORD_BYTES / size_of::<Child>()) * 2;
+        record.hitboxes.reserve_exact(hitbox_cap);
+        record.paint_children.reserve_exact(child_cap);
+        let initial_hitbox_cap = record.hitboxes.capacity();
+        let initial_child_cap = record.paint_children.capacity();
+        let busy_children = initial_child_cap / 2;
+
+        let usage = RecordUsage {
+            hitboxes: 0,
+            mouse_listeners: 0,
+            paint_operations: 0,
+            monochrome_sprites: 0,
+            subpixel_sprites: 0,
+            dispatch_nodes: 0,
+            element_states: 0,
+            layout_scopes: 0,
+            prepaint_children: 0,
+            paint_children: busy_children,
+        };
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+            record.shrink_pooled_child(usage);
+            assert_eq!(record.hitboxes.capacity(), initial_hitbox_cap);
+            assert_eq!(record.paint_children.capacity(), initial_child_cap);
+        }
+        record.shrink_pooled_child(usage);
+        assert_eq!(record.hitboxes.capacity(), 0);
+        assert_eq!(record.paint_children.capacity(), initial_child_cap);
+    }
+
+    #[test]
+    fn pooled_child_shrinks_lanes_below_root_idle_floor() {
+        let mut record = FrameRecord::default();
+        let sprite_size = size_of::<crate::MonochromeSprite>();
+        let cap = (MAX_IDLE_POOLED_RECORD_BYTES * 3) / sprite_size;
+        record
+            .paint_operations
+            .monochrome_sprites
+            .reserve_exact(cap);
+        let initial_cap = record.paint_operations.monochrome_sprites.capacity();
+        assert!(initial_cap * sprite_size > MAX_IDLE_POOLED_RECORD_BYTES);
+        assert!(initial_cap * sprite_size < MAX_IDLE_FRAME_RECORD_BYTES);
+
+        let usage = RecordUsage {
+            hitboxes: 0,
+            mouse_listeners: 0,
+            paint_operations: 0,
+            monochrome_sprites: 0,
+            subpixel_sprites: 0,
+            dispatch_nodes: 0,
+            element_states: 0,
+            layout_scopes: 0,
+            prepaint_children: 0,
+            paint_children: 0,
+        };
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES - 1 {
+            record.shrink_pooled_child(usage);
+            assert_eq!(
+                record.paint_operations.monochrome_sprites.capacity(),
+                initial_cap
+            );
+        }
+        record.shrink_pooled_child(usage);
+        assert_eq!(record.paint_operations.monochrome_sprites.capacity(), 0);
     }
 }
