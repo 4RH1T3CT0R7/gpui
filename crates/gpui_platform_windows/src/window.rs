@@ -202,6 +202,7 @@ struct WindowsWindowState {
     /// WM_DPICHANGED must only adjust its invisible borders, not scale it again.
     pending_dpi_change_frame: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
+    zoom_on_show: Cell<bool>,
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
@@ -292,6 +293,7 @@ impl WindowsWindowState {
             display: Cell::new(display),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
+            zoom_on_show: Cell::new(false),
             hwnd,
             direct_manipulation,
             a11y: A11yState::default(),
@@ -781,9 +783,18 @@ impl WindowsWindowInner {
         if !self.is_registered() {
             return;
         }
-        let Some(show) = self.state.pending_show.take() else {
+        let Some(mut show) = self.state.pending_show.take() else {
             return;
         };
+        if self.state.zoom_on_show.take() {
+            show = if show == SW_SHOWMINNOACTIVE || !self.state.is_maximized() {
+                SW_SHOWMAXIMIZED
+            } else if show == SW_SHOWNA {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_NORMAL
+            };
+        }
         if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
@@ -1401,6 +1412,7 @@ impl PlatformWindow for WindowsWindow {
 
     fn minimize(&self) {
         if self.state.pending_show.get().is_some() {
+            self.state.zoom_on_show.set(false);
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
@@ -1423,9 +1435,9 @@ impl PlatformWindow for WindowsWindow {
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
         } else if self.state.pending_show.get().is_some() {
-            // Windows can't maximize a hidden window without showing it,
-            // so maximize it when it is first shown.
-            self.state.pending_show.set(Some(SW_SHOWMAXIMIZED));
+            // Changing the zoom would show the window. Keep its original show
+            // command so a second toggle can cancel the first.
+            self.state.zoom_on_show.set(!self.state.zoom_on_show.get());
         }
     }
 
@@ -4870,6 +4882,42 @@ pub(crate) mod tests {
         )?;
         assert!(hover_dropped);
         assert!(input_dropped);
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_before_first_show_toggles_the_initial_window_state() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::WindowBounds::{Maximized, Windowed};
+
+        let _desktop = private_desktop()?;
+        for (initial, toggles, expected) in [
+            (Windowed as fn(_) -> _, 1, true),
+            (Windowed, 2, false),
+            (Maximized, 1, false),
+            (Maximized, 2, true),
+        ] {
+            inspect_window(initial, None, async move |cx, hwnd, frame| {
+                for _ in 0..toggles {
+                    update_and_wait(cx, |window| window.zoom_window()).await;
+                }
+                ensure!(!cx.update(|window, _| window.is_visible())?);
+                update_and_wait(cx, |window| window.activate_window()).await;
+                let (visible, maximized, scale) = cx.update(|window, _| {
+                    (
+                        window.is_visible(),
+                        window.is_maximized(),
+                        window.scale_factor(),
+                    )
+                })?;
+                ensure!(visible);
+                ensure!(maximized == expected);
+                if !expected {
+                    ensure!(visible_frame(hwnd) == frame.to_device_pixels(scale));
+                }
+                Ok(())
+            })??;
+        }
         Ok(())
     }
 
