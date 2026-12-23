@@ -211,25 +211,18 @@ fn decode_static_image(
         log::warn!("Ignoring unreadable image orientation: {error}");
         Orientation::NoTransforms
     });
-    if orientation == Orientation::NoTransforms && decoder.color_type() == image::ColorType::Rgb8 {
-        let (width, height) = decoder.dimensions();
-        let count = u64::from(width) * u64::from(height);
-        anyhow::ensure!(
-            count <= (isize::MAX / 4) as u64,
-            "image too large for a BGRA buffer"
-        );
-        let count = count as usize;
-        let rgb_len = count * 3;
-        let mut pixels = vec![[0u8; 4]; count];
+    if let Some(plan) = in_place_decode_plan(&decoder, orientation)? {
+        let mut pixels = vec![[0u8; 4]; plan.count];
         decoder
-            .read_image(&mut pixels.as_flattened_mut()[..rgb_len])
+            .read_image(&mut pixels.as_flattened_mut()[..plan.src_len])
             .context("decoding image")?;
-        // Expand backwards so each four-byte write leaves the unread RGB prefix intact.
-        for index in (0..count).rev() {
-            let [r, g, b] = pixels.as_flattened()[..rgb_len].as_chunks::<3>().0[index];
-            pixels[index] = [b, g, r, 255];
-        }
-        let frame = ImageFrame::from_bgra(width, height, pixels.into_flattened(), Duration::ZERO)?;
+        expand_and_orient_in_place(&mut pixels, plan);
+        let frame = ImageFrame::from_bgra(
+            plan.width,
+            plan.height,
+            pixels.into_flattened(),
+            Duration::ZERO,
+        )?;
         return Ok(RenderImage::from_frames([frame]));
     }
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
@@ -262,6 +255,139 @@ fn decode_static_image(
         image => ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?,
     };
     Ok(RenderImage::from_frames([frame]))
+}
+
+#[derive(Clone, Copy)]
+enum InPlacePixelFormat {
+    Rgb8,
+    La8,
+    L8,
+}
+
+#[derive(Clone, Copy)]
+enum SameSizeOrientation {
+    None,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+}
+
+#[derive(Clone, Copy)]
+struct InPlaceDecodePlan {
+    format: InPlacePixelFormat,
+    orientation: SameSizeOrientation,
+    width: u32,
+    height: u32,
+    count: usize,
+    src_len: usize,
+}
+
+fn in_place_decode_plan(
+    decoder: &impl image::ImageDecoder,
+    orientation: Orientation,
+) -> Result<Option<InPlaceDecodePlan>> {
+    let orientation = match orientation {
+        Orientation::NoTransforms => SameSizeOrientation::None,
+        Orientation::Rotate180 => SameSizeOrientation::Rotate180,
+        Orientation::FlipHorizontal => SameSizeOrientation::FlipHorizontal,
+        Orientation::FlipVertical => SameSizeOrientation::FlipVertical,
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => return Ok(None),
+    };
+
+    let (format, src_bpp) = match decoder.color_type() {
+        image::ColorType::Rgb8 => (InPlacePixelFormat::Rgb8, 3usize),
+        image::ColorType::La8 => (InPlacePixelFormat::La8, 2usize),
+        image::ColorType::L8 => (InPlacePixelFormat::L8, 1usize),
+        image::ColorType::Rgba8
+        | image::ColorType::L16
+        | image::ColorType::La16
+        | image::ColorType::Rgb16
+        | image::ColorType::Rgba16
+        | image::ColorType::Rgb32F
+        | image::ColorType::Rgba32F => return Ok(None),
+        _ => return Ok(None),
+    };
+
+    let (width, height) = decoder.dimensions();
+    let count = u64::from(width) * u64::from(height);
+    let src_len = count.saturating_mul(src_bpp as u64);
+    if decoder.total_bytes() != src_len {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        count <= (isize::MAX / 4) as u64,
+        "image too large for a BGRA buffer"
+    );
+    Ok(Some(InPlaceDecodePlan {
+        format,
+        orientation,
+        width,
+        height,
+        count: count as usize,
+        src_len: src_len as usize,
+    }))
+}
+
+fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
+    let count = pixels.len();
+    // Expand backwards so each four-byte write leaves the unread prefix intact.
+    match plan.format {
+        InPlacePixelFormat::Rgb8 => {
+            for index in (0..count).rev() {
+                let [r, g, b] = pixels.as_flattened()[..plan.src_len].as_chunks::<3>().0[index];
+                pixels[index] = [b, g, r, 255];
+            }
+        }
+        InPlacePixelFormat::La8 => {
+            for index in (0..count).rev() {
+                let [l, a] = pixels.as_flattened()[..plan.src_len].as_chunks::<2>().0[index];
+                pixels[index] = [l, l, l, a];
+            }
+        }
+        InPlacePixelFormat::L8 => {
+            for index in (0..count).rev() {
+                let l = pixels.as_flattened()[index];
+                pixels[index] = [l, l, l, 255];
+            }
+        }
+    }
+
+    if plan.width > 0 && plan.height > 0 {
+        apply_same_size_orientation(
+            pixels,
+            plan.width as usize,
+            plan.height as usize,
+            plan.orientation,
+        );
+    }
+}
+
+fn apply_same_size_orientation(
+    pixels: &mut [[u8; 4]],
+    width: usize,
+    height: usize,
+    orientation: SameSizeOrientation,
+) {
+    match orientation {
+        SameSizeOrientation::None => {}
+        SameSizeOrientation::Rotate180 => pixels.reverse(),
+        SameSizeOrientation::FlipHorizontal => {
+            for row in pixels.chunks_exact_mut(width) {
+                row.reverse();
+            }
+        }
+        SameSizeOrientation::FlipVertical => {
+            let half = height / 2;
+            let (top, bottom) = pixels.split_at_mut((height - half) * width);
+            for y in 0..half {
+                top[y * width..(y + 1) * width]
+                    .swap_with_slice(&mut bottom[(half - 1 - y) * width..(half - y) * width]);
+            }
+        }
+    }
 }
 
 fn rotated_rgb_frame(rgb: &image::RgbImage, orientation: Orientation) -> Result<ImageFrame> {
@@ -533,5 +659,85 @@ mod tests {
         let frame = ImageFrame::from_rgba(buffer, Duration::ZERO).unwrap();
         assert_eq!(frame.as_bytes().as_ptr(), pixels);
         assert_eq!(frame.as_bytes(), [3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn in_place_static_decode_matches_orientation_and_reuses_buffer() -> Result<()> {
+        use std::cell::Cell;
+
+        struct OrientedTrackedPng<'a> {
+            png: image::codecs::png::PngDecoder<Cursor<Vec<u8>>>,
+            orientation: Orientation,
+            output: &'a Cell<*const u8>,
+        }
+
+        impl image::ImageDecoder for OrientedTrackedPng<'_> {
+            fn dimensions(&self) -> (u32, u32) {
+                self.png.dimensions()
+            }
+
+            fn color_type(&self) -> image::ColorType {
+                self.png.color_type()
+            }
+
+            fn orientation(&mut self) -> image::ImageResult<Orientation> {
+                Ok(self.orientation)
+            }
+
+            fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+                self.output.set(buf.as_ptr());
+                self.png.read_image(buf)
+            }
+
+            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+                (*self).read_image(buf)
+            }
+        }
+
+        let check_case = |dynamic: DynamicImage, orientation: Orientation| -> Result<()> {
+            let mut encoded = Cursor::new(Vec::new());
+            dynamic.write_to(&mut encoded, image::ImageFormat::Png)?;
+            encoded.set_position(0);
+            let (width, height) = (dynamic.width(), dynamic.height());
+            let output = Cell::new(std::ptr::null());
+            let decoder = OrientedTrackedPng {
+                png: image::codecs::png::PngDecoder::new(encoded)?,
+                orientation,
+                output: &output,
+            };
+            let image = decode_static_image(decoder, rgba_bytes(width, height))?;
+            let pixels = image.as_bytes(0).unwrap();
+
+            let mut reference = dynamic;
+            reference.apply_orientation(orientation);
+            assert_eq!(pixels, reference.into_rgba8().into_raw_bgra());
+            assert_eq!(pixels.as_ptr(), output.get());
+            Ok(())
+        };
+
+        for (width, height) in [(1, 1), (4, 3), (5, 4), (35, 7)] {
+            let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([x as u8, y as u8, (x + y * 3) as u8])
+            }));
+            let luma =
+                DynamicImage::ImageLuma8(image::GrayImage::from_fn(width, height, |x, y| {
+                    image::Luma([(x * 7 + y * 13) as u8])
+                }));
+            let luma_alpha =
+                DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(width, height, |x, y| {
+                    image::LumaA([(x * 5 + y * 11) as u8, (255 - (x + y)) as u8])
+                }));
+            for orientation in [
+                Orientation::NoTransforms,
+                Orientation::Rotate180,
+                Orientation::FlipHorizontal,
+                Orientation::FlipVertical,
+            ] {
+                check_case(rgb.clone(), orientation)?;
+                check_case(luma.clone(), orientation)?;
+                check_case(luma_alpha.clone(), orientation)?;
+            }
+        }
+        Ok(())
     }
 }
