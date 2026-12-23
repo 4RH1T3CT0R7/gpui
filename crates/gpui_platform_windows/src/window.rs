@@ -3187,6 +3187,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_sent_message_does_not_delay_an_overdue_frame() -> anyhow::Result<()> {
+        use crate::wrapper::SafeHwnd;
+        use gpui::WindowBounds;
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::InvalidateRect,
+            UI::WindowsAndMessaging::{PostMessageW, SendNotifyMessageW, WM_NULL},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                // Keep a posted message ahead of the paint in the ordinary queue.
+                // SAFETY: The test owns this window. WM_NULL carries no data.
+                unsafe {
+                    InvalidateRect(Some(hwnd), None, false).ok()?;
+                    PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0))?;
+                }
+                // Queue a sent message without pumping the UI thread. SendNotifyMessageW
+                // returns without waiting for the receiving thread to dispatch it.
+                let target = SafeHwnd::from(hwnd);
+                let sent = cx.background_executor().spawn(async move {
+                    // SAFETY: The test keeps the window alive until dispatch completes.
+                    unsafe { SendNotifyMessageW(target.as_raw(), WM_NULL, WPARAM(0), LPARAM(0)) }
+                });
+                futures::executor::block_on(sent)?;
+                platform.dispatch_next_message_for_test(Duration::ZERO);
+                anyhow::ensure!(!is_invalidated(hwnd), "the overdue paint is still pending");
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn frames_take_turns_with_mouse_moves() -> anyhow::Result<()> {
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_MOUSEWHEEL};
