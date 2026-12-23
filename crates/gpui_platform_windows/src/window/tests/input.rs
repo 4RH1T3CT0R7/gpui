@@ -486,6 +486,47 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
 }
 
 #[test]
+fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let text = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            for (ch, count) in [('a', 1), ('ж', 3), ('😀', 2), ('b', 0)] {
+                for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                    // SAFETY: The test owns this window. WM_CHAR carries a UTF-16 unit and flags.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_CHAR,
+                            Some(WPARAM(unit as usize)),
+                            Some(LPARAM((0x1e << 16) | count)),
+                        );
+                    }
+                }
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            text
+        },
+    )?;
+    assert_eq!(text, "aжжж😀😀b");
+    Ok(())
+}
+
+#[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(

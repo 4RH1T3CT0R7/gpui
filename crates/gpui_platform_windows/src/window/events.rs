@@ -143,7 +143,7 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
+            WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
@@ -478,8 +478,13 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
-        let input = self.parse_char_message(wparam)?;
+    fn handle_char_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let mut input = self.parse_char_message(wparam)?;
+        // Repeat the decoded character, keeping UTF-16 surrogate pairs together.
+        let repeats = usize::from(lparam.loword());
+        if repeats > 1 {
+            input = input.repeat(repeats);
+        }
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
