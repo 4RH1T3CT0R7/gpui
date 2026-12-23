@@ -1289,7 +1289,10 @@ pub(super) fn reveal_path_internal(
 #[derive(Default)]
 pub(super) struct ClickState {
     last_press: Option<MousePress>,
-    pub(super) current_count: usize,
+    current_count: usize,
+    /// The count of the last press of each button, for its release. Another button can be
+    /// pressed before then.
+    press_counts: gpui_util::collections::FxHashMap<MouseButton, usize>,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1325,7 +1328,15 @@ impl ClickState {
             position,
             time,
         });
+        self.press_counts.insert(button, self.current_count);
         self.current_count
+    }
+
+    pub(super) fn release_count(&self, button: MouseButton) -> usize {
+        self.press_counts
+            .get(&button)
+            .copied()
+            .unwrap_or(self.current_count)
     }
 }
 
