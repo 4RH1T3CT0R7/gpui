@@ -71,6 +71,52 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
+    use gpui::NavigationDirection::{Back, Forward};
+    use windows::Win32::System::SystemServices::MK_XBUTTON2;
+
+    let (events, results) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseDown(e) => events.borrow_mut().push((e.button, true)),
+                    PlatformInput::MouseUp(e) => events.borrow_mut().push((e.button, false)),
+                    _ => {}
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: true,
+                }
+            }
+        })));
+        let mut results = Vec::new();
+        for (button, flag) in [(XBUTTON1, MK_XBUTTON1), (XBUTTON2, MK_XBUTTON2)] {
+            let id = (button as usize) << 16;
+            for (msg, flags) in [(WM_XBUTTONDOWN, flag.0 as usize), (WM_XBUTTONUP, 0)] {
+                // SAFETY: Only scalar mouse messages go to this test's own HWND.
+                let result = unsafe { SendMessageW(hwnd, msg, Some(WPARAM(id | flags)), None) };
+                results.push(result.0);
+            }
+        }
+        (events.take(), results)
+    })?;
+    assert_eq!(
+        events,
+        [
+            (MouseButton::Navigate(Back), true),
+            (MouseButton::Navigate(Back), false),
+            (MouseButton::Navigate(Forward), true),
+            (MouseButton::Navigate(Forward), false),
+        ]
+    );
+    assert_eq!(results, [1, 1, 1, 1]);
+    Ok(())
+}
+
+#[test]
 fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
     let back = (XBUTTON1 as usize) << 16;
     let (left, right, x1) = (

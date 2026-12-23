@@ -665,7 +665,9 @@ impl WindowsWindowInner {
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        // Unlike the other mouse buttons, WM_XBUTTONDOWN and WM_XBUTTONUP
+        // require TRUE when the window processes the message.
+        handler(self, handle, MouseButton::Navigate(nav_dir), lparam).map(|_| 1)
     }
 
     fn handle_mouse_wheel_msg(
