@@ -645,7 +645,7 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
-    elisions: SmallVec<[TextElision; 1]>,
+    elisions: Option<Box<SmallVec<[TextElision; 1]>>>,
     size: Option<Size<Pixels>>,
     placement: Option<TextPlacement>,
 }
@@ -1162,7 +1162,7 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
-                elisions,
+                elisions: (!elisions.is_empty()).then(|| Box::new(elisions)),
                 size: Some(size),
                 placement: None,
             });
@@ -1371,7 +1371,9 @@ impl TextLayout {
     fn source_index_for_position(&self, position: Point<Pixels>) -> Option<usize> {
         let index = self.index_for_position(position).ok()?;
         let element_state = self.0.borrow();
-        let elisions = &element_state.as_ref()?.elisions;
+        let Some(elisions) = element_state.as_ref()?.elisions.as_deref() else {
+            return Some(index);
+        };
         let end = elisions.partition_point(|elision| elision.affix.start <= index);
         let elision = elisions[..end].last();
         Some(match elision {
@@ -1526,16 +1528,26 @@ impl InteractiveTextPress {
     }
 }
 
-#[doc(hidden)]
 #[derive(Default)]
-pub struct InteractiveTextState {
-    mouse_down: Rc<Cell<Option<InteractiveTextPress>>>,
-    hovered_index: Rc<Cell<Option<usize>>>,
+struct InteractiveTextPointerState {
+    mouse_down: Cell<Option<InteractiveTextPress>>,
+    hovered_index: Cell<Option<usize>>,
+}
+
+#[derive(Default)]
+struct InteractiveTextTooltipState {
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
     /// The text and its hitbox from the latest prepaint. A tooltip is checked and built
     /// after the frame that scheduled it, when the text may have moved or been covered.
     tooltip_source: Rc<RefCell<Option<(TextLayout, HitboxId)>>>,
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct InteractiveTextState {
+    pointer: Option<Rc<InteractiveTextPointerState>>,
+    tooltip: Option<Box<InteractiveTextTooltipState>>,
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1636,12 +1648,14 @@ impl Element for InteractiveText {
             |mut interactive_state, window| {
                 if let Some(interactive_state) = interactive_state.as_deref_mut() {
                     if self.tooltip_builder.is_some() {
-                        self.tooltip_id =
-                            set_tooltip_on_window(&interactive_state.active_tooltip, window);
-                    } else {
+                        if let Some(tooltip) = &interactive_state.tooltip {
+                            self.tooltip_id =
+                                set_tooltip_on_window(&tooltip.active_tooltip, window);
+                        }
+                    } else if let Some(tooltip) = interactive_state.tooltip.take() {
                         // If there is no longer a tooltip builder, remove the active tooltip.
-                        interactive_state.long_press_tooltip_active.set(false);
-                        interactive_state.active_tooltip.take();
+                        tooltip.long_press_tooltip_active.set(false);
+                        tooltip.active_tooltip.take();
                     }
                 }
 
@@ -1652,7 +1666,8 @@ impl Element for InteractiveText {
                 if self.tooltip_builder.is_some()
                     && let Some(interactive_state) = interactive_state
                 {
-                    *interactive_state.tooltip_source.borrow_mut() =
+                    let tooltip = interactive_state.tooltip.get_or_insert_default();
+                    *tooltip.tooltip_source.borrow_mut() =
                         Some((self.text.layout().clone(), hitbox.id));
                 }
                 hitbox
@@ -1676,6 +1691,10 @@ impl Element for InteractiveText {
             global_id.unwrap(),
             |interactive_state, window| {
                 let interactive_state = interactive_state.get_or_insert_default();
+                let pointer = interactive_state
+                    .pointer
+                    .get_or_insert_with(Rc::default)
+                    .clone();
                 if let Some(click_listener) = self.click_listener.take() {
                     let clickable_ranges: Rc<[Range<usize>]> =
                         mem::take(&mut self.clickable_ranges).into();
@@ -1704,7 +1723,7 @@ impl Element for InteractiveText {
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let mouse_down = interactive_state.mouse_down.clone();
+                        let pointer = pointer.clone();
                         move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
@@ -1712,7 +1731,7 @@ impl Element for InteractiveText {
                                 && let Some(index) =
                                     text_layout.source_index_for_position(event.position)
                             {
-                                mouse_down.set(Some(InteractiveTextPress {
+                                pointer.mouse_down.set(Some(InteractiveTextPress {
                                     index,
                                     generation: window.button_press_generation(event.button),
                                 }));
@@ -1724,7 +1743,7 @@ impl Element for InteractiveText {
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let mouse_down = interactive_state.mouse_down.clone();
+                        let pointer = pointer.clone();
                         let mut captured_mouse_down = None;
                         move |event: &MouseUpEvent, phase, window, cx| {
                             if event.button != MouseButton::Left {
@@ -1733,7 +1752,7 @@ impl Element for InteractiveText {
                             match phase {
                                 // Clear the press even if another handler stops propagation.
                                 DispatchPhase::Capture => {
-                                    let press = mouse_down.take();
+                                    let press = pointer.mouse_down.take();
                                     // A drop handler can consume the drag during bubbling.
                                     captured_mouse_down = press
                                         .filter(|press| {
@@ -1769,7 +1788,7 @@ impl Element for InteractiveText {
                 // Text can move under a still pointer, which no mouse move reports.
                 let moved_index = ((self.hover_listener.is_some()
                     || self.tooltip_builder.is_some())
-                    && interactive_state.hovered_index.get().is_some()
+                    && pointer.hovered_index.get().is_some()
                     && !window.last_input_was_touch())
                 .then(|| {
                     hitbox
@@ -1778,16 +1797,16 @@ impl Element for InteractiveText {
                         .then(|| text_layout.source_index_for_position(window.mouse_position()))
                         .flatten()
                 })
-                .filter(|index| *index != interactive_state.hovered_index.get());
+                .filter(|index| *index != pointer.hovered_index.get());
 
                 let update_hover = Rc::new({
                     let hover_listener = self.hover_listener.take();
-                    let hovered_index = interactive_state.hovered_index.clone();
+                    let pointer = pointer.clone();
                     move |updated: Option<usize>,
                           event: MouseMoveEvent,
                           window: &mut Window,
                           cx: &mut App| {
-                        if hovered_index.replace(updated) != updated {
+                        if pointer.hovered_index.replace(updated) != updated {
                             if let Some(hover_listener) = hover_listener.as_ref() {
                                 hover_listener(updated, event, window, cx);
                             }
@@ -1847,10 +1866,11 @@ impl Element for InteractiveText {
                 });
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
-                    let active_tooltip = interactive_state.active_tooltip.clone();
+                    let tooltip = interactive_state.tooltip.get_or_insert_default();
+                    let active_tooltip = tooltip.active_tooltip.clone();
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
-                        let tooltip_source = interactive_state.tooltip_source.clone();
+                        let tooltip_source = tooltip.tooltip_source.clone();
                         move |window: &mut Window, cx: &mut App| {
                             let text_layout = tooltip_source.borrow().as_ref()?.0.clone();
                             text_layout
@@ -1861,9 +1881,10 @@ impl Element for InteractiveText {
                     });
 
                     let is_pressed = {
-                        let mouse_down = interactive_state.mouse_down.clone();
+                        let pointer = pointer.clone();
                         move |window: &Window| {
-                            mouse_down
+                            pointer
+                                .mouse_down
                                 .get()
                                 .is_some_and(|press| press.is_current(window))
                         }
@@ -1872,7 +1893,7 @@ impl Element for InteractiveText {
                     // This is called during prepaint, before the window's hit test is updated,
                     // so test the hitboxes of this frame.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let tooltip_source = interactive_state.tooltip_source.clone();
+                        let tooltip_source = tooltip.tooltip_source.clone();
                         let is_pressed = is_pressed.clone();
                         move |window: &Window| {
                             let position = window.mouse_position();
@@ -1902,14 +1923,13 @@ impl Element for InteractiveText {
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let hovered_index = interactive_state.hovered_index.clone();
                         let active_tooltip = active_tooltip.clone();
                         let build_tooltip = build_tooltip.clone();
                         move |event: &MouseMoveEvent, phase, window, cx| {
                             // `hovered_index` keeps the previous character until the bubble phase.
                             if phase == DispatchPhase::Capture
                                 && hitbox.is_hovered(window)
-                                && hovered_index.get()
+                                && pointer.hovered_index.get()
                                     != text_layout.source_index_for_position(event.position)
                             {
                                 rebuild_visible_tooltip(
@@ -1944,7 +1964,7 @@ impl Element for InteractiveText {
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
-                        interactive_state.long_press_tooltip_active.clone(),
+                        tooltip.long_press_tooltip_active.clone(),
                         None,
                         window,
                     );
@@ -2717,7 +2737,7 @@ mod tests {
             line_height: px(20.),
             wrap_width: Some(px(20.)),
             truncate_width: None,
-            elisions: SmallVec::new(),
+            elisions: None,
             size: None,
             placement: None,
         }));
@@ -4197,5 +4217,138 @@ mod tests {
         });
         assert_eq!(layout.text(), "plain");
         assert_eq!(layout.len(), 5);
+    }
+
+    #[test]
+    fn text_layout_inner_and_interactive_text_state_stay_compact() {
+        assert!(
+            size_of::<TextLayoutInner>() <= 224,
+            "TextLayoutInner grew to {} bytes",
+            size_of::<TextLayoutInner>()
+        );
+        assert!(
+            size_of::<InteractiveTextState>() <= 16,
+            "InteractiveTextState grew to {} bytes",
+            size_of::<InteractiveTextState>()
+        );
+        let default_state = InteractiveTextState::default();
+        assert!(default_state.pointer.is_none());
+        assert!(default_state.tooltip.is_none());
+    }
+
+    #[gpui::test]
+    fn interactive_text_without_tooltip_skips_tooltip_state_and_clears_on_removal(
+        cx: &mut TestAppContext,
+    ) {
+        struct ProbeInteractiveText {
+            inner: InteractiveText,
+            observed: Rc<RefCell<Option<(bool, bool)>>>,
+        }
+
+        impl Element for ProbeInteractiveText {
+            type RequestLayoutState = <InteractiveText as Element>::RequestLayoutState;
+            type PrepaintState = <InteractiveText as Element>::PrepaintState;
+
+            fn id(&self) -> Option<ElementId> {
+                self.inner.id()
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                global_id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, Self::RequestLayoutState) {
+                self.inner
+                    .request_layout(global_id, inspector_id, window, cx)
+            }
+
+            fn prepaint(
+                &mut self,
+                global_id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                state: &mut Self::RequestLayoutState,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> Self::PrepaintState {
+                self.inner
+                    .prepaint(global_id, inspector_id, bounds, state, window, cx)
+            }
+
+            fn paint(
+                &mut self,
+                global_id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                request_layout: &mut Self::RequestLayoutState,
+                prepaint: &mut Self::PrepaintState,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                self.inner.paint(
+                    global_id,
+                    inspector_id,
+                    bounds,
+                    request_layout,
+                    prepaint,
+                    window,
+                    cx,
+                );
+                if let Some(id) = global_id {
+                    window.with_element_state_mut::<InteractiveTextState, _>(id, |state, _| {
+                        let state = state.as_ref().expect("interactive text state must exist");
+                        *self.observed.borrow_mut() =
+                            Some((state.pointer.is_some(), state.tooltip.is_some()));
+                    });
+                }
+            }
+        }
+
+        struct ToggleTooltipText {
+            with_tooltip: bool,
+            observed: Rc<RefCell<Option<(bool, bool)>>>,
+        }
+
+        impl Render for ToggleTooltipText {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let mut text = InteractiveText::new("toggle-text", StyledText::new("hello"))
+                    .on_click(vec![0..5], |_, _, _| {});
+                if self.with_tooltip {
+                    text = text.tooltip(|_, _, _| None);
+                }
+                ProbeInteractiveText {
+                    inner: text,
+                    observed: self.observed.clone(),
+                }
+            }
+        }
+
+        let observed = Rc::new(RefCell::new(None));
+        let (view, cx) = cx.add_window_view(|_, _| ToggleTooltipText {
+            with_tooltip: false,
+            observed: observed.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(*observed.borrow(), Some((true, false)));
+
+        view.update(cx, |this, cx| {
+            this.with_tooltip = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(*observed.borrow(), Some((true, true)));
+
+        view.update(cx, |this, cx| {
+            this.with_tooltip = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(*observed.borrow(), Some((true, false)));
     }
 }
