@@ -43,7 +43,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{read_from_clipboard, write_to_clipboard};
+use crate::clipboard::{DelayedFormats, read_from_clipboard, write_to_clipboard};
 use crate::destination_list::JumpList;
 use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
@@ -108,6 +108,7 @@ pub(crate) struct WindowsPlatformInner {
     appearance_override: Cell<Option<WindowAppearance>>,
     state: WindowsPlatformState,
     clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
+    delayed_clipboard_formats: DelayedFormats,
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
     vsync_refresh_dirty: Arc<AtomicBool>,
@@ -328,6 +329,11 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clipboard_for_test(&self) -> (HWND, &DelayedFormats) {
+        (self.handle, &self.inner.delayed_clipboard_formats)
     }
 
     #[cfg(test)]
@@ -1048,7 +1054,12 @@ impl Platform for WindowsPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(self.handle, item);
+        write_to_clipboard(
+            self.handle,
+            item,
+            &self.inner.delayed_clipboard_formats,
+            &self.foreground_executor.background_executor(),
+        );
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
@@ -1215,6 +1226,7 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
+            delayed_clipboard_formats: DelayedFormats::default(),
             windows: WindowRegistry::new(context.validation_number, vsync_refresh_dirty.clone()),
             appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
@@ -1309,7 +1321,21 @@ impl WindowsPlatformInner {
                 self.handle_display_change()
             }
             WM_QUERYENDSESSION => Some(1),
-            WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
+            WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(handle, lparam),
+            WM_RENDERFORMAT => {
+                self.delayed_clipboard_formats
+                    .render(wparam.0 as u32, self.foreground.executor());
+                Some(0)
+            }
+            WM_RENDERALLFORMATS => {
+                self.delayed_clipboard_formats
+                    .render_all(handle, self.foreground.executor());
+                Some(0)
+            }
+            WM_DESTROYCLIPBOARD => {
+                self.delayed_clipboard_formats.clear();
+                Some(0)
+            }
             _ => None,
         };
         if let Some(result) = handled {
@@ -1363,12 +1389,18 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn handle_end_session(&self) -> Option<isize> {
+    fn handle_end_session(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let mut shutdown_completed = false;
         self.with_callback(
             |callbacks| &callbacks.quit,
             |callback| shutdown_completed = callback(),
         );
+        // The clipboard outlives the app only if an installer closes it, not the session.
+        if shutdown_completed && lparam.0 as u32 & ENDSESSION_CLOSEAPP != 0 {
+            // Exiting here skips the WM_RENDERALLFORMATS that destroying the window sends.
+            self.delayed_clipboard_formats
+                .render_all(handle, self.foreground.executor());
+        }
         log::logger().flush();
         if shutdown_completed {
             std::process::exit(0);

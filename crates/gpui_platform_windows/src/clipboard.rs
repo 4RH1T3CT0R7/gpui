@@ -1,34 +1,44 @@
 use std::{
+    cell::RefCell,
     ffi::OsString,
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::Path,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{E_ACCESSDENIED, HANDLE, HGLOBAL, HWND, POINT},
+    Foundation::{E_ACCESSDENIED, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, POINT, SetLastError},
     System::{
+        Com::COINIT_MULTITHREADED,
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
             GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, OpenClipboard,
             RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
     },
-    UI::Shell::{DROPFILES, DragQueryFileW, HDROP},
+    UI::{
+        Shell::{DROPFILES, DragQueryFileW, HDROP},
+        WindowsAndMessaging::{
+            MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE,
+            PeekMessageW, QS_SENDMESSAGE,
+        },
+    },
 };
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat,
+    BackgroundExecutor, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString,
+    ExternalPaths, ForegroundExecutor, Image, ImageDecodeLimits, ImageFormat, Task,
 };
 
 use crate::platform::shell_path;
+use crate::util::ComApartment;
+use crate::wic;
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
@@ -103,38 +113,141 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
     LockedGlobal::lock(global)
 }
 
-fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
-    if item.entries().iter().any(
-        |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::PNG),
-    ) {
-        return None;
+/// An image format that is on the clipboard without data until a program asks for it.
+enum DelayedFormat {
+    /// Encoding is slow, so it runs in the background from the moment of the copy.
+    Png(Task<Result<Vec<u8>>>),
+    /// The result is large, so decoding waits for the first program that asks. It then runs
+    /// on the UI thread.
+    Bitmap(Arc<Image>),
+}
+
+impl DelayedFormat {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Png(_) => *CLIPBOARD_PNG_FORMAT,
+            // Windows makes CF_DIB and CF_BITMAP from it.
+            Self::Bitmap(_) => CF_DIBV5.0 as u32,
+        }
     }
 
-    item.entries().iter().find_map(|entry| {
-        let ClipboardEntry::Image(image) = entry else {
-            return None;
+    fn render(self, executor: &ForegroundExecutor) -> Result<Owned<HGLOBAL>> {
+        let bytes = match self {
+            Self::Png(png) => executor.block_on(png)?,
+            Self::Bitmap(image) => {
+                wic::convert_to_dib(image.bytes(), ImageDecodeLimits::default())?
+            }
         };
-        if image.format == ImageFormat::SVG {
-            return None;
-        }
-        crate::wic::convert_to_png(image.bytes(), ImageDecodeLimits::default())
+        global_bytes(&bytes)
+    }
+}
+
+/// Makes a PNG and a bitmap of the first image Windows can decode. An explicit PNG stays
+/// the only one.
+fn delayed_formats(
+    item: ClipboardItem,
+    executor: &BackgroundExecutor,
+    encode_png: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
+) -> Vec<DelayedFormat> {
+    let images = item
+        .into_entries()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::Image(image) if image.format != ImageFormat::SVG => Some(image),
+            ClipboardEntry::Image(_)
+            | ClipboardEntry::String(_)
+            | ClipboardEntry::ExternalPaths(_) => None,
+        })
+        .collect_vec();
+    let has_png = images.iter().any(|image| image.format == ImageFormat::PNG);
+    let Some(image) = images.into_iter().find(|image| {
+        wic::check_image(image.bytes(), ImageDecodeLimits::default())
             .map_err(|error| {
                 log::debug!(
-                    "No clipboard PNG fallback for {:?}: {error:#}",
+                    "No clipboard PNG or bitmap for {:?}: {error:#}",
                     image.format
                 )
             })
-            .ok()
-    })
+            .is_ok()
+    }) else {
+        return Vec::new();
+    };
+
+    let image = Arc::new(image);
+    let bitmap = DelayedFormat::Bitmap(image.clone());
+    if has_png {
+        return vec![bitmap];
+    }
+    let png = executor.spawn(async move {
+        // This fails if COM already runs here in another mode, which WIC can use as well.
+        let _com = ComApartment::new(COINIT_MULTITHREADED);
+        encode_png(image.bytes())
+    });
+    vec![DelayedFormat::Png(png), bitmap]
 }
 
-pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
+/// The formats of our last copy that no program has asked for yet.
+#[derive(Default)]
+pub(crate) struct DelayedFormats(RefCell<Vec<DelayedFormat>>);
+
+impl DelayedFormats {
+    /// Answers `WM_RENDERFORMAT`. The program that asks has opened the clipboard for us.
+    pub(crate) fn render(&self, id: u32, executor: &ForegroundExecutor) {
+        // Windows can send us messages during the calls below, so end the borrow first.
+        let format = {
+            let mut formats = self.0.borrow_mut();
+            let index = formats.iter().position(|format| format.id() == id);
+            index.map(|index| formats.remove(index))
+        };
+        let Some(format) = format else {
+            return;
+        };
+        if let Err(error) = format
+            .render(executor)
+            .and_then(|data| publish_formats(vec![(id, data)], set_format))
+        {
+            log::error!("Failed to convert the copied image: {error:#}");
+        }
+    }
+
+    /// Answers `WM_RENDERALLFORMATS`: the data has to outlive our window.
+    pub(crate) fn render_all(&self, owner: HWND, executor: &ForegroundExecutor) {
+        let ids = self.0.borrow().iter().map(DelayedFormat::id).collect_vec();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(_clip) = ClipboardGuard::open(Some(owner)) else {
+            return;
+        };
+        // SAFETY: This only queries the owner, another program may have copied meanwhile.
+        if unsafe { GetClipboardOwner() }.ok() != Some(owner) {
+            return;
+        }
+        for id in ids {
+            self.render(id, executor);
+        }
+    }
+
+    /// Answers `WM_DESTROYCLIPBOARD`, which another copy causes.
+    pub(crate) fn clear(&self) {
+        self.0.take();
+    }
+}
+
+pub(crate) fn write_to_clipboard(
+    owner: HWND,
+    item: ClipboardItem,
+    last_copy: &DelayedFormats,
+    executor: &BackgroundExecutor,
+) {
     let result: Result<()> = (|| {
         let formats = prepare_formats(&item)?;
         if formats.is_empty() {
             return Ok(());
         }
         anyhow::ensure!(!owner.is_invalid(), "missing clipboard owner");
+        let delayed = delayed_formats(item, executor, |bytes| {
+            wic::convert_to_png(bytes, ImageDecodeLimits::default())
+        });
         let Some(_clip) = ClipboardGuard::open(Some(owner)) else {
             return Ok(());
         };
@@ -145,15 +258,36 @@ pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
             unsafe { GetClipboardOwner()? } == owner,
             "lost clipboard ownership"
         );
-        publish_formats(formats, |format, global| {
-            // SAFETY: The unlocked allocation belongs to us until the call succeeds.
-            unsafe { SetClipboardData(format, Some(HANDLE(global.0)))? };
-            Ok(())
-        })
+        publish_formats(formats, set_format)?;
+
+        // EmptyClipboard has cleared the formats of our last copy, so store the new ones now.
+        let ids = delayed.iter().map(DelayedFormat::id).collect_vec();
+        last_copy.0.replace(delayed);
+        ids.into_iter().try_for_each(delay_format)
     })();
 
     if let Err(e) = result {
         log::error!("Failed to write to clipboard: {e}");
+    }
+}
+
+fn set_format(format: u32, global: &Owned<HGLOBAL>) -> Result<()> {
+    // SAFETY: The unlocked allocation belongs to us until the call succeeds.
+    unsafe { SetClipboardData(format, Some(HANDLE(global.0)))? };
+    Ok(())
+}
+
+/// Offers a format without data. Windows sends `WM_RENDERFORMAT` when a program asks for it.
+fn delay_format(format: u32) -> Result<()> {
+    // SAFETY: No handle is passed.
+    let result = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        SetClipboardData(format, None)
+    };
+    // The null handle comes back on success too, so only the error code tells.
+    match result {
+        Err(error) if error.code().is_err() => Err(error.into()),
+        Ok(_) | Err(_) => Ok(()),
     }
 }
 
@@ -198,9 +332,6 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     }
     if let Some(index) = file_index {
         formats.insert(index, (CF_HDROP.0 as u32, paths.into_global()?));
-    }
-    if let Some(png) = png_fallback(item) {
-        formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
     }
     Ok(formats)
 }
@@ -510,15 +641,40 @@ impl ClipboardGuard {
     /// each change, so wait for them instead of losing the copy or paste.
     fn open(owner: Option<HWND>) -> Option<Self> {
         const RETRY_FOR: Duration = Duration::from_millis(100);
-        const RETRY_INTERVAL: Duration = Duration::from_millis(5);
+        const RETRY_INTERVAL_MS: u32 = 5;
 
-        let started_at = Instant::now();
+        let mut deadline = Instant::now() + RETRY_FOR;
         loop {
             // SAFETY: Writers supply the live platform HWND; readers need no owner.
             match unsafe { OpenClipboard(owner) } {
                 Ok(()) => return Some(Self),
-                Err(e) if e.code() == E_ACCESSDENIED && started_at.elapsed() < RETRY_FOR => {
-                    std::thread::sleep(RETRY_INTERVAL);
+                Err(e) if e.code() == E_ACCESSDENIED && Instant::now() < deadline => {
+                    // The other program may be waiting for a format we delayed, so let its
+                    // WM_RENDERFORMAT in. It keeps the clipboard open until we answer.
+                    // Other messages sent to our windows run here too, while `App` may be
+                    // borrowed.
+                    // SAFETY: This only waits for messages of this thread.
+                    unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            None,
+                            RETRY_INTERVAL_MS,
+                            QS_SENDMESSAGE,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    };
+                    let answering = Instant::now();
+                    // SAFETY: This only delivers sent messages, and `MSG` is writable.
+                    let _ = unsafe {
+                        PeekMessageW(
+                            &mut MSG::default(),
+                            None,
+                            0,
+                            0,
+                            PM_NOREMOVE | PM_QS_SENDMESSAGE,
+                        )
+                    };
+                    // Making a format can take longer than the whole wait, so it doesn't count.
+                    deadline += answering.elapsed();
                 }
                 Err(e) => {
                     log::error!("Failed to open clipboard: {e}");
@@ -571,8 +727,36 @@ impl Drop for LockedGlobal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::ComApartment;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use gpui::Platform as _;
+    use windows::Win32::{
+        System::Com::COINIT_APARTMENTTHREADED,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WM_DESTROYCLIPBOARD, WM_NULL,
+        },
+    };
+
+    /// An owner for the clipboard. It ends with the thread that calls this.
+    fn message_window() -> HWND {
+        // SAFETY: The system class needs no instance.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
 
     fn files(paths: &[&str]) -> ClipboardEntry {
         ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -736,39 +920,42 @@ mod tests {
 
     #[test]
     fn clipboard_waits_for_another_program_to_close_it() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        };
-
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
         // The clipboard is only opened. Nothing reads or changes it.
         let (send, receive) = std::sync::mpsc::channel();
         let other = std::thread::spawn(move || {
             // Without an owner window here, Windows would let the other thread in as well.
-            // SAFETY: The system class needs no instance. The window ends with this thread.
-            let owner = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    windows::core::w!("STATIC"),
-                    None,
-                    WINDOW_STYLE(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(HWND_MESSAGE),
-                    None,
-                    None,
-                    None,
-                )
-            };
-            let clipboard = ClipboardGuard::open(Some(owner.unwrap()));
+            let clipboard = ClipboardGuard::open(Some(message_window()));
             send.send(clipboard.is_some()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         });
         assert!(receive.recv().unwrap());
         let clipboard = ClipboardGuard::open(None);
         other.join().unwrap();
         assert!(clipboard.is_some());
+    }
+
+    #[test]
+    fn clipboard_opens_after_answering_the_program_that_holds_it() {
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        // The clipboard is only opened. Nothing reads or changes it.
+        let owner = crate::wrapper::SafeHwnd::from(message_window());
+        let (send, receive) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let clipboard = ClipboardGuard::open(Some(message_window()));
+            send.send(clipboard.is_some()).unwrap();
+            // Like a program that asks for delayed formats, this keeps the clipboard open
+            // until the thread of the owner answers. Many answers must not end the wait.
+            for _ in 0..40 {
+                // SAFETY: The message has no payload. The other thread waits for this one.
+                unsafe { SendMessageW(owner.as_raw(), WM_NULL, None, None) };
+            }
+        });
+        assert!(receive.recv().unwrap());
+        let clipboard = ClipboardGuard::open(None);
+        assert!(clipboard.is_some());
+        drop(clipboard);
+        other.join().unwrap();
     }
 
     #[test]
@@ -780,7 +967,6 @@ mod tests {
         );
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
-        use gpui::Platform as _;
         let platform = crate::WindowsPlatform::new(true).unwrap();
         let write_to_clipboard = |item| platform.write_to_clipboard(item);
         for (text, native, expected) in [
@@ -848,10 +1034,155 @@ mod tests {
         let after = ClipboardItem::new_string("after".into());
         write_to_clipboard(after.clone());
         assert_eq!(read_from_clipboard(None), Some(after));
+
+        let read_image = |preferred: Option<ImageFormat>| {
+            let preferences = preferred.map(|format| ClipboardImagePreferences::new(&[format]));
+            let item = read_from_clipboard(preferences.as_ref()).unwrap();
+            let [ClipboardEntry::Image(image)] = item.entries() else {
+                panic!("expected only an image");
+            };
+            image.clone()
+        };
+        let gif = ClipboardItem::from(Image::from_bytes(ImageFormat::GIF, GIF.to_vec()));
+        let check_gif = || {
+            let original = read_image(None);
+            assert_eq!(original.format, ImageFormat::GIF);
+            assert!(original.bytes().starts_with(GIF));
+            let png = read_image(Some(ImageFormat::PNG));
+            assert_eq!(png.format, ImageFormat::PNG);
+            assert_eq!(
+                pixels(png.bytes(), image::ImageFormat::Png).as_raw(),
+                GIF_PIXELS.as_flattened()
+            );
+            let bitmap = read_image(Some(ImageFormat::BMP));
+            assert_eq!(bitmap.format, ImageFormat::BMP);
+            let bitmap = pixels(bitmap.bytes(), image::ImageFormat::Bmp);
+            assert_eq!(bitmap.dimensions(), (2, 2));
+            assert_eq!(bitmap.get_pixel(1, 1).0[..3], [255, 0, 0]);
+        };
+        write_to_clipboard(gif.clone());
+        check_gif();
+
+        // The header is fine, but the pixels are missing.
+        let mut broken = image.bytes()[..100].to_vec();
+        broken.resize(200, 0);
+        write_to_clipboard(ClipboardItem::from(Image::from_bytes(
+            ImageFormat::PNG,
+            broken.clone(),
+        )));
+        let original = read_image(Some(ImageFormat::BMP));
+        assert_eq!(original.format, ImageFormat::PNG);
+        assert!(original.bytes().starts_with(&broken));
+
+        // The app copies again while a program waits for a PNG that takes longer to make than
+        // the app waits for the clipboard.
+        write_to_clipboard(gif.clone());
+        let (owner, delayed) = platform.clipboard_for_test();
+        let executor = platform.foreground_executor().background_executor();
+        let encoding = executor.timer(Duration::from_millis(200));
+        let png = executor.spawn(async move {
+            encoding.await;
+            anyhow::bail!("simulated failure")
+        });
+        let replaced = std::mem::replace(&mut delayed.0.borrow_mut()[0], DelayedFormat::Png(png));
+        assert!(matches!(replaced, DelayedFormat::Png(_)));
+        let owner = crate::wrapper::SafeHwnd::from(owner);
+        let (send, receive) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let _clip = ClipboardGuard::open(Some(message_window())).unwrap();
+            send.send(()).unwrap();
+            assert!(get_clipboard_data(*CLIPBOARD_PNG_FORMAT).is_none());
+            // The clipboard stays open until the app has looked at it once more.
+            // SAFETY: The message has no payload. The other thread waits for this one.
+            unsafe { SendMessageW(owner.as_raw(), WM_NULL, None, None) };
+        });
+        receive.recv().unwrap();
+        let after = ClipboardItem::new_string("after the PNG".into());
+        write_to_clipboard(after.clone());
+        assert_eq!(read_from_clipboard(None), Some(after));
+        other.join().unwrap();
+
+        // Nobody has asked for the PNG and the bitmap when the app exits.
+        write_to_clipboard(gif);
+        drop(platform);
+        check_gif();
     }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\
         \x2c\x01\0\x01\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    const GIF_PIXELS: [[u8; 4]; 4] = [[0; 4], [0; 4], [0; 4], [255, 0, 0, 255]];
+
+    fn pixels(bytes: &[u8], format: image::ImageFormat) -> image::RgbaImage {
+        image::load_from_memory_with_format(bytes, format)
+            .unwrap()
+            .into_rgba8()
+    }
+
+    /// The formats a copy of `item` offers without data, and the data a program gets.
+    fn render_delayed(
+        platform: &crate::WindowsPlatform,
+        item: &ClipboardItem,
+    ) -> Vec<(u32, Vec<u8>)> {
+        let executor = platform.foreground_executor();
+        let encode_png = |bytes: &[u8]| wic::convert_to_png(bytes, ImageDecodeLimits::default());
+        delayed_formats(item.clone(), &executor.background_executor(), encode_png)
+            .into_iter()
+            .map(|format| {
+                let id = format.id();
+                let data = format.render(&executor).unwrap();
+                let data = LockedGlobal::lock(*data).unwrap().as_bytes().to_vec();
+                (id, data)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clipboard_copy_does_not_wait_for_the_png() {
+        let platform = crate::WindowsPlatform::new(true).unwrap();
+        let item = ClipboardItem::from(Image::from_bytes(ImageFormat::GIF, GIF.to_vec()));
+        let formats = prepare_formats(&item).unwrap();
+        let [(id, original)] = formats.as_slice() else {
+            panic!("expected only the original image");
+        };
+        assert_eq!(*id, *CLIPBOARD_GIF_FORMAT);
+        let original = LockedGlobal::lock(**original).unwrap();
+        assert!(original.as_bytes().starts_with(GIF));
+
+        let (finish, wait) = std::sync::mpsc::channel();
+        let executor = platform.foreground_executor();
+        let delayed = delayed_formats(item, &executor.background_executor(), move |bytes| {
+            wait.recv()?;
+            Ok(bytes.to_vec())
+        });
+        let Ok([DelayedFormat::Png(png), DelayedFormat::Bitmap(_)]) =
+            <[DelayedFormat; 2]>::try_from(delayed)
+        else {
+            panic!("expected a PNG before the bitmap");
+        };
+        assert!(!png.is_ready());
+        finish.send(()).unwrap();
+        assert_eq!(executor.block_on(png).unwrap(), GIF);
+    }
+
+    #[test]
+    fn clipboard_bitmap_keeps_rows_and_transparency() {
+        let platform = crate::WindowsPlatform::new(true).unwrap();
+        let source = image::RgbaImage::from_fn(2, 3, |x, y| {
+            image::Rgba([10 + x as u8, 20 + y as u8, 30, [255, 128, 0][y as usize]])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let item = ClipboardItem::from(Image::from_bytes(ImageFormat::PNG, png.into_inner()));
+
+        // The PNG itself is on the clipboard already.
+        let delayed = render_delayed(&platform, &item);
+        let [(id, dib)] = delayed.as_slice() else {
+            panic!("expected only a bitmap");
+        };
+        assert_eq!(*id, CF_DIBV5.0 as u32);
+        let bmp = convert_dib_to_bmp(dib).unwrap();
+        assert_eq!(pixels(&bmp, image::ImageFormat::Bmp), source);
+    }
 
     #[test]
     fn clipboard_png_checks_the_logical_canvas_before_encoding() {
@@ -867,11 +1198,11 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_png_uses_the_bytes_and_skips_failed_conversions() {
-        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+    fn clipboard_converts_the_bytes_and_skips_unknown_images() {
+        let platform = crate::WindowsPlatform::new(true).unwrap();
         let bad = Image::from_bytes(ImageFormat::JPEG, b"not an image".to_vec());
-        let mut item = ClipboardItem::from(bad.clone());
-        assert!(png_fallback(&item).is_none());
+        let mut item = ClipboardItem::from(bad);
+        assert!(render_delayed(&platform, &item).is_empty());
         let mut dib = [0u8; 44];
         dib[0..4].copy_from_slice(&40u32.to_le_bytes());
         dib[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -884,12 +1215,19 @@ mod tests {
             convert_dib_to_bmp(&dib).unwrap(),
         );
         item.entries.push(image.into());
-        let png = png_fallback(&item).unwrap();
-        let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .unwrap()
-            .into_rgba8();
-        assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
-        assert_eq!(item.entries[0], ClipboardEntry::Image(bad));
+        let delayed = render_delayed(&platform, &item);
+        let [(png_id, png), (bitmap_id, bitmap)] = delayed.as_slice() else {
+            panic!("expected a PNG and a bitmap");
+        };
+        assert_eq!(*png_id, *CLIPBOARD_PNG_FORMAT);
+        assert_eq!(*bitmap_id, CF_DIBV5.0 as u32);
+        let bitmap = convert_dib_to_bmp(bitmap).unwrap();
+        for pixels in [
+            pixels(png, image::ImageFormat::Png),
+            pixels(&bitmap, image::ImageFormat::Bmp),
+        ] {
+            assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
+        }
     }
 
     #[test]
@@ -983,28 +1321,50 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_png_preserves_gif_canvas_and_offset() {
-        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+    fn clipboard_conversions_preserve_gif_canvas_and_offset() {
+        let platform = crate::WindowsPlatform::new(true).unwrap();
         let item = ClipboardItem::from(Image::from_bytes(ImageFormat::GIF, GIF.to_vec()));
-        let png = png_fallback(&item).expect("expected a PNG representation");
-        let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .unwrap()
-            .into_rgba8();
-        assert_eq!(pixels.dimensions(), (2, 2));
-        assert_eq!(pixels.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert_eq!(pixels.get_pixel(1, 1).0, [255, 0, 0, 255]);
+        let delayed = render_delayed(&platform, &item);
+        let [(_, png), (_, bitmap)] = delayed.as_slice() else {
+            panic!("expected a PNG and a bitmap");
+        };
+        let bitmap = convert_dib_to_bmp(bitmap).unwrap();
+        for pixels in [
+            pixels(png, image::ImageFormat::Png),
+            pixels(&bitmap, image::ImageFormat::Bmp),
+        ] {
+            assert_eq!(pixels.dimensions(), (2, 2));
+            assert_eq!(pixels.as_raw(), GIF_PIXELS.as_flattened());
+        }
     }
 
     #[test]
     fn clipboard_png_never_replaces_an_explicit_png() {
-        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let platform = crate::WindowsPlatform::new(true).unwrap();
         let item = ClipboardItem {
             entries: vec![
                 Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]).into(),
                 Image::from_bytes(ImageFormat::GIF, GIF.to_vec()).into(),
             ],
         };
-        assert!(png_fallback(&item).is_none());
+        let ids = render_delayed(&platform, &item)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect_vec();
+        assert_eq!(ids, [CF_DIBV5.0 as u32]);
+    }
+
+    #[test]
+    fn another_copy_drops_the_formats_nobody_asked_for() {
+        let platform = crate::WindowsPlatform::new(true).unwrap();
+        let image = Arc::new(Image::from_bytes(ImageFormat::GIF, GIF.to_vec()));
+        let (window, delayed) = platform.clipboard_for_test();
+        delayed
+            .0
+            .replace(vec![DelayedFormat::Bitmap(image.clone())]);
+        // SAFETY: The message has no payload, and the platform keeps its window alive.
+        unsafe { SendMessageW(window, WM_DESTROYCLIPBOARD, None, None) };
+        assert_eq!(Arc::strong_count(&image), 1);
     }
 
     #[test]
