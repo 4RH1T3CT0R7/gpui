@@ -77,7 +77,7 @@ impl From<String> for ArcCow<'_, str> {
 
 impl From<&String> for ArcCow<'_, str> {
     fn from(value: &String) -> Self {
-        Self::Owned(value.clone().into())
+        Self::Owned(Arc::from(value.as_str()))
     }
 }
 
@@ -136,6 +136,25 @@ impl<T: ?Sized + Debug> Debug for ArcCow<'_, T> {
         match self {
             ArcCow::Borrowed(borrowed) => Debug::fmt(borrowed, f),
             ArcCow::Owned(owned) => Debug::fmt(&**owned, f),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_reference_converts_to_independent_owned_str() {
+        for text in ["", "hello", "café 🐈"] {
+            let mut source = text.to_owned();
+            let converted: ArcCow<'static, str> = ArcCow::from(&source);
+            source.clear();
+            drop(source);
+
+            assert!(matches!(&converted, ArcCow::Owned(_)));
+            assert_eq!(converted.as_ref(), text);
+            assert_eq!(converted.clone().as_ref(), text);
         }
     }
 }
