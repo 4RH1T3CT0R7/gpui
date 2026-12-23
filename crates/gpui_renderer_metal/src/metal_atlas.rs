@@ -6,8 +6,8 @@ use gpui::{
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource, MTLSize, MTLStorageMode,
-    MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBuffer, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource, MTLResourceOptions,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
 use std::{borrow::Cow, cell::RefCell, ptr::NonNull, sync::Arc};
@@ -396,10 +396,16 @@ impl MetalAtlasTextures {
         } else {
             MTLStorageMode::Managed
         });
-        let metal_texture = self
-            .device
-            .newTextureWithDescriptor(&texture_descriptor)
-            .context("allocating atlas texture")?;
+        let metal_texture = if is_image && !dedicated && self.supports_shared_storage {
+            linear_texture(
+                &self.device,
+                &texture_descriptor,
+                size.width.0 as usize * bytes_per_pixel,
+            )
+        } else {
+            self.device.newTextureWithDescriptor(&texture_descriptor)
+        }
+        .context("allocating atlas texture")?;
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
 
         let index = texture_list.free_list.pop().unwrap_or_else(|| {
@@ -438,6 +444,22 @@ impl MetalAtlasTextures {
         };
         textures.textures.get(id.index as usize)?.as_ref()
     }
+}
+
+/// A texture whose rows lie one after another in shared memory. An upload into it is a plain copy, while Metal
+/// reorders and compresses the pixels of other textures on the CPU.
+fn linear_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    descriptor: &MTLTextureDescriptor,
+    row_bytes: usize,
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let alignment = device.minimumLinearTextureAlignmentForPixelFormat(descriptor.pixelFormat());
+    let row_bytes = row_bytes.next_multiple_of(alignment);
+    let buffer = device.newBufferWithLength_options(
+        row_bytes * descriptor.height(),
+        MTLResourceOptions::StorageModeShared,
+    )?;
+    buffer.newTextureWithDescriptor_offset_bytesPerRow(descriptor, 0, row_bytes)
 }
 
 struct MetalAtlasTexture {
