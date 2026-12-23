@@ -411,8 +411,11 @@ impl Element for Img {
             bounds.size,
             window,
             cx,
-            |_, _, hitbox, window, cx| {
-                if let Some(replacement) = &mut request_layout.replacement {
+            |style, _, hitbox, window, cx| {
+                // A hidden element's children get no layout, so they can't be drawn.
+                if style.display == crate::Display::None {
+                    request_layout.replacement = None;
+                } else if let Some(replacement) = &mut request_layout.replacement {
                     replacement.prepaint(window, cx);
                 }
 
@@ -566,6 +569,35 @@ mod tests {
                 assert_eq!(scene.polychrome_sprites.len(), frames);
             });
         }
+    }
+
+    #[gpui::test]
+    fn hidden_img_does_not_draw_its_fallback_or_loading_element(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = || div().child("No image").into_any_element();
+                div()
+                    .child(
+                        img(ImageSource::Render(test_image(0)))
+                            .hidden()
+                            .with_fallback(text),
+                    )
+                    .child(
+                        img(ImageSource::Custom(Arc::new(|_, _| None)))
+                            .id(TEST_IMG_ID)
+                            .hidden()
+                            .with_loading(text),
+                    )
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| View);
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window.background_executor.advance_clock(LOADING_DELAY);
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
     }
 
     fn test_svg_image(cx: &TestAppContext) -> Arc<RenderImage> {
