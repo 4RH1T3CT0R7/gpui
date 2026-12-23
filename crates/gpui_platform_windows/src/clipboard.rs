@@ -451,23 +451,29 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     } else {
         colors_used
     };
-    let mask_size = if compression == 3 {
-        // BI_BITFIELDS. A 40-byte header is followed by the three masks. Larger headers hold
-        // them at the same offset, and only some producers repeat them after the header.
-        let masks = dib.get(40..52)?;
-        if dib.get(header_size as usize..)?.starts_with(masks) {
-            12
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let pixel_offset = header_size
-        .checked_add(14 + mask_size)?
-        .checked_add(colors.checked_mul(4)?)?;
     let file_size = u32::try_from(dib.len()).ok()?.checked_add(14)?;
+    let mut pixel_offset = header_size
+        .checked_add(14)?
+        .checked_add(colors.checked_mul(4)?)?;
+    if compression == 3 {
+        // BI_BITFIELDS stores three masks after a 40-byte header. Some producers
+        // repeat the embedded masks after larger headers too.
+        let masks = dib.get(40..52)?;
+        if header_size == 40 {
+            pixel_offset = pixel_offset.checked_add(12)?;
+        } else if dib.get(header_size as usize..)?.starts_with(masks) {
+            // The first pixels can match the masks. Only skip a second copy if
+            // there is still room for every DWORD-aligned row, including top-down DIBs.
+            let width = u32::from_le_bytes(dib[4..8].try_into().ok()?);
+            let height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs();
+            let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
+            let pixels = stride.checked_mul(u64::from(height))?;
+            let after_masks = pixel_offset.checked_add(12)?;
+            if u64::from(after_masks).checked_add(pixels)? <= u64::from(file_size) {
+                pixel_offset = after_masks;
+            }
+        }
+    }
     if pixel_offset > file_size {
         return None;
     }
@@ -904,6 +910,39 @@ mod tests {
 
         dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(convert_dib_to_bmp(&dib).is_none());
+    }
+
+    #[test]
+    fn clipboard_dib_keeps_pixels_that_match_the_color_masks() {
+        let masks = [0x00ff0000u32, 0x0000ff00, 0x000000ff].map(u32::to_le_bytes);
+        for (header_size, height, repeat_masks) in
+            [(108usize, 1i32, false), (124, -2, false), (124, 1, true)]
+        {
+            let mut dib = vec![0u8; header_size];
+            dib[0..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+            dib[4..8].copy_from_slice(&4u32.to_le_bytes());
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+            dib[40..52].copy_from_slice(masks.as_flattened());
+            if repeat_masks {
+                dib.extend_from_slice(masks.as_flattened());
+            }
+            // Red, green and blue pixels have exactly the same bytes as the masks.
+            for _ in 0..height.unsigned_abs() {
+                dib.extend_from_slice(masks.as_flattened());
+                dib.extend_from_slice(&[255, 255, 255, 0]);
+            }
+
+            let bmp = convert_dib_to_bmp(&dib).unwrap();
+            let image = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).unwrap();
+            let row = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+            assert_eq!(
+                image.into_rgb8().into_raw(),
+                row.repeat(height.unsigned_abs() as usize)
+            );
+        }
     }
 
     #[test]
