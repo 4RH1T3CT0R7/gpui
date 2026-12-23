@@ -1059,6 +1059,11 @@ impl GpuiMode {
     }
 }
 
+/// Initial chunk size for [`App::event_arena`]. Events are usually small, and
+/// larger payloads spill into dedicated oversized chunks that are released after
+/// sustained small usage.
+const EVENT_ARENA_CHUNK_SIZE: usize = 16 * 1024;
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -1301,7 +1306,7 @@ impl App {
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
                 element_arena: Rc::new(RefCell::new(Arena::new(1024 * 1024))),
-                event_arena: Arena::new(1024 * 1024),
+                event_arena: Arena::new(EVENT_ARENA_CHUNK_SIZE),
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
@@ -5654,5 +5659,40 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    fn event_arena_uses_small_chunks_and_supports_oversized_events(cx: &mut TestAppContext) {
+        struct Emitter;
+        struct SmallEvent(u32);
+        struct BigEvent([u8; 32 * 1024]);
+
+        impl EventEmitter<SmallEvent> for Emitter {}
+        impl EventEmitter<BigEvent> for Emitter {}
+
+        let received_small = Rc::new(Cell::new(None));
+        let received_big = Rc::new(Cell::new(false));
+        let _subs = cx.update(|cx| {
+            let emitter = cx.new(|_| Emitter);
+            let small_sub = cx.subscribe(&emitter, {
+                let received_small = received_small.clone();
+                move |_, event: &SmallEvent, _| received_small.set(Some(event.0))
+            });
+            let big_sub = cx.subscribe(&emitter, {
+                let received_big = received_big.clone();
+                move |_, event: &BigEvent, _| {
+                    received_big.set(event.0.iter().all(|&b| b == 7));
+                }
+            });
+
+            emitter.update(cx, |_, cx| cx.emit(SmallEvent(123)));
+            assert_eq!(cx.event_arena.capacity(), super::EVENT_ARENA_CHUNK_SIZE);
+
+            emitter.update(cx, |_, cx| cx.emit(BigEvent([7u8; 32 * 1024])));
+            assert!(cx.event_arena.capacity() > super::EVENT_ARENA_CHUNK_SIZE);
+            (emitter, small_sub, big_sub)
+        });
+        assert_eq!(received_small.get(), Some(123));
+        assert!(received_big.get());
     }
 }

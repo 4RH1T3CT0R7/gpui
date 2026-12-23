@@ -73,6 +73,14 @@ impl Chunk {
         }
     }
 
+    fn capacity(&self) -> usize {
+        self.end.addr() - self.start.addr()
+    }
+
+    fn used(&self) -> usize {
+        self.offset.addr() - self.start.addr()
+    }
+
     fn reset(&mut self) {
         self.offset = self.start;
     }
@@ -91,6 +99,7 @@ pub(crate) struct Arena {
     scope_depth: usize,
     underused_clears: u8,
     peak_low_chunks: usize,
+    peak_used_oversized: bool,
     underused_element_clears: u8,
     peak_low_elements: usize,
 }
@@ -113,13 +122,14 @@ impl Arena {
             scope_depth: 0,
             underused_clears: 0,
             peak_low_chunks: 0,
+            peak_used_oversized: false,
             underused_element_clears: 0,
             peak_low_elements: 0,
         }
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.chunks.len() * self.chunk_size.get()
+        self.chunks.iter().map(Chunk::capacity).sum()
     }
 
     /// Returns whether nothing has been allocated since the arena was last cleared.
@@ -166,20 +176,37 @@ impl Arena {
             } else {
                 self.current_chunk_index + 1
             };
+            let used_oversized = self.chunks[..used_chunks]
+                .iter()
+                .any(|chunk| chunk.used() > self.chunk_size.get());
+            let has_oversized = self
+                .chunks
+                .iter()
+                .any(|chunk| chunk.capacity() > self.chunk_size.get());
             self.force_clear();
             // Only release unused chunks after the last live value has been
             // dropped, retaining the peak usage observed across the window.
-            if !self.chunks.is_empty() && used_chunks.saturating_mul(2) <= self.chunks.len() {
+            if !self.chunks.is_empty()
+                && (used_chunks.saturating_mul(2) <= self.chunks.len()
+                    || (has_oversized && !used_oversized))
+            {
                 self.peak_low_chunks = self.peak_low_chunks.max(used_chunks);
+                self.peak_used_oversized |= used_oversized;
                 self.underused_clears += 1;
                 if self.underused_clears == CLEARS_BEFORE_SHRINK {
                     self.chunks.truncate(self.peak_low_chunks);
+                    if !self.peak_used_oversized {
+                        self.chunks
+                            .retain(|chunk| chunk.capacity() <= self.chunk_size.get());
+                    }
                     self.underused_clears = 0;
                     self.peak_low_chunks = 0;
+                    self.peak_used_oversized = false;
                 }
             } else {
                 self.underused_clears = 0;
                 self.peak_low_chunks = 0;
+                self.peak_used_oversized = false;
             }
             let element_capacity = self.elements.capacity();
             if element_capacity.saturating_mul(size_of::<ArenaElement>()) > MAX_IDLE_ELEMENTS_BYTES
@@ -258,30 +285,42 @@ impl Arena {
 
     #[inline(never)]
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
-        if self.chunks.is_empty() {
-            self.chunks.push(Chunk::new(self.chunk_size));
-            self.current_chunk_index = 0;
-        } else {
-            self.current_chunk_index += 1;
-            if self.current_chunk_index >= self.chunks.len() {
-                self.chunks.push(Chunk::new(self.chunk_size));
-                assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
+        if !self.chunks.is_empty() {
+            while self.current_chunk_index + 1 < self.chunks.len() {
+                self.current_chunk_index += 1;
+                if let Some(pointer) = self.chunks[self.current_chunk_index].allocate(layout) {
+                    return pointer.as_ptr();
+                }
+            }
+        }
+        if layout.size() <= self.chunk_size.get() {
+            let mut chunk = Chunk::new(self.chunk_size);
+            if let Some(pointer) = chunk.allocate(layout) {
+                self.chunks.push(chunk);
+                self.current_chunk_index = self.chunks.len() - 1;
                 log::trace!(
                     "increased element arena capacity to {}kb",
                     self.capacity() / 1024,
                 );
+                return pointer.as_ptr();
             }
         }
-        let current_chunk = &mut self.chunks[self.current_chunk_index];
-        if let Some(pointer) = current_chunk.allocate(layout) {
-            pointer.as_ptr()
-        } else {
-            panic!(
-                "Arena chunk_size of {} is too small to allocate {} bytes",
-                self.chunk_size,
-                layout.size()
-            );
-        }
+        let min_size = layout
+            .size()
+            .checked_add(layout.align() - 1)
+            .expect("arena allocation size overflow");
+        let alloc_size = NonZeroUsize::new(self.chunk_size.get().max(min_size)).unwrap();
+        let mut chunk = Chunk::new(alloc_size);
+        let pointer = chunk
+            .allocate(layout)
+            .expect("oversized arena chunk must fit allocation");
+        self.chunks.push(chunk);
+        self.current_chunk_index = self.chunks.len() - 1;
+        log::trace!(
+            "increased element arena capacity to {}kb",
+            self.capacity() / 1024,
+        );
+        pointer.as_ptr()
     }
 }
 
@@ -630,5 +669,60 @@ mod tests {
             arena.clear();
         }
         assert_eq!(arena.capacity(), 64);
+    }
+
+    #[test]
+    fn arena_handles_oversized_allocations_and_releases_oversized_chunks() {
+        #[repr(align(64))]
+        struct Aligned([u8; 128]);
+
+        let mut arena = Arena::new(64);
+        let big = arena.alloc(|| [42u8; 256]);
+        let aligned = arena.alloc(|| Aligned([7u8; 128]));
+        assert!(big.iter().all(|&b| b == 42));
+        assert!(aligned.0.iter().all(|&b| b == 7));
+        assert_eq!(aligned.ptr.align_offset(64), 0);
+        let peak = arena.capacity();
+        assert!(peak >= 256 + 128);
+        arena.clear();
+
+        for _ in 0..CLEARS_BEFORE_SHRINK - 1 {
+            arena.alloc(|| 1u8);
+            arena.clear();
+            assert_eq!(arena.capacity(), peak);
+        }
+
+        arena.alloc(|| 1u8);
+        arena.clear();
+        assert_eq!(arena.capacity(), 0);
+
+        let small = arena.alloc(|| 9u64);
+        assert_eq!(*small, 9);
+        assert_eq!(arena.capacity(), 64);
+    }
+
+    #[test]
+    fn arena_keeps_oversized_chunk_when_actively_used_in_shrink_window() {
+        let mut arena = Arena::new(64);
+        arena.alloc(|| [1u8; 256]);
+        let oversized_cap = arena.capacity();
+        assert!(oversized_cap >= 256);
+        arena.clear();
+
+        arena.alloc(|| [2u8; 256]);
+        arena.alloc(|| [3u8; 64]);
+        arena.alloc(|| [4u8; 64]);
+        assert!(arena.capacity() > oversized_cap);
+        arena.clear();
+
+        for _ in 0..CLEARS_BEFORE_SHRINK - 1 {
+            arena.alloc(|| [5u8; 128]);
+            arena.clear();
+            assert!(arena.capacity() > oversized_cap);
+        }
+
+        arena.alloc(|| [5u8; 128]);
+        arena.clear();
+        assert_eq!(arena.capacity(), oversized_cap);
     }
 }
