@@ -1895,8 +1895,10 @@ impl WaylandConnection {
             for mime_type in mime_types {
                 data_source.offer(mime_type);
             }
-            data_source.offer(state.clipboard.self_mime());
+            data_source.offer(state.clipboard.source_mime(&data_source.id()));
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            let queue = state.globals.qh.clone();
+            state.clipboard.bind_source(data_source.id(), &queue);
         }
     }
 
@@ -3661,6 +3663,22 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
     }
 }
 
+impl Dispatch<WlCallback, super::clipboard::RetiredSource> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        previous: &super::clipboard::RetiredSource,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        this.get_client()
+            .borrow_mut()
+            .clipboard
+            .retire_source(&previous.0);
+    }
+}
+
 impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -3675,9 +3693,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
 
         match (kind, event) {
             (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
-                state.clipboard.send(mime_type, fd);
+                state.clipboard.send(&data_source.id(), mime_type, fd);
             }
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+                state.clipboard.cancel_source(&data_source.id());
                 data_source.destroy();
             }
             (DataSourceKind::Drag(uri_list), wl_data_source::Event::Send { fd, .. }) => {
