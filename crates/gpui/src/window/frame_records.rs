@@ -58,12 +58,20 @@ pub(super) struct DragOverHoverBindings {
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
     pub(crate) struct FrameRecordId;
+}
 
-    /// Generational identifier for a [`super::DeferredDraw`] stored on a [`super::Frame`].
-    pub(crate) struct DeferredDrawId;
+/// Generational identifier for a [`super::DeferredDraw`] stored on a [`super::Frame`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub(crate) struct DeferredDrawId {
+    pub(super) index: u32,
+    pub(super) generation: u32,
+}
 
-    /// Generational identifier for an element state slot stored on [`super::Frame`].
-    pub(crate) struct ElementStateId;
+/// Generational identifier for an element state slot stored on [`super::Frame`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub(crate) struct ElementStateId {
+    pub(super) index: u32,
+    pub(super) generation: u32,
 }
 
 /// A value stored in a frame slot that can be temporarily moved out while a callback

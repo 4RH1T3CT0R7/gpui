@@ -60,17 +60,18 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
-use slotmap::SlotMap;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cell::{Cell, RefCell},
+    cmp::Reverse,
+    collections::BinaryHeap,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::{ControlFlow, Range},
+    ops::{ControlFlow, Index, IndexMut, Range},
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
@@ -949,6 +950,17 @@ impl ElementIdStack {
     pub(crate) fn global_id(&self) -> GlobalElementId {
         GlobalElementId::with_hash(&self.ids, self.hash())
     }
+
+    pub(crate) fn to_boxed_slice(&self) -> Box<[ElementId]> {
+        self.ids.as_slice().into()
+    }
+
+    pub(crate) fn restore_from_slice(&mut self, ids: &[ElementId]) {
+        self.clear();
+        for id in ids {
+            self.push(id.clone());
+        }
+    }
 }
 
 impl std::ops::Deref for ElementIdStack {
@@ -964,7 +976,7 @@ pub(crate) struct DeferredDraw {
     priority: usize,
     parent_node: DispatchNodeId,
     a11y_focus_inherited: bool,
-    element_id_stack: ElementIdStack,
+    element_ids: Box<[ElementId]>,
     text_style_stack: Vec<TextStyleRefinement>,
     image_cache_stack: Vec<AnyImageCache>,
     groups: SmallVec<[EnclosingGroup; 2]>,
@@ -1037,10 +1049,217 @@ enum ElementStateHandle {
     New((GlobalElementId, TypeId)),
 }
 
+pub(crate) trait CompactSlotKey: Copy + Eq {
+    fn new(index: u32, generation: u32) -> Self;
+    fn index(self) -> u32;
+    fn generation(self) -> u32;
+}
+
+impl CompactSlotKey for DeferredDrawId {
+    #[inline]
+    fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    #[inline]
+    fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+impl CompactSlotKey for ElementStateId {
+    #[inline]
+    fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    #[inline]
+    fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+struct CompactSlot<V> {
+    generation: u32,
+    value: Option<V>,
+}
+
+const COMPACT_SLOT_MIN_IDLE_BYTES: usize = 16 * 1024;
+
+/// Generational slot storage that reuses lowest freed indices first and
+/// truncates unused tail capacity after sustained low usage.
+pub(crate) struct CompactSlotMap<K, V> {
+    slots: Vec<CompactSlot<V>>,
+    free_indices: BinaryHeap<Reverse<u32>>,
+    len: usize,
+    max_generation: u32,
+    tail_base_generation: u32,
+    slots_retention: BufferRetention,
+    free_indices_retention: BufferRetention,
+    _key: PhantomData<K>,
+}
+
+impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_indices: BinaryHeap::new(),
+            len: 0,
+            max_generation: 1,
+            tail_base_generation: 1,
+            slots_retention: BufferRetention::default(),
+            free_indices_retention: BufferRetention::default(),
+            _key: PhantomData,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[cfg(test)]
+    fn free_indices_capacity(&self) -> usize {
+        self.free_indices.capacity()
+    }
+
+    fn insert(&mut self, value: V) -> K {
+        self.len += 1;
+        if let Some(Reverse(index)) = self.free_indices.pop() {
+            let slot = &mut self.slots[index as usize];
+            debug_assert!(slot.value.is_none());
+            slot.value = Some(value);
+            K::new(index, slot.generation)
+        } else {
+            let index = u32::try_from(self.slots.len()).expect("CompactSlotMap index overflow");
+            let generation = self.tail_base_generation;
+            self.slots.push(CompactSlot {
+                generation,
+                value: Some(value),
+            });
+            K::new(index, generation)
+        }
+    }
+
+    fn get(&self, key: K) -> Option<&V> {
+        let slot = self.slots.get(key.index() as usize)?;
+        if slot.generation != key.generation() {
+            return None;
+        }
+        slot.value.as_ref()
+    }
+
+    fn get_mut(&mut self, key: K) -> Option<&mut V> {
+        let slot = self.slots.get_mut(key.index() as usize)?;
+        if slot.generation != key.generation() {
+            return None;
+        }
+        slot.value.as_mut()
+    }
+
+    fn remove(&mut self, key: K) -> Option<V> {
+        let slot = self.slots.get_mut(key.index() as usize)?;
+        if slot.generation != key.generation() {
+            return None;
+        }
+        let value = slot.value.take()?;
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.max_generation = self.max_generation.max(slot.generation);
+        self.free_indices.push(Reverse(key.index()));
+        self.len -= 1;
+        Some(value)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots.iter().filter_map(|slot| slot.value.as_ref())
+    }
+
+    fn compact_after_frame(&mut self) {
+        if let Some(target) = self.slots_retention.shrink_target(
+            self.len,
+            self.slots.capacity(),
+            size_of::<CompactSlot<V>>(),
+        ) {
+            let mut free = mem::take(&mut self.free_indices).into_vec();
+            free.sort_unstable_by_key(|Reverse(index)| *index);
+            let mut popped_any = false;
+            while let Some(&Reverse(last)) = free.last() {
+                if last as usize + 1 == self.slots.len() {
+                    free.pop();
+                    let popped = self.slots.pop();
+                    debug_assert!(popped.is_some_and(|slot| slot.value.is_none()));
+                    popped_any = true;
+                } else {
+                    break;
+                }
+            }
+            // Advance the base generation for newly pushed tail slots so stale keys
+            // referencing truncated slots can never match a future allocation at the
+            // same index.
+            if popped_any {
+                self.tail_base_generation = self.max_generation.wrapping_add(1).max(1);
+                self.max_generation = self.tail_base_generation;
+            }
+            if free.capacity().saturating_mul(size_of::<Reverse<u32>>())
+                > COMPACT_SLOT_MIN_IDLE_BYTES
+                && free.len() <= free.capacity() / 4
+            {
+                let free_target = free.len().saturating_mul(2);
+                if free_target < free.capacity() {
+                    free.shrink_to(free_target);
+                }
+            }
+            self.free_indices = BinaryHeap::from(free);
+            self.free_indices_retention = BufferRetention::default();
+            if self.slots.len().max(target) < self.slots.capacity() {
+                self.slots.shrink_to(target);
+            }
+        }
+
+        if let Some(free_target) = self.free_indices_retention.shrink_target(
+            self.free_indices.len(),
+            self.free_indices.capacity(),
+            size_of::<Reverse<u32>>(),
+        ) {
+            self.free_indices.shrink_to(free_target);
+        }
+    }
+}
+
+impl<K: CompactSlotKey, V> Index<K> for CompactSlotMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: K) -> &Self::Output {
+        self.get(key).expect("invalid CompactSlotMap key")
+    }
+}
+
+impl<K: CompactSlotKey, V> IndexMut<K> for CompactSlotMap<K, V> {
+    fn index_mut(&mut self, key: K) -> &mut Self::Output {
+        self.get_mut(key).expect("invalid CompactSlotMap key")
+    }
+}
+
 pub(crate) struct Frame {
     focus: Option<FocusId>,
     window_active: bool,
-    pub(crate) element_states: SlotMap<ElementStateId, ElementStateSlot>,
+    pub(crate) element_states: CompactSlotMap<ElementStateId, ElementStateSlot>,
     element_state_ids: FxHashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>>,
     element_state_ids_retention: BufferRetention,
     pub(crate) records: FrameRecords,
@@ -1048,7 +1267,7 @@ pub(crate) struct Frame {
     pub(crate) scene: Scene,
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
     window_control_hitboxes_retention: BufferRetention,
-    pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
+    pub(crate) deferred_draws: CompactSlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
     active_deferred_draws_retention: BufferRetention,
     painted_images: Vec<ImageTileKey>,
@@ -1204,7 +1423,7 @@ impl Frame {
         Frame {
             focus: None,
             window_active: false,
-            element_states: SlotMap::with_key(),
+            element_states: CompactSlotMap::new(),
             element_state_ids: FxHashMap::default(),
             element_state_ids_retention: BufferRetention::default(),
             records: FrameRecords::default(),
@@ -1212,7 +1431,7 @@ impl Frame {
             scene: Scene::default(),
             window_control_hitboxes: Vec::new(),
             window_control_hitboxes_retention: BufferRetention::default(),
-            deferred_draws: SlotMap::with_key(),
+            deferred_draws: CompactSlotMap::new(),
             active_deferred_draws: Vec::new(),
             active_deferred_draws_retention: BufferRetention::default(),
             painted_images: Vec::new(),
@@ -4682,6 +4901,8 @@ impl Window {
         {
             self.rendered_frame.element_state_ids.shrink_to(target);
         }
+        self.rendered_frame.deferred_draws.compact_after_frame();
+        self.rendered_frame.element_states.compact_after_frame();
     }
 
     fn invalidate_entities(&mut self) {
@@ -5100,7 +5321,7 @@ impl Window {
                     ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
-                            .clone_from(&deferred_draw.element_id_stack);
+                            .restore_from_slice(&deferred_draw.element_ids);
                         self.text_style_stack
                             .clone_from(&deferred_draw.text_style_stack);
                         self.a11y.nodes.focus_inherited = deferred_draw.a11y_focus_inherited;
@@ -5216,7 +5437,7 @@ impl Window {
                     // Taken, not cloned, so the frame doesn't keep the caches alive.
                     self.image_cache_stack = mem::take(&mut deferred_draw.image_cache_stack);
                     self.element_id_stack
-                        .clone_from(&deferred_draw.element_id_stack);
+                        .restore_from_slice(&deferred_draw.element_ids);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
                     (
@@ -6000,7 +6221,7 @@ impl Window {
             current_view: self.current_view(),
             parent_node,
             a11y_focus_inherited: self.a11y.nodes.focus_contains_current(),
-            element_id_stack: self.element_id_stack.clone(),
+            element_ids: self.element_id_stack.to_boxed_slice(),
             text_style_stack: self.text_style_stack.clone(),
             image_cache_stack: self.image_cache_stack.clone(),
             groups: self.prepaint_group_hover.clone(),
@@ -18240,6 +18461,228 @@ mod tests {
             assert_eq!(kept_draws.get(), draws_before_next + 1);
         });
         assert!(kept_draws.get() >= 66);
+    }
+
+    #[test]
+    fn deferred_draw_stores_element_ids_out_of_line() {
+        assert!(
+            size_of::<super::DeferredDraw>() <= 320,
+            "DeferredDraw grew to {} bytes",
+            size_of::<super::DeferredDraw>()
+        );
+
+        let cases: &[&[crate::ElementId]] = &[
+            &[],
+            &[crate::ElementId::from("single")],
+            &[
+                crate::ElementId::from("root"),
+                crate::ElementId::from(42usize),
+                crate::ElementId::from(("item", 7usize)),
+            ],
+        ];
+        for ids in cases {
+            let mut original = super::ElementIdStack::default();
+            for id in *ids {
+                original.push(id.clone());
+            }
+            let boxed = original.to_boxed_slice();
+            let mut restored = super::ElementIdStack::default();
+            restored.push(crate::ElementId::from("stale"));
+            restored.restore_from_slice(&boxed);
+            assert_eq!(restored.global_id(), original.global_id());
+            assert_eq!(&*restored, &*original);
+        }
+    }
+
+    #[test]
+    fn compact_slot_map_rejects_stale_keys_after_tail_truncation() {
+        let mut map = super::CompactSlotMap::<super::ElementStateId, [u8; 64]>::new();
+        let keys: Vec<_> = (0..5_000).map(|i| map.insert([i as u8; 64])).collect();
+        let peak_cap = map.capacity();
+        assert!(
+            peak_cap * size_of::<super::CompactSlot<[u8; 64]>>()
+                > super::COMPACT_SLOT_MIN_IDLE_BYTES
+        );
+        assert!(
+            map.free_indices_capacity() * size_of::<std::cmp::Reverse<u32>>()
+                <= super::COMPACT_SLOT_MIN_IDLE_BYTES
+        );
+
+        for &key in &keys[1..] {
+            assert!(map.remove(key).is_some());
+        }
+        assert!(
+            map.free_indices_capacity() * size_of::<std::cmp::Reverse<u32>>()
+                > super::COMPACT_SLOT_MIN_IDLE_BYTES
+        );
+        assert_eq!(map.len(), 1);
+        let stale_tail_key = keys[1];
+        assert!(map.get(stale_tail_key).is_none());
+
+        for _ in 0..63 {
+            map.compact_after_frame();
+        }
+        assert_eq!(map.capacity(), peak_cap);
+
+        map.compact_after_frame();
+        assert!(
+            map.capacity() < peak_cap / 4,
+            "expected capacity {} < {}",
+            map.capacity(),
+            peak_cap / 4
+        );
+        assert!(
+            map.free_indices_capacity() < peak_cap / 4,
+            "expected free_indices capacity {} < {}",
+            map.free_indices_capacity(),
+            peak_cap / 4
+        );
+        assert_eq!(map.get(keys[0]), Some(&[0u8; 64]));
+
+        let replacement = map.insert([255u8; 64]);
+        assert_eq!(replacement.index, stale_tail_key.index);
+        assert_ne!(replacement.generation, stale_tail_key.generation);
+        assert!(map.get(stale_tail_key).is_none());
+        assert!(map.get_mut(stale_tail_key).is_none());
+        assert!(map.remove(stale_tail_key).is_none());
+        assert_eq!(map.get(replacement), Some(&[255u8; 64]));
+    }
+
+    #[gpui::test]
+    fn frame_element_states_and_deferred_draws_shrink_after_sustained_low_usage(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{ElementId, deferred};
+
+        struct BurstView {
+            state_count: Rc<Cell<usize>>,
+            deferred_count: Rc<Cell<usize>>,
+            kept_draws: Rc<Cell<usize>>,
+            deferred_saw_id: Rc<Cell<usize>>,
+        }
+
+        impl Render for BurstView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let state_count = self.state_count.get();
+                let deferred_count = self.deferred_count.get();
+                let kept_draws = self.kept_draws.clone();
+                let deferred_saw_id = self.deferred_saw_id.clone();
+
+                let state_canvas = canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.with_global_id(ElementId::from("kept"), |global_id, window| {
+                            let next =
+                                window.with_element_state::<usize, _>(global_id, |state, _| {
+                                    let next = state.unwrap_or(0) + 1;
+                                    (next, next)
+                                });
+                            kept_draws.set(next);
+                        });
+                        for index in 0..state_count {
+                            window.with_global_id(ElementId::from(index), |global_id, window| {
+                                window.with_element_state::<usize, _>(global_id, |state, _| {
+                                    ((), state.unwrap_or(index))
+                                });
+                            });
+                        }
+                    },
+                )
+                .size_full();
+
+                div()
+                    .id("burst-root")
+                    .size_full()
+                    .child(state_canvas)
+                    .children((0..deferred_count).map(|index| {
+                        let deferred_saw_id = deferred_saw_id.clone();
+                        div().id(("deferred-parent", index)).child(deferred(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    if index == 0 && !window.element_id_stack.is_empty() {
+                                        deferred_saw_id.set(window.element_id_stack.len());
+                                    }
+                                },
+                            )
+                            .size(px(1.)),
+                        ))
+                    }))
+            }
+        }
+
+        let state_count = Rc::new(Cell::new(512));
+        let deferred_count = Rc::new(Cell::new(128));
+        let kept_draws = Rc::new(Cell::new(0));
+        let deferred_saw_id = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| BurstView {
+            state_count: state_count.clone(),
+            deferred_count: deferred_count.clone(),
+            kept_draws: kept_draws.clone(),
+            deferred_saw_id: deferred_saw_id.clone(),
+        });
+        view.update(cx, |_, cx| cx.notify());
+
+        let (peak_states_cap, peak_deferred_cap) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let peak_states_cap = window.rendered_frame.element_states.capacity();
+            let peak_deferred_cap = window.rendered_frame.deferred_draws.capacity();
+            assert!(
+                peak_states_cap * size_of::<super::CompactSlot<super::ElementStateSlot>>()
+                    > super::COMPACT_SLOT_MIN_IDLE_BYTES,
+                "element_states peak bytes too small: {}",
+                peak_states_cap * size_of::<super::CompactSlot<super::ElementStateSlot>>()
+            );
+            assert!(
+                peak_deferred_cap * size_of::<super::CompactSlot<super::DeferredDraw>>()
+                    > super::COMPACT_SLOT_MIN_IDLE_BYTES,
+                "deferred_draws peak bytes too small: {}",
+                peak_deferred_cap * size_of::<super::CompactSlot<super::DeferredDraw>>()
+            );
+            assert!(deferred_saw_id.get() >= 2);
+            (peak_states_cap, peak_deferred_cap)
+        });
+
+        state_count.set(0);
+        deferred_count.set(0);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            // `view.update` auto-drew low-usage frame 1 in `flush_effects`, sweeping the burst.
+            for _ in 0..62 {
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(
+                window.rendered_frame.element_states.capacity(),
+                peak_states_cap
+            );
+            assert_eq!(
+                window.rendered_frame.deferred_draws.capacity(),
+                peak_deferred_cap
+            );
+
+            // Frame 64 truncates unused tails and shrinks both slot maps.
+            window.draw(cx).clear(cx);
+            assert!(
+                window.rendered_frame.element_states.capacity() < peak_states_cap / 4,
+                "element_states did not shrink: {} vs {}",
+                window.rendered_frame.element_states.capacity(),
+                peak_states_cap
+            );
+            assert!(
+                window.rendered_frame.deferred_draws.capacity() < peak_deferred_cap / 4,
+                "deferred_draws did not shrink: {} vs {}",
+                window.rendered_frame.deferred_draws.capacity(),
+                peak_deferred_cap
+            );
+
+            let draws_before_next = kept_draws.get();
+            window.draw(cx).clear(cx);
+            assert_eq!(kept_draws.get(), draws_before_next + 1);
+        });
     }
 }
 
