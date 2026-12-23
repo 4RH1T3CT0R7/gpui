@@ -267,6 +267,9 @@ impl KeyBindingContextPredicate {
 
     /// Find the deepest depth at which the predicate matches.
     pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> {
+        if contexts.is_empty() {
+            return self.eval(contexts).then_some(0);
+        }
         let mut predicate_matches = None;
         for depth in (0..=contexts.len()).rev() {
             let context_slice = &contexts[0..depth];
@@ -279,6 +282,13 @@ impl KeyBindingContextPredicate {
 
     /// Eval a predicate against a set of contexts, arranged from lowest to highest.
     pub fn eval(&self, contexts: &[KeyContext]) -> bool {
+        // With no key context at all, match as in an empty one, so that negations hold.
+        let empty = [KeyContext::default()];
+        let contexts = if contexts.is_empty() {
+            &empty
+        } else {
+            contexts
+        };
         self.eval_inner(contexts, contexts)
     }
 
@@ -941,6 +951,24 @@ mod tests {
         assert!(not_workspace.eval(slice::from_ref(&pane_context)));
         assert!(not_workspace.eval(slice::from_ref(&editor_context)));
         assert!(!not_workspace.eval(&workspace_pane_editor));
+    }
+
+    #[test]
+    fn test_negations_hold_without_key_contexts() {
+        for (source, expected) in [
+            ("!Editor", Some(0)),
+            ("mode != full", Some(0)),
+            ("!Editor && !Terminal", Some(0)),
+            ("!(Workspace > Editor)", Some(0)),
+            ("Editor", None),
+            ("mode == full", None),
+            ("!!Editor", None),
+            ("Workspace > !Editor", None),
+        ] {
+            let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+            assert_eq!(predicate.depth_of(&[]), expected, "{source}");
+            assert_eq!(predicate.eval(&[]), expected.is_some(), "{source}");
+        }
     }
 
     #[test]
