@@ -735,6 +735,96 @@ mod tests {
         })
     }
 
+    #[test]
+    fn growing_the_glyph_atlas_preserves_recorded_sprites() -> Result<()> {
+        use gpui::{FontId, GlyphId, PolychromeSprite, RenderGlyphParams};
+
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(96, 16))?;
+        let atlas = renderer.sprite_atlas();
+        let mut sprites = Vec::new();
+        let mut expected = [[0, 0, 0, 255]; 96 * 16];
+        let mut keys = Vec::new();
+        // Straddle row 128 on the fourth upload, then spill onto a second page.
+        let sizes = [
+            (256, 32),
+            (256, 32),
+            (512, 64),
+            (512, 128),
+            (512, 256),
+            (512, 512),
+        ];
+        for (i, (width, height)) in sizes.into_iter().enumerate() {
+            let key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(i as u32),
+                font_size: gpui::px(16.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            let color = |x, y| [40 * i as u8, 10 * x as u8, 10 * y as u8, 255];
+            let mut bytes = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    bytes.extend(color(16 * x / width, 16 * y / height));
+                }
+            }
+            let dimensions = device_size(width, height);
+            let tile = atlas
+                .get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((dimensions, bytes.as_slice().into())))
+                })?
+                .context("missing emoji")?;
+            keys.push(key);
+            let bounds = scaled_bounds(i as f32 * 16., 0., 16., 16.);
+            sprites.push(
+                PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                }
+                .into(),
+            );
+            let scene = scene(&sprites);
+            assert_eq!(scene.batches().count(), if i < 5 { 1 } else { 2 });
+            assert_eq!(scene.polychrome_sprites.len(), i + 1);
+            let first = scene.polychrome_sprites[0].tile.texture_id;
+            let rows = if i < 3 { 128 } else { 512 };
+            assert_eq!(atlas.texture_bytes(first), 512 * rows * 4);
+            if i == 5 {
+                assert_ne!(tile.texture_id, first);
+                assert_eq!(atlas.texture_bytes(tile.texture_id), 1024 * 1024 * 4);
+            } else {
+                assert_eq!(tile.texture_id, first);
+            }
+            for y in 0..16 {
+                for x in 0..16 {
+                    expected[y * 96 + i * 16 + x] = color(x as i32, y as i32);
+                }
+            }
+            let (partial, image) = partial_and_full(&mut renderer, &scene)?;
+            assert!(partial == image);
+            assert!(image.pixels() == expected, "wrong pixels after glyph {i}");
+        }
+        let first = scene(&sprites).polychrome_sprites[0].tile;
+        let cached = atlas.get_or_insert_with(keys[0].clone(), &mut || panic!("rebuilt glyph"))?;
+        assert_eq!(cached, Some(first));
+        for key in keys {
+            atlas.remove(&key);
+        }
+        assert_eq!(atlas.texture_bytes(first.texture_id), 0);
+        Ok(())
+    }
+
     /// Redraws what changed, and returns the result next to a frame drawn from scratch.
     fn partial_and_full(
         renderer: &mut D3D11Renderer,
