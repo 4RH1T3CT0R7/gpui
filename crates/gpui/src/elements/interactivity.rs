@@ -10,8 +10,11 @@ use crate::{
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
     OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
     ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility,
-    Window, WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
-    window::ElementMouseListener,
+    Window, WindowControlArea,
+    element::ElementBox,
+    geometry::PrecisePixels,
+    point, size,
+    window::{DeferredOpacityScope, ElementMouseListener},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -1962,6 +1965,7 @@ struct DragDropInteractivity {
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
     )>,
     group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
+    deferred_opacity_scope: Option<Rc<DeferredOpacityScope>>,
     drop_listeners: Vec<(TypeId, DropListener)>,
     can_drop_predicate: Option<CanDropPredicate>,
     drag_listener: Option<DragListener>,
@@ -2347,9 +2351,21 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(style, scroll_offset, hitbox, window, cx)
+                            let drag = self.drag_drop.as_mut().filter(|drag| {
+                                cx.has_active_drag()
+                                    && (!drag.drag_over_styles.is_empty()
+                                        || !drag.group_drag_over_styles.is_empty())
                             });
+                            let prepaint =
+                                |window: &mut Window| f(style, scroll_offset, hitbox, window, cx);
+                            let result = if let Some(drag) = drag {
+                                let (result, scope) =
+                                    window.with_drag_opacity_scope(style.opacity, prepaint);
+                                drag.deferred_opacity_scope = Some(scope);
+                                result
+                            } else {
+                                window.with_element_opacity(style.opacity, prepaint)
+                            };
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -2527,6 +2543,13 @@ impl Interactivity {
                     computed = self.compute_style_for(conditions, hitbox, window, cx);
                     &computed
                 };
+                if let Some(scope) = self
+                    .drag_drop
+                    .as_mut()
+                    .and_then(|drag| drag.deferred_opacity_scope.take())
+                {
+                    scope.set_painted(style.opacity);
+                }
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -3597,6 +3620,14 @@ impl Interactivity {
                 let Some(drag) = &self.drag_drop else {
                     return;
                 };
+                let dragged_type = value.type_id();
+                if drag
+                    .drag_over_styles
+                    .iter()
+                    .any(|(state_type, _)| *state_type == dragged_type)
+                {
+                    window.record_drag_over_hover(hitbox.id, dragged_type);
+                }
                 if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
                 {
@@ -3605,14 +3636,14 @@ impl Interactivity {
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox_id) =
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
-                        && *state_type == value.type_id()
+                        && *state_type == dragged_type
                         && group_hitbox_id.is_hovered(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                    if *state_type == dragged_type && hitbox.is_hovered(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
