@@ -842,6 +842,37 @@ fn drag_over_window(
 }
 
 #[test]
+fn drags_with_an_empty_file_list_are_refused() -> anyhow::Result<()> {
+    use windows::Win32::{
+        System::Memory::{GlobalLock, GlobalUnlock},
+        UI::Shell::DROPFILES,
+    };
+
+    let (effects, events) = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let size = std::mem::size_of::<DROPFILES>();
+        // SAFETY: The zeroed allocation holds the header and two terminating
+        // UTF-16 zeros. We finish writing the header before unlocking it.
+        let files = unsafe {
+            let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size + 4)?);
+            let ptr = GlobalLock(*global);
+            anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+            ptr.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: size as u32,
+                fWide: true.into(),
+                ..Default::default()
+            });
+            GlobalUnlock(*global).ok();
+            global
+        };
+        Ok(drag_over_window(&inner, CF_HDROP, files, true)?)
+    })??;
+    assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+    assert!(events.is_empty(), "{events:?}");
+    Ok(())
+}
+
+#[test]
 fn drags_without_files_are_refused() -> anyhow::Result<()> {
     let (dropped, left) = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();

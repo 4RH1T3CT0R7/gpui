@@ -1777,7 +1777,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
                 && !idata.u.hGlobal.is_invalid()
             {
-                self.1.set(DROPEFFECT_COPY);
                 let hdrop = HDROP(idata.u.hGlobal.0);
                 let mut paths = SmallVec::<[PathBuf; 2]>::new();
                 with_file_names(hdrop, |file_name| {
@@ -1786,20 +1785,23 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     }
                 });
                 ReleaseStgMedium(&mut idata);
-                let mut cursor_position = cursor_position;
-                ScreenToClient(self.0.hwnd, &mut cursor_position)
-                    .ok()
-                    .log_err();
-                let scale_factor = self.0.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                self.handle_drag_drop(input);
+                if !paths.is_empty() {
+                    self.1.set(DROPEFFECT_COPY);
+                    let mut cursor_position = cursor_position;
+                    ScreenToClient(self.0.hwnd, &mut cursor_position)
+                        .ok()
+                        .log_err();
+                    let scale_factor = self.0.state.scale_factor.get();
+                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position: logical_point(
+                            cursor_position.x as f32,
+                            cursor_position.y as f32,
+                            scale_factor,
+                        ),
+                        paths: ExternalPaths(paths),
+                    });
+                    self.handle_drag_drop(input);
+                }
             }
             *pdweffect = self.1.get();
             self.0
