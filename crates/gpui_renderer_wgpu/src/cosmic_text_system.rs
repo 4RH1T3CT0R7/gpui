@@ -901,9 +901,10 @@ impl CosmicTextSystemState {
 
     /// Returns the weights to load a face at, and its weight axis if it has
     /// one: the weights of a variable face's named instances, or the face's
-    /// own weight.
+    /// own weight. Reads the face data directly so probing does not cache a
+    /// `Weight::NORMAL` font instance in `cosmic_text::FontSystem`.
     fn weights_of(
-        &mut self,
+        &self,
         id: cosmic_text::fontdb::ID,
     ) -> SmallVec<[(cosmic_text::Weight, Option<WeightAxis>); 4]> {
         let own = self
@@ -911,12 +912,15 @@ impl CosmicTextSystemState {
             .db()
             .face(id)
             .map_or(cosmic_text::Weight::NORMAL, |face| face.weight);
-        let mut weights: SmallVec<[(cosmic_text::Weight, Option<WeightAxis>); 4]> = SmallVec::new();
-        if let Some(font) = self.font_system.get_font(id, cosmic_text::Weight::NORMAL) {
-            let font = font.as_swash();
-            if let Some(weight_axis) = WeightAxis::of(font)
-                && let Some(axis) = font.variations().position(|axis| axis.tag() == WGHT)
-            {
+        let variable = self
+            .font_system
+            .db()
+            .with_face_data(id, |data, face_index| {
+                let font = swash::FontRef::from_index(data, face_index as usize)?;
+                let weight_axis = WeightAxis::of(font)?;
+                let axis = font.variations().position(|axis| axis.tag() == WGHT)?;
+                let mut weights: SmallVec<[(cosmic_text::Weight, Option<WeightAxis>); 4]> =
+                    SmallVec::new();
                 for instance in font.instances() {
                     if let Some(value) = instance.values().nth(axis) {
                         let weight = cosmic_text::Weight(value.round() as u16);
@@ -928,11 +932,14 @@ impl CosmicTextSystemState {
                 }
                 weights.sort_by_key(|(weight, _)| weight.0);
                 weights.dedup();
-                return weights;
-            }
+                Some(weights)
+            })
+            .flatten();
+        if let Some(weights) = variable {
+            weights
+        } else {
+            smallvec::smallvec![(own, None)]
         }
-        weights.push((own, None));
-        weights
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -3401,5 +3408,46 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn weights_of_reads_face_data_without_populating_font_cache() {
+        const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        const STATIC_FONT: &[u8] =
+            include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Bold.ttf");
+
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        let variable_data: Arc<dyn AsRef<[u8]> + Sync + Send> = Arc::new(VARIABLE_FONT);
+        let static_data: Arc<dyn AsRef<[u8]> + Sync + Send> = Arc::new(STATIC_FONT);
+
+        let (variable_id, static_id) =
+            {
+                let mut state = text_system.0.write();
+                let variable_ids = state.font_system.db_mut().load_font_source(
+                    cosmic_text::fontdb::Source::Binary(Arc::clone(&variable_data)),
+                );
+                let static_ids = state.font_system.db_mut().load_font_source(
+                    cosmic_text::fontdb::Source::Binary(Arc::clone(&static_data)),
+                );
+                (variable_ids[0], static_ids[0])
+            };
+
+        let variable_refs_before = Arc::strong_count(&variable_data);
+        let static_refs_before = Arc::strong_count(&static_data);
+
+        let state = text_system.0.read();
+        let variable_weights = state.weights_of(variable_id);
+        let static_weights = state.weights_of(static_id);
+        assert!(
+            variable_weights.iter().all(|(_, axis)| axis.is_some()),
+            "expected variable font weight axis, got {variable_weights:?}"
+        );
+        assert!(!variable_weights.is_empty());
+        assert_eq!(
+            static_weights.as_slice(),
+            &[(cosmic_text::Weight::BOLD, None)]
+        );
+        assert_eq!(Arc::strong_count(&variable_data), variable_refs_before);
+        assert_eq!(Arc::strong_count(&static_data), static_refs_before);
     }
 }
