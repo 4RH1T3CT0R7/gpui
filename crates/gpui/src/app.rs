@@ -1711,11 +1711,9 @@ impl App {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
         for entity in tracked_entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .and_modify(|windows| {
-                    windows.remove(&window_handle.id);
-                });
+            if !entities.contains(entity) {
+                self.remove_window_invalidator(*entity, window_handle.id);
+            }
         }
         for entity in entities.iter() {
             self.window_invalidators_by_entity
@@ -1730,6 +1728,17 @@ impl App {
         self.tracked_entities
             .insert(window_handle.id, tracked_entities);
         self.entities.restore_accessed(entities);
+    }
+
+    fn remove_window_invalidator(&mut self, entity: EntityId, window_id: WindowId) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.window_invalidators_by_entity.entry(entity)
+        {
+            entry.get_mut().remove(&window_id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
     }
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
@@ -3536,11 +3545,7 @@ impl App {
                     cx.windows.remove(window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
-                            if let Some(windows) =
-                                cx.window_invalidators_by_entity.get_mut(&entity_id)
-                            {
-                                windows.remove(&window_id);
-                            }
+                            cx.remove_window_invalidator(entity_id, window_id);
                         }
                     }
                     // `tracked_entities` covers only the last frame, so check every entity.
@@ -4096,6 +4101,91 @@ mod test {
         assert_eq!(load.get(), Some(42));
         assert_eq!(notifications.get(), 1);
         assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&closing_id)));
+    }
+
+    #[gpui::test]
+    fn untracked_entity_removes_empty_window_invalidator_entry(cx: &mut TestAppContext) {
+        struct Model;
+
+        struct Viewer {
+            model: Entity<Model>,
+            show: bool,
+        }
+
+        impl Render for Viewer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if self.show {
+                    let _ = self.model.read(cx);
+                }
+                Empty
+            }
+        }
+
+        let model = cx.new(|_| Model);
+        let model_id = model.entity_id();
+        let (view, cx) = cx.add_window_view(|_, _| Viewer { model, show: true });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&model_id)));
+
+        view.update(cx, |viewer, cx| {
+            viewer.show = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&model_id)));
+    }
+
+    #[gpui::test]
+    fn closing_window_removes_empty_window_invalidator_entry_for_live_entity(
+        cx: &mut TestAppContext,
+    ) {
+        struct Model;
+
+        struct Viewer {
+            model: Entity<Model>,
+        }
+
+        impl Render for Viewer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let _ = self.model.read(cx);
+                Empty
+            }
+        }
+
+        let model = cx.new(|_| Model);
+        let model_id = model.entity_id();
+        let first = cx.add_window({
+            let model = model.clone();
+            move |_, _| Viewer { model }
+        });
+        let second = cx.add_window({
+            let model = model.clone();
+            move |_, _| Viewer { model }
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx
+                .window_invalidators_by_entity
+                .get(&model_id)
+                .map(|windows| windows.len())),
+            Some(2)
+        );
+
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("first window is open");
+        assert_eq!(
+            cx.read(|cx| cx
+                .window_invalidators_by_entity
+                .get(&model_id)
+                .map(|windows| windows.len())),
+            Some(1)
+        );
+
+        second
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("second window is open");
+        assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&model_id)));
     }
 
     #[gpui::test]
