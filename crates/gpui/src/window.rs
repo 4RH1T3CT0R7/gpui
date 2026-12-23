@@ -4365,19 +4365,21 @@ impl Window {
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
-        let kept: FxHashSet<_> = self
-            .rendered_frame
-            .scene
-            .native_views
-            .iter()
-            .map(|p| p.hitbox_id)
-            .collect();
-        if self
-            .rendered_frame
-            .records
-            .reconcile_native_view_hitboxes(&kept)
-        {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        if self.rendered_frame.records.has_native_view_hitboxes() {
+            let kept: FxHashSet<_> = self
+                .rendered_frame
+                .scene
+                .native_views
+                .iter()
+                .map(|p| p.hitbox_id)
+                .collect();
+            if self
+                .rendered_frame
+                .records
+                .reconcile_native_view_hitboxes(&kept)
+            {
+                self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            }
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);

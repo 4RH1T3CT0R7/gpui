@@ -1855,6 +1855,10 @@ impl FrameRecords {
         }
     }
 
+    pub(crate) fn has_native_view_hitboxes(&self) -> bool {
+        !self.native_view_hitboxes.is_empty()
+    }
+
     /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
     /// Returns whether any hitbox behavior changed.
     pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &FxHashSet<HitboxId>) -> bool {
@@ -2720,5 +2724,23 @@ mod tests {
             records.finish_frame(prev, &mut freed);
         }
         assert_eq!(records.window_control_hitboxes.capacity(), peak_cap);
+    }
+
+    #[test]
+    fn has_native_view_hitboxes_tracks_live_entries() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        assert!(!records.has_native_view_hitboxes());
+
+        let prev = records.begin_frame();
+        records.begin_prepaint();
+        records.push_native_view_hitbox(NativeViewId::FIRST, 0);
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+        assert!(records.has_native_view_hitboxes());
+
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        assert!(!records.has_native_view_hitboxes());
     }
 }
