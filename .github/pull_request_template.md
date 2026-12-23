@@ -1,4 +1,4 @@
-<!-- One open pull request per contributor in this repository, as in Loom and telegram-macos. Put several changes into one pull request, or wait until yours is merged. A second one is closed automatically. -->
+<!-- One open pull request per contributor, with one commit. It must apply cleanly to main of zed-industries/gpui as well as to our telegram branch, and matter for Telegram: a bug or crash an app can hit, or a measured gain in whole-frame time or memory. Send general improvements to zed-industries/gpui. -->
 <!-- Title: see "Pull request titles" in CONTRIBUTING.md, e.g. `gpui_platform_macos: End IME composition on mouse down`. -->
 
 ## Summary
