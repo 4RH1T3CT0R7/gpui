@@ -62,7 +62,7 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
             .0
             .find::<MapKeyRef<'_, K>, _>((), &MapKeyRef(Some(key)), Bias::Left);
         if let Some(item) = item {
-            if Some(key) == item.key().0.as_ref() {
+            if &item.key == key {
                 Some(&item.value)
             } else {
                 None
@@ -362,6 +362,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_and_contains_key_do_not_clone_keys() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static CLONES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct CountedKey(String);
+
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.with(|count| count.set(count.get() + 1));
+                Self(self.0.clone())
+            }
+        }
+
+        let key = |i: usize| CountedKey(format!("key-{i:04}"));
+        let map = TreeMap::from_ordered_entries((1..=100).map(|i| (key(i * 2), i)));
+        CLONES.with(|count| count.set(0));
+
+        assert_eq!(map.get(&key(2)), Some(&1));
+        assert_eq!(map.get(&key(100)), Some(&50));
+        assert_eq!(map.get(&key(200)), Some(&100));
+        assert_eq!(map.get(&key(1)), None);
+        assert_eq!(map.get(&key(101)), None);
+        assert_eq!(map.get(&key(201)), None);
+        assert!(map.contains_key(&key(80)));
+        assert!(!map.contains_key(&key(81)));
+        assert_eq!(CLONES.with(Cell::get), 0);
+    }
 
     #[test]
     fn test_basic() {
