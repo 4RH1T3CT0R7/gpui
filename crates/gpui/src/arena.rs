@@ -90,6 +90,7 @@ pub(crate) struct Arena {
     chunk_size: NonZeroUsize,
     scope_depth: usize,
     underused_clears: u8,
+    peak_low_chunks: usize,
     underused_element_clears: u8,
     peak_low_elements: usize,
 }
@@ -104,13 +105,14 @@ impl Arena {
     pub(crate) fn new(chunk_size: usize) -> Self {
         let chunk_size = NonZeroUsize::try_from(chunk_size).unwrap();
         Self {
-            chunks: vec![Chunk::new(chunk_size)],
+            chunks: Vec::new(),
             elements: Vec::new(),
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
             underused_clears: 0,
+            peak_low_chunks: 0,
             underused_element_clears: 0,
             peak_low_elements: 0,
         }
@@ -158,19 +160,26 @@ impl Arena {
     /// deferred: the outer draw's own clear will drop both draws' allocations.
     pub(crate) fn clear(&mut self) {
         if self.scope_depth == 0 {
-            let used = self.current_chunk_index + 1;
             let used_elements = self.elements.len();
+            let used_chunks = if used_elements == 0 {
+                0
+            } else {
+                self.current_chunk_index + 1
+            };
             self.force_clear();
             // Only release unused chunks after the last live value has been
-            // dropped. Halving leaves at least twice the recent working set.
-            if used <= self.chunks.len() / 4 {
+            // dropped, retaining the peak usage observed across the window.
+            if !self.chunks.is_empty() && used_chunks.saturating_mul(2) <= self.chunks.len() {
+                self.peak_low_chunks = self.peak_low_chunks.max(used_chunks);
                 self.underused_clears += 1;
                 if self.underused_clears == CLEARS_BEFORE_SHRINK {
-                    self.chunks.truncate(self.chunks.len() / 2);
+                    self.chunks.truncate(self.peak_low_chunks);
                     self.underused_clears = 0;
+                    self.peak_low_chunks = 0;
                 }
             } else {
                 self.underused_clears = 0;
+                self.peak_low_chunks = 0;
             }
             let element_capacity = self.elements.capacity();
             if element_capacity.saturating_mul(size_of::<ArenaElement>()) > MAX_IDLE_ELEMENTS_BYTES
@@ -202,8 +211,10 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
-            self.chunks[chunk_index].reset();
+        if !self.chunks.is_empty() {
+            for chunk_index in 0..=self.current_chunk_index {
+                self.chunks[chunk_index].reset();
+            }
         }
         self.current_chunk_index = 0;
     }
@@ -223,8 +234,11 @@ impl Arena {
         }
 
         let layout = alloc::Layout::new::<T>();
-        let current_chunk = &mut self.chunks[self.current_chunk_index];
-        let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
+        let ptr = if let Some(ptr) = self
+            .chunks
+            .get_mut(self.current_chunk_index)
+            .and_then(|chunk| chunk.allocate(layout))
+        {
             ptr.as_ptr()
         } else {
             self.allocate_next_chunk(layout)
@@ -244,14 +258,19 @@ impl Arena {
 
     #[inline(never)]
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
-        self.current_chunk_index += 1;
-        if self.current_chunk_index >= self.chunks.len() {
+        if self.chunks.is_empty() {
             self.chunks.push(Chunk::new(self.chunk_size));
-            assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
-            log::trace!(
-                "increased element arena capacity to {}kb",
-                self.capacity() / 1024,
-            );
+            self.current_chunk_index = 0;
+        } else {
+            self.current_chunk_index += 1;
+            if self.current_chunk_index >= self.chunks.len() {
+                self.chunks.push(Chunk::new(self.chunk_size));
+                assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
+                log::trace!(
+                    "increased element arena capacity to {}kb",
+                    self.capacity() / 1024,
+                );
+            }
         }
         let current_chunk = &mut self.chunks[self.current_chunk_index];
         if let Some(pointer) = current_chunk.allocate(layout) {
@@ -535,5 +554,81 @@ mod tests {
         );
         let value = arena.alloc(|| 99u64);
         assert_eq!(*value, 99);
+    }
+
+    #[test]
+    fn arena_allocates_first_chunk_lazily_and_releases_when_idle() {
+        let mut arena = Arena::new(64);
+        assert_eq!(arena.capacity(), 0);
+        assert!(arena.is_empty());
+
+        arena.clear();
+        assert_eq!(arena.capacity(), 0);
+
+        arena.alloc(|| [0u8; 32]);
+        assert_eq!(arena.capacity(), 64);
+
+        arena.clear();
+        for _ in 0..CLEARS_BEFORE_SHRINK - 1 {
+            arena.clear();
+            assert_eq!(arena.capacity(), 64);
+        }
+
+        arena.clear();
+        assert_eq!(arena.capacity(), 0);
+
+        let value = arena.alloc(|| 77u64);
+        assert_eq!(arena.capacity(), 64);
+        assert_eq!(*value, 77);
+    }
+
+    #[test]
+    fn arena_shrinks_two_and_three_chunk_bursts_back_to_one_chunk() {
+        for burst_chunks in [2usize, 3usize] {
+            let mut arena = Arena::new(64);
+            for _ in 0..burst_chunks {
+                arena.alloc(|| [0u8; 64]);
+            }
+            assert_eq!(arena.capacity(), burst_chunks * 64);
+            arena.clear();
+
+            for _ in 0..CLEARS_BEFORE_SHRINK - 1 {
+                arena.alloc(|| 1u8);
+                arena.clear();
+                assert_eq!(arena.capacity(), burst_chunks * 64);
+            }
+
+            arena.alloc(|| 1u8);
+            arena.clear();
+            assert_eq!(arena.capacity(), 64);
+
+            let value = arena.alloc(|| 55u64);
+            assert_eq!(*value, 55);
+        }
+    }
+
+    #[test]
+    fn arena_preserves_peak_low_chunks_within_shrink_window() {
+        let mut arena = Arena::new(64);
+        for _ in 0..4 {
+            arena.alloc(|| [0u8; 64]);
+        }
+        assert_eq!(arena.capacity(), 4 * 64);
+        arena.clear();
+
+        for frame in 0..CLEARS_BEFORE_SHRINK {
+            let chunks = if frame == 10 { 2 } else { 1 };
+            for _ in 0..chunks {
+                arena.alloc(|| [0u8; 64]);
+            }
+            arena.clear();
+        }
+        assert_eq!(arena.capacity(), 2 * 64);
+
+        for _ in 0..CLEARS_BEFORE_SHRINK {
+            arena.alloc(|| [0u8; 64]);
+            arena.clear();
+        }
+        assert_eq!(arena.capacity(), 64);
     }
 }
