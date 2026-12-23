@@ -37,6 +37,15 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn wheel_modifiers(wparam: WPARAM) -> Modifiers {
+    let keys = MODIFIERKEYS_FLAGS(u32::from(wparam.loword()));
+    Modifiers {
+        shift: keys.contains(MK_SHIFT),
+        control: keys.contains(MK_CONTROL),
+        ..current_modifiers()
+    }
+}
+
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
     if ch == VK_SPACE.0 as usize {
@@ -667,7 +676,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let modifiers = current_modifiers();
+        let modifiers = wheel_modifiers(wparam);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -734,7 +743,7 @@ impl WindowsWindowInner {
                 x: wheel_distance,
                 y: 0.0,
             }),
-            modifiers: current_modifiers(),
+            modifiers: wheel_modifiers(wparam),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });
