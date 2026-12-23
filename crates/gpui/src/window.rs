@@ -3195,14 +3195,17 @@ impl Window {
         #[cfg(any(target_os = "windows", test, feature = "test-support"))]
         {
             let mut cx = cx.to_async();
-            let hit_test = Box::new(move || {
+            let hit_test = Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         let areas = &window.rendered_frame.window_control_hitboxes;
+                        if areas.is_empty() {
+                            return None;
+                        }
                         // Hit hitboxes are ordered front to back, so a button wins over the
                         // drag area behind it. Those past the hover count are hit for scrolling
                         // only.
-                        let hit_test = &window.mouse_hit_test;
+                        let hit_test = window.rendered_frame.hit_test(position);
                         hit_test.ids[..hit_test.hover_hitbox_count]
                             .iter()
                             .find_map(|hit_id| {
@@ -17546,18 +17549,21 @@ mod tests {
 
         let window = cx.add_window(|_, _| TitleBar);
         let mut platform_window = cx.platform().expect_window(window.into());
+        // The platform can ask about a point away from the mouse, such as the one under a finger.
+        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(100.), px(16.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
         for (position, expected) in [
-            (point(px(16.), px(16.)), WindowControlArea::Close),
-            (point(px(100.), px(16.)), WindowControlArea::Drag),
+            (point(px(16.), px(16.)), Some(WindowControlArea::Close)),
+            (point(px(100.), px(16.)), Some(WindowControlArea::Drag)),
+            (point(px(100.), px(100.)), None),
         ] {
-            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button: None,
-                modifiers: Default::default(),
-            }));
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
-                Some(expected)
+                platform_window.hit_test_window_control(position),
+                expected,
+                "at {position:?}"
             );
         }
     }
@@ -17605,20 +17611,15 @@ mod tests {
         }
 
         let window = cx.add_window(|_, _| TitleBar);
-        let mut platform_window = cx.platform().expect_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         for (position, expected) in [
             (point(px(16.), px(16.)), None),
             (point(px(60.), px(16.)), None),
             (point(px(140.), px(16.)), Some(WindowControlArea::Drag)),
             (point(px(180.), px(16.)), Some(WindowControlArea::Min)),
         ] {
-            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button: None,
-                modifiers: Default::default(),
-            }));
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.hit_test_window_control(position),
                 expected,
                 "at {position:?}"
             );
@@ -17661,14 +17662,10 @@ mod tests {
         let window = cx.add_window(|_, _| Root {
             button: button.clone(),
         });
-        let mut platform_window = cx.platform().expect_window(window.into());
-        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(16.), px(16.)),
-            pressed_button: None,
-            modifiers: Default::default(),
-        }));
+        let platform_window = cx.platform().expect_window(window.into());
+        let on_button = point(px(16.), px(16.));
         assert_eq!(
-            platform_window.simulate_window_control_hit_test(),
+            platform_window.hit_test_window_control(on_button),
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
@@ -17685,7 +17682,7 @@ mod tests {
             })
             .expect("redraw the window");
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.hit_test_window_control(on_button),
                 Some(WindowControlArea::Close),
                 "reusing the paint preserves the close button"
             );

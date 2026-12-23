@@ -737,7 +737,11 @@ impl TouchGestureRecognizer {
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-                TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
+                TouchGestureState::Pending {
+                    touch,
+                    long_press_offered,
+                    ..
+                } if touch.id == event.id => {
                     let mut delta = event.position - touch.start_position;
                     if let Some(axis) = self.pan_axis(delta) {
                         lock_delta_to_axis(&mut delta, axis);
@@ -754,9 +758,18 @@ impl TouchGestureRecognizer {
                         )));
                         return recognized;
                     }
+                    // On Windows, holding a finger is a right click unless a view claims the
+                    // long press. It doesn't count towards a double tap.
+                    let button = if long_press_offered && cfg!(target_os = "windows") {
+                        MouseButton::Right
+                    } else {
+                        MouseButton::Left
+                    };
                     let tap_count = match &self.last_tap {
                         Some(tap)
-                            if now.duration_since(tap.time) <= self.tuning.multi_tap_interval
+                            if button == MouseButton::Left
+                                && now.duration_since(tap.time)
+                                    <= self.tuning.multi_tap_interval
                                 && (event.position - tap.position).magnitude()
                                     <= f64::from(self.tuning.multi_tap_slop) =>
                         {
@@ -764,21 +777,21 @@ impl TouchGestureRecognizer {
                         }
                         _ => 1,
                     };
-                    self.last_tap = Some(CompletedTap {
+                    self.last_tap = (button == MouseButton::Left).then_some(CompletedTap {
                         position: event.position,
                         time: now,
                         count: tap_count,
                     });
                     recognized.push(RecognizedTouchGesture::Tap {
                         down: MouseDownEvent {
-                            button: MouseButton::Left,
+                            button,
                             position: event.position,
                             modifiers: Modifiers::default(),
                             click_count: tap_count,
                             first_mouse: false,
                         },
                         up: MouseUpEvent {
-                            button: MouseButton::Left,
+                            button,
                             position: event.position,
                             modifiers: Modifiers::default(),
                             click_count: tap_count,
@@ -2805,10 +2818,34 @@ mod tests {
             &touch_event(touch, TouchPhase::Ended, 10., 20.),
             now + Duration::from_millis(510),
         );
-        assert!(matches!(
-            ended.as_slice(),
-            [RecognizedTouchGesture::Tap { .. }]
-        ));
+        let [RecognizedTouchGesture::Tap { down, up }] = ended.as_slice() else {
+            panic!("expected a tap, got {ended:?}");
+        };
+        let button = if cfg!(target_os = "windows") {
+            MouseButton::Right
+        } else {
+            MouseButton::Left
+        };
+        assert_eq!([down.button, up.button], [button; 2]);
+
+        // A quick tap after a right click is a new click, not the second half of a double click.
+        let next = TouchId(2);
+        recognizer.handle_event_at(
+            &touch_event(next, TouchPhase::Started, 10., 20.),
+            now + Duration::from_millis(600),
+        );
+        let ended = recognizer.handle_event_at(
+            &touch_event(next, TouchPhase::Ended, 10., 20.),
+            now + Duration::from_millis(650),
+        );
+        let [RecognizedTouchGesture::Tap { down, .. }] = ended.as_slice() else {
+            panic!("expected a tap, got {ended:?}");
+        };
+        let click_count = if cfg!(target_os = "windows") { 1 } else { 2 };
+        assert_eq!(
+            (down.button, down.click_count),
+            (MouseButton::Left, click_count)
+        );
     }
 
     #[test]

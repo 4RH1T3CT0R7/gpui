@@ -161,6 +161,10 @@ impl GestureEvent for BackGestureEvent {}
 impl MouseEvent for BackGestureEvent {}
 
 /// A phased long-press gesture recognized from a touch.
+///
+/// On Windows, a long press that nothing claims with
+/// [`Window::prevent_default`](crate::Window::prevent_default) is a right click when the finger
+/// is lifted.
 #[derive(Clone, Debug)]
 pub struct LongPressEvent {
     /// The phase of the long press.

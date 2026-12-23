@@ -5,10 +5,16 @@ use crate::{WindowsPlatform, window::WindowsWindowInner};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
-    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
-    Window, WindowBounds, point, px,
+    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, TouchPhase,
+    UTF16Selection, Window, WindowBounds, point, px,
 };
-use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    mem::ManuallyDrop,
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+};
 use windows::{
     Win32::{
         Foundation::{HGLOBAL, LPARAM, POINT, POINTL, WPARAM},
@@ -22,10 +28,14 @@ use windows::{
                 CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT, DROPEFFECT, DROPEFFECT_COPY,
                 DROPEFFECT_NONE, IDropTarget,
             },
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MK_XBUTTON1},
         },
         UI::{
-            Input::KeyboardAndMouse::{GetCapture, VK_F8},
+            Input::{
+                KeyboardAndMouse::{GetCapture, VK_F8},
+                Pointer::{POINTER_INFO, POINTER_TOUCH_INFO},
+            },
             Shell::SHCreateDataObject,
             WindowsAndMessaging::*,
         },
@@ -315,6 +325,63 @@ fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
         "a drag from the title bar stops at the window edge"
     );
     assert!(dragging && released && dropped);
+    Ok(())
+}
+
+#[test]
+fn hit_tests_answer_for_the_queried_point_instead_of_the_mouse() -> anyhow::Result<()> {
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WindowControlArea,
+        div,
+    };
+
+    struct TitleBar;
+    impl Render for TitleBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let close = div()
+                .size(px(48.))
+                .window_control_area(WindowControlArea::Close);
+            div().size_full().child(
+                div()
+                    .w_full()
+                    .h(px(48.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(close),
+            )
+        }
+    }
+
+    let hits = inspect_window_on(
+        Rc::new(WindowsPlatform::for_window_tests()?),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let scale_factor = cx
+                .update(|window, cx| {
+                    window.replace_root(cx, |_, _| TitleBar);
+                    window.draw(cx).clear(cx);
+                    window.scale_factor()
+                })
+                .unwrap();
+            let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+            let [close, drag, body] = [(24., 24.), (150., 24.), (150., 150.)].map(|(x, y)| POINT {
+                x: (x * scale_factor) as i32,
+                y: (y * scale_factor) as i32,
+            });
+            [drag, body].map(|mouse| {
+                // SAFETY: The message targets the live test window and carries only coordinates.
+                unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(pack(mouse))) };
+                [close, drag, body].map(|mut point| {
+                    // SAFETY: As above, and point is writable.
+                    unsafe {
+                        ClientToScreen(hwnd, &mut point).ok().unwrap();
+                        SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(point))).0 as u32
+                    }
+                })
+            })
+        },
+    )?;
+    assert_eq!(hits, [[HTCLOSE, HTCAPTION, HTCLIENT]; 2]);
     Ok(())
 }
 
@@ -880,6 +947,283 @@ impl InputHandler for TextInput {
     ) -> Option<usize> {
         None
     }
+}
+
+/// What Windows reports for a finger at a logical client position, read `millis` ago.
+fn finger(inner: &WindowsWindowInner, x: f32, y: f32, millis: i64) -> POINTER_TOUCH_INFO {
+    let scale_factor = inner.state.scale_factor.get();
+    let mut position = POINT {
+        x: (x * scale_factor).round() as i32,
+        y: (y * scale_factor).round() as i32,
+    };
+    let (mut now, mut frequency) = (0, 0);
+    // SAFETY: The test window is live and all out-parameters are writable.
+    unsafe {
+        ClientToScreen(inner.hwnd, &mut position).ok().unwrap();
+        QueryPerformanceCounter(&mut now).unwrap();
+        QueryPerformanceFrequency(&mut frequency).unwrap();
+    }
+    POINTER_TOUCH_INFO {
+        pointerInfo: POINTER_INFO {
+            ptPixelLocationRaw: position,
+            PerformanceCount: (now - millis * frequency / 1000) as u64,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_finger_scrolls_with_a_pan_and_clicks_with_a_tap() -> anyhow::Result<()> {
+    use gpui::{
+        Context, InteractiveElement, IntoElement, Render, StatefulInteractiveElement, Styled, div,
+    };
+
+    #[derive(Clone, Default)]
+    struct List {
+        scrolled: Rc<Cell<f32>>,
+        presses: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl Render for List {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let List { scrolled, presses } = self.clone();
+            let clicks = presses.clone();
+            div()
+                .id("list")
+                .size_full()
+                .on_scroll(move |event, _, _| {
+                    let delta = event.delta.pixel_delta(px(0.));
+                    scrolled.set(scrolled.get() + delta.y.as_f32());
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    presses.borrow_mut().push("down")
+                })
+                .on_click(move |_, _, _| clicks.borrow_mut().push("click"))
+        }
+    }
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (scrolled, pan_presses, tap_presses, later_presses) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let list = List::default();
+            cx.update(|window, cx| {
+                window.replace_root(cx, {
+                    let list = list.clone();
+                    move |_, _| list
+                });
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let touch = |phase, y, millis| {
+                inner.handle_touch(7, phase, &[finger(&inner, 100., y, millis)]);
+            };
+
+            touch(TouchPhase::Started, 250., 400);
+            for step in 1..=10 {
+                touch(TouchPhase::Moved, 250. - 20. * step as f32, 400 - 10 * step);
+            }
+            // The finger rested before it was lifted, so the list doesn't coast on. Otherwise
+            // the tap would only stop it.
+            touch(TouchPhase::Ended, 50., 0);
+            let scrolled = list.scrolled.get();
+            let pan_presses = list.presses.take();
+
+            let tap = || {
+                touch(TouchPhase::Started, 100., 0);
+                touch(TouchPhase::Ended, 100., 0);
+            };
+            tap();
+            let tap_presses = list.presses.take();
+
+            // GPUI misses the end of a finger, and a whole tap, while it is updating.
+            touch(TouchPhase::Started, 100., 0);
+            cx.update(|_, _| {
+                touch(TouchPhase::Ended, 100., 0);
+                tap();
+            })
+            .unwrap();
+            // The end of this one arrives while GPUI handles other input.
+            touch(TouchPhase::Started, 100., 0);
+            let input = inner.state.callbacks.input.take();
+            touch(TouchPhase::Ended, 100., 0);
+            inner.state.callbacks.input.set(input);
+            tap();
+            (scrolled, pan_presses, tap_presses, list.presses.take())
+        },
+    )?;
+    assert!((scrolled + 200.).abs() < 1., "scrolled by {scrolled}");
+    assert!(pan_presses.is_empty(), "a pan pressed: {pan_presses:?}");
+    assert_eq!(tap_presses, ["down", "click"]);
+    assert_eq!(later_presses, ["down", "click"], "after a lost end");
+    Ok(())
+}
+
+#[test]
+fn every_touch_has_its_own_id_and_ends_once() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let events = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let log = events.clone();
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                if let PlatformInput::Touch(touch) = event {
+                    log.borrow_mut().push((touch.id.0, touch.phase));
+                }
+                DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                }
+            })));
+            let touch = |pointer, phase| {
+                inner.handle_touch(pointer, phase, &[finger(&inner, 100., 100., 0)]);
+            };
+
+            // Windows gives the id of a lifted finger to the next one.
+            touch(7, TouchPhase::Started);
+            touch(7, TouchPhase::Ended);
+            touch(7, TouchPhase::Started);
+            // Here, the end of the second finger got lost.
+            touch(7, TouchPhase::Started);
+
+            // SAFETY: The message goes to the live test window and carries only scalars.
+            unsafe { SendMessageW(hwnd, WM_POINTERCAPTURECHANGED, Some(WPARAM(7)), None) };
+            cx.foreground_executor().spawn(async {}).await;
+            touch(7, TouchPhase::Moved);
+
+            // A dialog disables the window under it, and the finger is lifted later.
+            touch(8, TouchPhase::Started);
+            // SAFETY: The test owns this live window.
+            let _ = unsafe { EnableWindow(hwnd, false) };
+            cx.foreground_executor().spawn(async {}).await;
+            touch(8, TouchPhase::Moved);
+            touch(8, TouchPhase::Ended);
+            // SAFETY: As above.
+            let _ = unsafe { EnableWindow(hwnd, true) };
+            touch(8, TouchPhase::Started);
+            touch(8, TouchPhase::Ended);
+            events.take()
+        },
+    )?;
+    assert_eq!(
+        events,
+        [
+            (1, TouchPhase::Started),
+            (1, TouchPhase::Ended),
+            (2, TouchPhase::Started),
+            (2, TouchPhase::Cancelled),
+            (3, TouchPhase::Started),
+            (3, TouchPhase::Cancelled),
+            (4, TouchPhase::Started),
+            (4, TouchPhase::Cancelled),
+            (5, TouchPhase::Started),
+            (5, TouchPhase::Ended),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn merged_touch_samples_keep_their_order_and_times() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let events = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |_, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let log = events.clone();
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                if let PlatformInput::Touch(touch) = event {
+                    log.borrow_mut().push(touch);
+                }
+                DispatchEventResult::default()
+            })));
+            let mut start = finger(&inner, 100., 100., 40);
+            let older = finger(&inner, 100., 110., 30);
+            let mut newer = finger(&inner, 100., 120., 10);
+            newer.touchMask = TOUCH_MASK_PRESSURE;
+            newer.pressure = 512;
+            // Without the mask, the pressure means nothing.
+            start.pressure = 512;
+            inner.handle_touch(7, TouchPhase::Started, &[start]);
+            inner.handle_touch(7, TouchPhase::Moved, &[newer, older]);
+            events.take()
+        },
+    )?;
+    let [start, older, newer] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!(start.position.y < older.position.y && older.position.y < newer.position.y);
+    assert_eq!(
+        [start.force, older.force, newer.force],
+        [None, None, Some(0.5)]
+    );
+    // Both arrived at once, but Windows read them 20 ms apart.
+    let apart = newer.timestamp.unwrap() - older.timestamp.unwrap();
+    assert!(apart >= std::time::Duration::from_millis(19), "{apart:?}");
+    Ok(())
+}
+
+#[test]
+fn a_tap_ends_a_composition_and_a_pan_does_not() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let [pan, tap] = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            [40., 0.].map(|distance| {
+                let field = TextInput {
+                    send: mpsc::unbounded().0,
+                    text: "kana".encode_utf16().collect(),
+                    selected: 4..4,
+                    marked: Some(0..4),
+                };
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                inner.state.ime_composing.set(true);
+                let composing = Rc::new(RefCell::new(Vec::new()));
+                inner.state.callbacks.input.set(Some(Box::new({
+                    let (composing, inner) = (composing.clone(), Rc::downgrade(&inner));
+                    move |_| {
+                        let inner = inner.upgrade().unwrap();
+                        composing.borrow_mut().push(inner.state.ime_composing.get());
+                        DispatchEventResult {
+                            propagate: true,
+                            default_prevented: false,
+                        }
+                    }
+                })));
+                for (phase, y) in [
+                    (TouchPhase::Started, 100.),
+                    (TouchPhase::Moved, 100. + distance),
+                    (TouchPhase::Ended, 100. + distance),
+                ] {
+                    inner.handle_touch(7, phase, &[finger(&inner, 100., y, 0)]);
+                }
+                inner.state.ime_composing.set(false);
+                let mut field = inner.state.input_handler.take().unwrap();
+                (composing.take(), field.marked_text_range())
+            })
+        },
+    )?;
+    assert_eq!(pan, (vec![true, true, true], Some(0..4)));
+    assert_eq!(tap, (vec![true, true, false], None));
+    Ok(())
 }
 
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.

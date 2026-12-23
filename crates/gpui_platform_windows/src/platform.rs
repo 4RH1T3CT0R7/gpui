@@ -1400,9 +1400,9 @@ impl WindowsPlatformInner {
 
     /// Windows hands out a paint only when no other message waits, so steady
     /// input or foreground work would keep frames off the screen until it stops.
-    /// Takes a paint that has waited for `max_delay`. A mouse move that follows
-    /// another one lets it go right away: Windows merges the moves that arrive
-    /// during the paint, so they don't pile up.
+    /// Takes a paint that has waited for `max_delay`. A mouse or touch move that
+    /// follows another one lets it go right away: Windows merges the moves that
+    /// arrive during the paint, so they don't pile up.
     fn take_overdue_paint(&self, msg: &mut MSG, max_delay: Duration) -> bool {
         // SAFETY: This only reads the state of the calling thread's queue.
         let is_waiting = unsafe { GetQueueStatus(QS_PAINT) } >> 16 != 0;
@@ -1421,7 +1421,7 @@ impl WindowsPlatformInner {
         let is_overdue = now.duration_since(since) >= max_delay
             || (self.moved_since_paint.get()
                 && peek(msg, 0, PM_NOREMOVE)
-                && is_mouse_move(msg.message));
+                && is_pointer_move(msg.message));
 
         // With PM_QS_PAINT, handling a sent message can end the peek while
         // the paint is still pending. Filter by message ID so the same peek
@@ -1433,7 +1433,7 @@ impl WindowsPlatformInner {
         if msg.message == WM_PAINT {
             self.paint_waiting_since.set(None);
             self.moved_since_paint.set(false);
-        } else if is_mouse_move(msg.message) {
+        } else if is_pointer_move(msg.message) {
             self.moved_since_paint.set(true);
         }
         if self.translate_accelerator(msg) {
@@ -1491,7 +1491,7 @@ impl WindowsPlatformInner {
             self.dispatch_message(&msg);
             // Windows merges waiting moves, so a second one in a row has only
             // just arrived. A fast mouse could keep this loop going for good.
-            if is_mouse_move(msg.message) && is_mouse_move(last_message) {
+            if is_pointer_move(msg.message) && is_pointer_move(last_message) {
                 break;
             }
             last_message = msg.message;
@@ -1857,8 +1857,8 @@ fn check_can_show_windows(environment: &GraphicalEnvironment) -> Result<()> {
     Ok(())
 }
 
-fn is_mouse_move(message: u32) -> bool {
-    matches!(message, WM_MOUSEMOVE | WM_NCMOUSEMOVE)
+fn is_pointer_move(message: u32) -> bool {
+    matches!(message, WM_MOUSEMOVE | WM_NCMOUSEMOVE | WM_POINTERUPDATE)
 }
 
 /// Whether this process's window station has a visible desktop. A service's, or an SSH login's,

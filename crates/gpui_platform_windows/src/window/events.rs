@@ -185,6 +185,16 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+                self.handle_pointer_msg(msg, wparam)
+            }
+            WM_ENABLE => {
+                // A dialog takes over the input, but Windows still reports the fingers here.
+                if wparam.0 == 0 {
+                    self.cancel_touches();
+                }
+                None
+            }
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
@@ -567,10 +577,7 @@ impl WindowsWindowInner {
         self.state.pending_caption_cancel.set(None);
         // SAFETY: The receiving HWND belongs to this UI thread.
         unsafe { SetCapture(handle) };
-        if self.state.ime_composing.get() {
-            self.cancel_ime_composition(handle);
-            self.with_input_handler(|input_handler| input_handler.unmark_text());
-        }
+        self.end_ime_composition();
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -889,6 +896,14 @@ impl WindowsWindowInner {
                     .ok()
                     .log_err();
             }
+        }
+    }
+
+    /// Keeps the text of a composition before a press, which can move the caret.
+    pub(super) fn end_ime_composition(&self) {
+        if self.state.ime_composing.get() {
+            self.cancel_ime_composition(self.hwnd);
+            self.with_input_handler(|input_handler| input_handler.unmark_text());
         }
     }
 
@@ -1238,14 +1253,27 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    /// Converts a point on the screen to a position in the window.
+    pub(super) fn client_position(&self, mut position: POINT) -> Point<Pixels> {
+        // SAFETY: This window's HWND is live on the UI thread and position is writable.
+        unsafe { ScreenToClient(self.hwnd, &mut position).ok().log_err() };
+        logical_point(
+            position.x as f32,
+            position.y as f32,
+            self.state.scale_factor.get(),
+        )
+    }
+
     fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
         if self.state.is_fullscreen() {
             return None;
         }
 
+        // The mouse can be elsewhere: Windows also asks about the point under a finger.
+        let position = self.client_position(screen);
         let callback = &self.state.callbacks.hit_test_window_control;
         let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
+            let area = hit_test(position);
             callback.set(Some(hit_test));
             area
         });
