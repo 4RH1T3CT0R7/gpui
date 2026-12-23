@@ -47,7 +47,7 @@ pub struct ShapedLine {
     pub(crate) layout: Arc<LineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
 }
 
 impl ShapedLine {
@@ -2851,6 +2851,110 @@ mod tests {
                 cursor.take_until(3);
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn shaped_line_matches_wrapped_line_inline_size() {
+        assert_eq!(
+            std::mem::size_of::<ShapedLine>(),
+            std::mem::size_of::<WrappedLine>()
+        );
+        assert!(
+            std::mem::size_of::<ShapedLine>() <= 256,
+            "unexpected ShapedLine size: {}",
+            std::mem::size_of::<ShapedLine>()
+        );
+
+        let decorations = [
+            DecorationRun {
+                len: 2,
+                color: Hsla {
+                    h: 0.1,
+                    s: 0.5,
+                    l: 0.5,
+                    a: 1.0,
+                },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+            DecorationRun {
+                len: 2,
+                color: Hsla {
+                    h: 0.4,
+                    s: 0.5,
+                    l: 0.5,
+                    a: 1.0,
+                },
+                background_color: Some(black()),
+                underline: None,
+                strikethrough: None,
+            },
+            DecorationRun {
+                len: 2,
+                color: Hsla {
+                    h: 0.7,
+                    s: 0.5,
+                    l: 0.5,
+                    a: 1.0,
+                },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+        ];
+        let line = make_shaped_line(
+            "abcdef",
+            &[
+                (0, 0.0),
+                (1, 10.0),
+                (2, 20.0),
+                (3, 30.0),
+                (4, 40.0),
+                (5, 50.0),
+            ],
+            60.0,
+            &decorations,
+        );
+        assert_eq!(line.decoration_runs.len(), 3);
+        assert!(line.decoration_runs.spilled());
+
+        let (left, right) = line.split_at(3);
+        assert_eq!(
+            left.decoration_runs
+                .iter()
+                .map(|r| (r.len, r.color.h))
+                .collect::<Vec<_>>(),
+            vec![(2, 0.1), (1, 0.4)]
+        );
+        assert_eq!(
+            right
+                .decoration_runs
+                .iter()
+                .map(|r| (r.len, r.color.h))
+                .collect::<Vec<_>>(),
+            vec![(1, 0.4), (2, 0.7)]
+        );
+
+        let mut cursor = line.cursor();
+        let first = cursor.take_until(3);
+        let second = cursor.take_until(6);
+        assert_eq!(
+            first
+                .decoration_runs
+                .iter()
+                .map(|r| (r.len, r.color.h))
+                .collect::<Vec<_>>(),
+            vec![(2, 0.1), (1, 0.4)]
+        );
+        assert_eq!(
+            second
+                .decoration_runs
+                .iter()
+                .map(|r| (r.len, r.color.h))
+                .collect::<Vec<_>>(),
+            vec![(1, 0.4), (2, 0.7)]
         );
     }
 }
