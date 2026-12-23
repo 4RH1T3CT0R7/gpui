@@ -1284,6 +1284,28 @@ mod backdrop_effects {
     }
 
     #[test]
+    fn a_kept_image_holds_the_frame_of_the_effect_that_wrote_it() -> Result<()> {
+        let mut renderer = headless_renderer()?;
+        let kept = test_effects::kept_image(SIZE);
+        for (color, inverted) in [(gpui::red(), CYAN), (gpui::blue(), [255, 255, 0, 255])] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., color));
+            paint(&mut scene, test_effects::keep(kept.clone()), whole_frame());
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::rgb(0x00ff00).into()));
+            paint(
+                &mut scene,
+                test_effects::image_over(kept.clone(), [32., 0., 32., 64.], SIZE),
+                whole_frame(),
+            );
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            assert_pixel(&image, 16, 32, GREEN);
+            assert_pixel(&image, 48, 32, inverted);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn an_effect_draws_only_inside_its_clip() -> Result<()> {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));

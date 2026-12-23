@@ -561,12 +561,18 @@ impl Effects {
                     Some(description.format)
                 }
                 EffectTarget::Image => Some(image.context("no image to draw to")?.format),
+                EffectTarget::Kept => Some(
+                    step.kept_image()
+                        .context("a kept draw's last binding is a kept image")?
+                        .texture
+                        .format,
+                ),
             };
             pipelines.push(match step {
                 EffectStep::Compute { shader, entry, .. } => {
                     anyhow::ensure!(
-                        step.target() != EffectTarget::Frame,
-                        "the frame can't be a storage texture"
+                        !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
+                        "a compute step can't write the frame or keep an image"
                     );
                     self.compute_pipeline(device, shader, entry, entries)?
                 }
@@ -648,11 +654,18 @@ impl Effects {
                 );
                 texture
             }
+            EffectContents::Kept => {
+                anyhow::ensure!(
+                    description.mip_levels == 1,
+                    "a kept image has one mip level"
+                );
+                let usage = effect_texture_usage(description.format);
+                new_texture(device, &description, usage)
+            }
             EffectContents::Steps { textures, steps } => {
                 anyhow::ensure!(
-                    steps
-                        .iter()
-                        .all(|step| !step.reads_frame() && step.target() != EffectTarget::Frame),
+                    steps.iter().all(|step| !step.reads_frame()
+                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
                     "an effect image can't use the frame"
                 );
                 let pipelines = self.prepare(
@@ -727,7 +740,7 @@ impl Effects {
             has_dynamic_offset: false,
             min_binding_size: None,
         };
-        step.bindings()
+        step.resources()
             .iter()
             .enumerate()
             .map(|(binding, resource)| {
@@ -753,8 +766,8 @@ impl Effects {
                         let format = match step.target() {
                             EffectTarget::Texture { index, .. } => format_of(index)?,
                             EffectTarget::Image => image.context("no image to write")?.format,
-                            EffectTarget::Frame => {
-                                anyhow::bail!("the frame can't be a storage texture")
+                            EffectTarget::Frame | EffectTarget::Kept => {
+                                anyhow::bail!("only a compute step's target is a storage texture")
                             }
                         };
                         anyhow::ensure!(
@@ -867,7 +880,12 @@ impl Effects {
         let EffectStep::Draw { target, area, .. } = step else {
             anyhow::bail!("not a draw");
         };
+        let kept = step
+            .kept_image()
+            .and_then(|image| self.images.get(&Rc::as_ptr(image)))
+            .map(|image| image.texture.clone());
         let (texture, mip) = match target {
+            EffectTarget::Kept => (kept.as_ref().context("no kept image to draw to")?, 0),
             EffectTarget::Texture { index, mip } => (
                 sources
                     .textures
@@ -970,7 +988,7 @@ impl Effects {
         sources: &Sources<'_>,
     ) -> Result<wgpu::BindGroup> {
         let resources = step
-            .bindings()
+            .resources()
             .iter()
             .map(|binding| self.resolve(device, binding, step.target(), sources))
             .collect::<Result<Vec<_>>>()?;
@@ -1095,7 +1113,9 @@ impl Effects {
                 EffectTarget::Image => Resource::Texture(
                     self.view(sources.image.context("no image to write")?, Some(0)),
                 ),
-                EffectTarget::Frame => anyhow::bail!("the frame can't be a storage texture"),
+                EffectTarget::Frame | EffectTarget::Kept => {
+                    anyhow::bail!("only a compute step's target is a storage texture")
+                }
             },
             EffectBinding::LinearSampler => Resource::Sampler(
                 self.sampler
@@ -1632,6 +1652,28 @@ mod tests {
             let rendered = renderer.render_scene_to_image(&scene, size())?;
             assert_eq!(pixel(&rendered, 16, 32), BLUE);
             assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_image_holds_the_frame_of_the_effect_that_wrote_it() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let kept = test_effects::kept_image(SIZE);
+        for (color, inverted) in [(gpui::red(), CYAN), (gpui::blue(), [0, 255, 255, 255])] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., color));
+            paint(&mut scene, test_effects::keep(kept.clone()), 64.);
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::rgb(0x00ff00).into()));
+            paint(
+                &mut scene,
+                test_effects::image_over(kept.clone(), [32., 0., 32., 64.], SIZE),
+                64.,
+            );
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            assert_eq!(pixel(&image, 16, 32), GREEN);
+            assert_eq!(pixel(&image, 48, 32), inverted);
         }
         Ok(())
     }

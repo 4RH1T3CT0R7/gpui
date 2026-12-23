@@ -584,6 +584,9 @@ impl Effects {
                         EffectTarget::Texture { index, .. } => textures
                             .get(*index)
                             .map(|texture| pixel_format(texture.format)),
+                        EffectTarget::Kept => step
+                            .kept_image()
+                            .map(|image| pixel_format(image.texture.format)),
                         EffectTarget::Image => None,
                     };
                     if let Some(format) = format {
@@ -660,11 +663,17 @@ impl Effects {
                 }
                 texture
             }
+            EffectContents::Kept => {
+                anyhow::ensure!(
+                    description.mip_levels == 1,
+                    "a kept image has one mip level"
+                );
+                new_effect_texture(device, description)?
+            }
             EffectContents::Steps { textures, steps } => {
                 anyhow::ensure!(
-                    steps
-                        .iter()
-                        .all(|step| !step.reads_frame() && step.target() != EffectTarget::Frame),
+                    steps.iter().all(|step| !step.reads_frame()
+                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
                     "an effect image can't use the frame"
                 );
                 anyhow::ensure!(
@@ -856,11 +865,16 @@ impl Effects {
         let EffectStep::Draw { target, area, .. } = step else {
             anyhow::bail!("not a draw");
         };
+        let kept = step
+            .kept_image()
+            .and_then(|image| self.images.get(&Rc::as_ptr(image)))
+            .map(|image| image.texture.clone());
         let (texture, mip) = match target {
             EffectTarget::Texture { index, mip } => (
                 textures.get(*index).context("no such effect texture")?,
                 *mip,
             ),
+            EffectTarget::Kept => (kept.as_ref().context("no kept image to draw to")?, 0),
             EffectTarget::Image => (image.context("no image to draw to")?, 0),
             EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
         };
@@ -966,7 +980,6 @@ impl Effects {
             shader,
             vertex,
             fragment,
-            bindings,
             target,
             blend,
             vertices,
@@ -984,7 +997,7 @@ impl Effects {
             width: width as usize,
             height: height as usize,
         });
-        for (slot, binding) in bindings.iter().enumerate() {
+        for (slot, binding) in step.resources().iter().enumerate() {
             match self.resolve(device, binding, *target, snapshot, textures, image)? {
                 // SAFETY: As for compute steps. Both stages were given the same slots.
                 Resource::Texture(texture) => unsafe {
@@ -1048,7 +1061,9 @@ impl Effects {
                 EffectTarget::Image => {
                     Resource::Texture(image.context("no image to draw to")?.clone())
                 }
-                EffectTarget::Frame => anyhow::bail!("the frame can't be a storage texture"),
+                EffectTarget::Frame | EffectTarget::Kept => {
+                    anyhow::bail!("only a compute step's target is a storage texture")
+                }
             },
             EffectBinding::LinearSampler => {
                 Resource::Sampler(self.sampler.clone().context("creating effect sampler")?)
@@ -1375,6 +1390,12 @@ fn validate(
             EffectTarget::Image => {
                 Some(image_format.context("only an effect image's steps can write an image")?)
             }
+            EffectTarget::Kept => {
+                let image = step
+                    .kept_image()
+                    .context("a kept draw's last binding is a kept image")?;
+                Some(image.texture.format)
+            }
             EffectTarget::Frame => None,
         };
         anyhow::ensure!(
@@ -1386,8 +1407,8 @@ fn validate(
                 target, workgroups, ..
             } => {
                 anyhow::ensure!(
-                    *target != EffectTarget::Frame,
-                    "a compute step can't write the frame"
+                    !matches!(target, EffectTarget::Frame | EffectTarget::Kept),
+                    "a compute step can't write the frame or keep an image"
                 );
                 anyhow::ensure!(!workgroups.contains(&0), "a compute step needs workgroups");
             }

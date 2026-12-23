@@ -89,6 +89,9 @@ pub enum EffectContents {
         /// The steps.
         steps: Vec<EffectStep>,
     },
+    /// Draws of the effects themselves, with [`EffectTarget::Kept`]. A later effect of the same frame can read what an
+    /// earlier one kept, for example the frame before a group of primitives was painted over it.
+    Kept,
 }
 
 /// What an [`EffectStep`] writes.
@@ -105,6 +108,9 @@ pub enum EffectTarget {
     },
     /// The [`EffectImage`] that the steps belong to.
     Image,
+    /// An [`EffectImage`] with [`EffectContents::Kept`], which is the draw's last binding. The shader doesn't declare
+    /// that binding.
+    Kept,
 }
 
 /// A shader resource.
@@ -188,6 +194,28 @@ impl EffectStep {
     pub fn bindings(&self) -> &[EffectBinding] {
         match self {
             Self::Compute { bindings, .. } | Self::Draw { bindings, .. } => bindings,
+        }
+    }
+
+    /// The image that a draw to [`EffectTarget::Kept`] writes.
+    pub fn kept_image(&self) -> Option<&Rc<EffectImage>> {
+        match (self, self.bindings().last()) {
+            (Self::Draw { target, .. }, Some(EffectBinding::Image(image)))
+                if *target == EffectTarget::Kept
+                    && matches!(image.contents, EffectContents::Kept) =>
+            {
+                Some(image)
+            }
+            _ => None,
+        }
+    }
+
+    /// The resources that the shader reads or writes: [`Self::bindings`] without the image that a draw keeps.
+    pub fn resources(&self) -> &[EffectBinding] {
+        let bindings = self.bindings();
+        match self.target() {
+            EffectTarget::Kept => &bindings[..bindings.len().saturating_sub(1)],
+            _ => bindings,
         }
     }
 
@@ -555,6 +583,41 @@ pub mod test_effects {
                 }],
             },
         })
+    }
+
+    /// An image of `size` that [`keep`] writes.
+    pub fn kept_image(size: [u32; 2]) -> Rc<EffectImage> {
+        Rc::new(EffectImage {
+            texture: EffectTexture {
+                size,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Kept,
+        })
+    }
+
+    /// Copies the frame below `image` to it, inverted, and leaves the frame alone.
+    pub fn keep(image: Rc<EffectImage>) -> BackdropEffect {
+        let size = image.texture.size;
+        let [width, height] = size.map(|side| side as f32);
+        let mut step = draw_over(INVERT, [0., 0., width, height], size, EffectBinding::Frame);
+        if let EffectStep::Draw {
+            bindings,
+            target,
+            area,
+            ..
+        } = &mut step
+        {
+            bindings.push(EffectBinding::Image(image));
+            *target = EffectTarget::Kept;
+            *area = None;
+        }
+        BackdropEffect {
+            bounds: pixels(0., 0., width, height),
+            textures: Vec::new(),
+            steps: vec![step],
+        }
     }
 
     /// Draws `image` over `area`.
