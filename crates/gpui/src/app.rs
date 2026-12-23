@@ -440,16 +440,25 @@ type DisplayHandler = Box<dyn FnMut(DisplayEvent, &mut App) -> bool + 'static>;
 #[derive(Clone, Copy, PartialEq)]
 struct DisplayState {
     bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
     refresh_interval: Option<Duration>,
 }
 
 impl DisplayState {
     fn changes_from(&self, previous: &DisplayState) -> DisplayChanges {
+        let Self {
+            bounds,
+            visible_bounds,
+            refresh_interval,
+        } = *self;
         let mut changes = DisplayChanges::empty();
-        changes.set(DisplayChanges::BOUNDS, self.bounds != previous.bounds);
+        changes.set(
+            DisplayChanges::BOUNDS,
+            bounds != previous.bounds || visible_bounds != previous.visible_bounds,
+        );
         changes.set(
             DisplayChanges::REFRESH_INTERVAL,
-            self.refresh_interval != previous.refresh_interval,
+            refresh_interval != previous.refresh_interval,
         );
         changes
     }
@@ -462,6 +471,7 @@ fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> 
         .map(|display| {
             let state = DisplayState {
                 bounds: display.bounds(),
+                visible_bounds: display.visible_bounds(),
                 refresh_interval: display.refresh_interval(),
             };
             (display.id(), state)
@@ -5024,6 +5034,43 @@ mod test {
             7
         );
         assert_eq!(notifications.get(), 2);
+    }
+
+    #[gpui::test]
+    fn display_observers_track_work_area_changes(cx: &mut TestAppContext) {
+        use crate::{DisplayChanges, DisplayEvent, px};
+
+        let display = cx.read(|cx| cx.primary_display().unwrap());
+        let id = display.id();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.observe_displays(move |event, cx| {
+                let current = cx.find_display(id).unwrap();
+                observed
+                    .borrow_mut()
+                    .push((event, current.visible_bounds()));
+            })
+        });
+
+        let mut bottom_bar = display.bounds();
+        bottom_bar.size.height -= px(48.);
+        let mut top_bar = bottom_bar;
+        top_bar.origin.y += px(48.);
+        for area in [bottom_bar, bottom_bar, top_bar] {
+            cx.platform()
+                .simulate_display_visible_bounds_change(id, area);
+        }
+        let changed = DisplayEvent::Changed {
+            id,
+            changes: DisplayChanges::BOUNDS,
+        };
+        assert_eq!(observed.take(), [(changed, bottom_bar), (changed, top_bar)]);
+
+        drop(subscription);
+        cx.platform()
+            .simulate_display_visible_bounds_change(id, display.bounds());
+        assert!(observed.borrow().is_empty());
     }
 
     #[gpui::test]
