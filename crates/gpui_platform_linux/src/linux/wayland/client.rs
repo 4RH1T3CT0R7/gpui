@@ -3804,7 +3804,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 }
 
 #[cfg(test)]
-mod test_client;
+pub(super) mod test_client;
 
 #[cfg(test)]
 mod tests {
