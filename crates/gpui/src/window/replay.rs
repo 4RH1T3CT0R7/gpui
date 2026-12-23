@@ -16,6 +16,7 @@ struct ViewRecording {
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    content_clip_end: Option<crate::Point<Pixels>>,
     text_style: TextStyle,
     appearance: WindowAppearance,
     image_cache_id: Option<EntityId>,
@@ -47,6 +48,7 @@ impl Window {
                 let cache_key = ViewCacheKey {
                     bounds,
                     content_mask: window.content_mask(),
+                    content_clip_end: window.content_clip_end,
                     text_style: window.text_style(),
                     appearance: window.appearance(),
                     image_cache_id: window

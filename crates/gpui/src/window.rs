@@ -9,7 +9,7 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
-    AbsoluteLength, Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
+    Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropEffect, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners,
     CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId,
@@ -675,6 +675,72 @@ pub struct Hitbox {
     pub behavior: HitboxBehavior,
 }
 
+// Храним оба края отдельно, чтобы перевод в логические пиксели и пересечение
+// масок не восстанавливали дальний край через округлённую ширину.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClipBounds {
+    min: Point<Pixels>,
+    max: Point<Pixels>,
+}
+
+impl ClipBounds {
+    pub(crate) fn new(min: Point<Pixels>, max: Point<Pixels>) -> Self {
+        Self { min, max }
+    }
+
+    pub(crate) fn content_mask(self) -> ContentMask<Pixels> {
+        ContentMask {
+            bounds: Bounds::from_corners(self.min, self.max),
+        }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        let min = self.min.max(&other.min);
+        let max = self.max.min(&other.max).max(&min);
+        Self { min, max }
+    }
+
+    pub(crate) fn contains(self, point: Point<Pixels>) -> bool {
+        self.min.x <= point.x
+            && point.x < self.max.x
+            && self.min.y <= point.y
+            && point.y < self.max.y
+    }
+
+    fn is_empty(self) -> bool {
+        self.max.x <= self.min.x || self.max.y <= self.min.y
+    }
+}
+
+impl From<Bounds<Pixels>> for ClipBounds {
+    fn from(bounds: Bounds<Pixels>) -> Self {
+        Self::new(bounds.origin, bounds.bottom_right())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecordedHitbox {
+    pub(crate) id: HitboxId,
+    bounds: Bounds<Pixels>,
+    clip: ClipBounds,
+    pub(crate) behavior: HitboxBehavior,
+}
+
+impl RecordedHitbox {
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        self.clip.contains(position) && self.bounds.contains(&position)
+    }
+
+    fn public_hitbox(self) -> Hitbox {
+        Hitbox {
+            id: self.id,
+            bounds: self.bounds,
+            content_mask: self.clip.content_mask(),
+            behavior: self.behavior,
+        }
+    }
+}
+
 impl Hitbox {
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
@@ -1127,8 +1193,7 @@ impl Frame {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         self.records.hitboxes_rev(|hitbox| {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if hitbox.contains(position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1300,6 +1365,8 @@ pub struct Window {
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    /// Дальний край текущей маски до преобразования в origin и size.
+    content_clip_end: Option<Point<Pixels>>,
     viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
@@ -2517,6 +2584,7 @@ impl Window {
             drawn_text_rendering_mode: cx.text_rendering_mode.get(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
+            content_clip_end: None,
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
@@ -3824,32 +3892,46 @@ impl Window {
         edges.map(|e| self.snap_stroke(*e))
     }
 
-    /// The border widths of an element in logical pixels, after rounding them to the device
-    /// pixels they are laid out and painted with.
-    pub(crate) fn snapped_border_widths(&self, widths: &Edges<AbsoluteLength>) -> Edges<Pixels> {
-        let scale_factor = self.scale_factor();
-        self.snap_border_widths(widths.to_pixels(self.rem_size()))
-            .map(|width| px(width.0 / scale_factor))
+    pub(crate) fn overflow_clip(
+        &self,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+    ) -> Option<ClipBounds> {
+        style.overflow_clip(bounds, || {
+            let bounds = self.snap_bounds(bounds);
+            let widths = self.snap_border_widths(style.border_widths.to_pixels(self.rem_size()));
+            let scale = self.scale_factor();
+            let unscale = |point: Point<ScaledPixels>| point.map(|edge| px(edge.0 / scale));
+            ClipBounds::new(
+                unscale(bounds.origin + point(widths.left, widths.top)),
+                unscale(bounds.bottom_right() - point(widths.right, widths.bottom)),
+            )
+        })
     }
 
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+        self.cover_clip(bounds.into())
+    }
+
+    #[inline]
+    fn cover_clip(&self, clip: ClipBounds) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
-        let left = floor_to_device_pixel(bounds.left().0, scale_factor);
-        let top = floor_to_device_pixel(bounds.top().0, scale_factor);
+        let left = floor_to_device_pixel(clip.min.x.0, scale_factor);
+        let top = floor_to_device_pixel(clip.min.y.0, scale_factor);
         // Rounding outward would turn an empty region into a 1px strip at
         // fractional positions, so return a zero size instead. Negative
         // sizes become zero too, because the blurred shadow shader draws a
         // negative-size hole the same as a positive one.
-        if bounds.is_empty() {
+        if clip.is_empty() {
             return Bounds::new(
                 point(ScaledPixels(left), ScaledPixels(top)),
                 Size::default(),
             );
         }
-        let right = ceil_to_device_pixel(bounds.right().0, scale_factor).max(left);
-        let bottom = ceil_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
+        let right = ceil_to_device_pixel(clip.max.x.0, scale_factor).max(left);
+        let bottom = ceil_to_device_pixel(clip.max.y.0, scale_factor).max(top);
         Bounds::from_corners(
             point(ScaledPixels(left), ScaledPixels(top)),
             point(ScaledPixels(right), ScaledPixels(bottom)),
@@ -3859,7 +3941,7 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_clip(self.content_clip()),
         }
     }
 
@@ -4972,10 +5054,20 @@ impl Window {
         mask: Option<ContentMask<Pixels>>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        self.with_content_clip(mask.map(|mask| mask.bounds.into()), f)
+    }
+
+    #[inline]
+    pub(crate) fn with_content_clip<R>(
+        &mut self,
+        clip: Option<ClipBounds>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if let Some(mask) = mask {
-            let mask = mask.intersect(&self.content_mask());
-            self.content_mask_stack.push(mask);
+        if let Some(clip) = clip {
+            let clip = clip.intersect(self.content_clip());
+            let previous_end = self.content_clip_end.replace(clip.max);
+            self.content_mask_stack.push(clip.content_mask());
             let record_group = self.invalidator.is_paint()
                 && self.rendered_frame.records.is_at_root()
                 && self.rendered_frame.scene.composite_recording();
@@ -4990,6 +5082,7 @@ impl Window {
                 self.rendered_frame.scene.pop_composite_group();
             }
             self.content_mask_stack.pop();
+            self.content_clip_end = previous_end;
             result
         } else {
             f(self)
@@ -5126,13 +5219,18 @@ impl Window {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.content_mask_stack
             .last()
-            .cloned()
+            .copied()
             .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+                bounds: Bounds::new(Point::default(), self.viewport_size),
             })
+    }
+
+    pub(crate) fn content_clip(&self) -> ClipBounds {
+        let bounds = self.content_mask().bounds;
+        let end = self
+            .content_clip_end
+            .unwrap_or_else(|| bounds.bottom_right());
+        ClipBounds::new(bounds.origin, end)
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -6445,21 +6543,17 @@ impl Window {
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let content_mask = self.content_mask();
+        let clip = self.content_clip();
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
-        let hitbox = Hitbox {
+        let hitbox = RecordedHitbox {
             id,
             bounds,
-            content_mask,
+            clip,
             behavior,
         };
-        self.rendered_frame
-            .records
-            .current()
-            .hitboxes
-            .push(hitbox.clone());
-        hitbox
+        self.rendered_frame.records.current().hitboxes.push(hitbox);
+        hitbox.public_hitbox()
     }
 
     /// Registers an existing hitbox as a control area of the platform window.
@@ -13807,6 +13901,62 @@ mod tests {
                 point(ScaledPixels(28.), ScaledPixels(28.)),
             )
         );
+    }
+
+    #[gpui::test]
+    fn test_nested_fractional_clips_keep_exact_hitbox_edges(cx: &mut TestAppContext) {
+        assert_eq!(
+            size_of::<super::RecordedHitbox>(),
+            size_of::<super::Hitbox>()
+        );
+        let window = cx.add_empty_window();
+        window.update(|window, _| window.set_scale_factor(1.25));
+        let viewport = size(px(100.), px(100.));
+        window.draw(Point::default(), viewport, |_, _| {
+            canvas(
+                move |bounds, window, _| {
+                    let mut style = crate::Style::default();
+                    style.overflow.y = crate::Overflow::Hidden;
+                    style.border_color = Some(crate::white());
+                    style.border_widths.right = px(0.8).into();
+                    let border_bounds =
+                        Bounds::new(point(px(5.6), px(0.)), size(px(10.4), px(50.)));
+                    let border_clip = window.overflow_clip(border_bounds, &style);
+                    let left = ContentMask {
+                        bounds: Bounds::from_corners(point(px(5.7), px(0.)), bounds.bottom_right()),
+                    };
+                    let right = ContentMask {
+                        bounds: Bounds::from_corners(Point::default(), point(px(15.17), px(50.))),
+                    };
+                    let outer = window.content_clip();
+                    window.with_content_mask(Some(left), |window| {
+                        let parent = window.content_clip();
+                        window.with_content_clip(border_clip, |window| {
+                            let inside_border = window.content_clip();
+                            window.with_content_mask(Some(right), |window| {
+                                let mask = window.snapped_content_mask();
+                                assert_eq!(mask.bounds.left(), ScaledPixels(7.));
+                                assert_eq!(mask.bounds.right(), ScaledPixels(19.));
+                                window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                            });
+                            assert_eq!(window.content_clip(), inside_border);
+                            assert!(window.content_clip().contains(point(px(15.18), px(20.))));
+                        });
+                        assert_eq!(window.content_clip(), parent);
+                        assert!(window.content_clip().contains(point(px(75.), px(20.))));
+                    });
+                    assert_eq!(window.content_clip(), outer);
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+        });
+        window.update(|window, _| {
+            for (x, expected) in [(5.65, false), (5.7, true), (15.16, true), (15.17, false)] {
+                let hit_test = window.rendered_frame.hit_test(point(px(x), px(20.)));
+                assert_eq!(!hit_test.ids.is_empty(), expected, "{x}");
+            }
+        });
     }
 
     #[gpui::test]
