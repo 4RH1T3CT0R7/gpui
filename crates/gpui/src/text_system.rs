@@ -305,12 +305,12 @@ impl Drop for MissingGlyphReceiver {
 
 /// Maximum number of glyph raster bounds retained by [`TextSystem`].
 ///
-/// Each entry is roughly a hundred bytes, so 65,536 entries cap the cache near
-/// 6 MiB while comfortably holding several thousand glyphs across multiple
-/// sizes, scale factors, and CJK sets. Without a cap, font-size animations,
-/// zooming, and display scale changes grow the map for the lifetime of the
-/// process.
-const MAX_RASTER_BOUNDS: usize = 1 << 16;
+/// Each entry is roughly a hundred bytes, so 8,192 entries cap the cache below
+/// 1 MiB. Every window keeps the bounds of the glyphs it paints itself, so this
+/// cache only answers for glyphs that are new to a window. Without a low cap,
+/// font-size animations, zooming, and display scale changes fill it with sizes
+/// that are never painted again.
+const MAX_RASTER_BOUNDS: usize = 1 << 13;
 const MAX_IDLE_WRAPPERS: usize = 64;
 
 /// The GPUI text rendering sub system.

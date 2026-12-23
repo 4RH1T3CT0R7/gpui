@@ -1079,6 +1079,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resting_springs_ignore_invalid_tolerances(cx: &mut TestAppContext) {
+        struct AtRest(f32);
+
+        impl Render for AtRest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let animation = SpringAnimation::new(SpringConfig::new(100.0, 20.0, 1.0))
+                    .to(10.0)
+                    .with_epsilon(self.0);
+                div().with_spring("spring-animation", animation, |this, _| this)
+            }
+        }
+
+        for epsilon in [-1.0, f32::NAN, f32::INFINITY] {
+            let window = cx.open_window(size(px(100.), px(100.)), move |_, _| AtRest(epsilon));
+            cx.run_until_parked();
+            assert_eq!(simulate_next_frame(&window, cx), 0, "epsilon: {epsilon}");
+        }
+    }
+
+    #[gpui::test]
     fn test_spring_animation_respects_reduced_motion(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let rendered_values = Rc::new(RefCell::new(Vec::new()));

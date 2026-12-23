@@ -634,11 +634,18 @@ impl Subscription {
         let b_unsubscribe = subscription_b.unsubscribe.take();
         Self {
             unsubscribe: Some(Box::new(move || {
-                if let Some(self_unsubscribe) = a_unsubscribe {
-                    self_unsubscribe();
-                }
+                // Cancel the second subscription even if the first one panics.
+                let first = std::panic::AssertUnwindSafe(|| {
+                    if let Some(self_unsubscribe) = a_unsubscribe {
+                        self_unsubscribe();
+                    }
+                });
+                let result = std::panic::catch_unwind(first);
                 if let Some(other_unsubscribe) = b_unsubscribe {
                     other_unsubscribe();
+                }
+                if let Err(panic) = result {
+                    std::panic::resume_unwind(panic);
                 }
             })),
         }
@@ -929,6 +936,21 @@ mod tests {
         assert_eq!(visited, [10]);
         assert_eq!(subscribers.remove(&1).into_iter().collect::<Vec<_>>(), [10]);
         drop(first);
+    }
+
+    #[test]
+    fn joined_subscription_cancels_second_after_first_panics() {
+        let subscribers = SingleSubscriberSet::new();
+        let joined = Subscription::join(
+            Subscription::new(|| panic!("boom")),
+            subscribers.insert(1usize),
+        );
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(joined);
+        }));
+        assert!(result.is_err());
+        assert_eq!(subscribers.remove().into_iter().count(), 0);
     }
 
     #[test]

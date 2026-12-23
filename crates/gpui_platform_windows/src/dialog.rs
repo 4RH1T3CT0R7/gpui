@@ -40,7 +40,7 @@ use windows::{
     core::{BOOL, HRESULT, HSTRING, PCWSTR, w},
 };
 
-use crate::util::ComApartment;
+use crate::util::{ComApartment, null_terminated};
 use crate::wrapper::SafeHwnd;
 
 pub(crate) struct DialogOwner {
@@ -397,8 +397,8 @@ fn task_dialog(
         PromptLevel::Warning => (w!("Warning"), TD_WARNING_ICON),
         PromptLevel::Critical => (w!("Critical"), TD_ERROR_ICON),
     };
-    let message = HSTRING::from(message);
-    let detail = detail.map(HSTRING::from);
+    let message = null_terminated(message);
+    let detail = detail.map(null_terminated);
     let mut labels = Vec::with_capacity(answers.len());
     let mut buttons = Vec::with_capacity(answers.len());
     for (index, answer) in answers.iter().enumerate() {

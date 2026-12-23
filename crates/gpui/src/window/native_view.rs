@@ -106,6 +106,7 @@ impl NativeView {
             reserved_actions: RefCell::default(),
             _attachment: attachment,
         });
+        window.native_views.retain(|view| view.strong_count() > 0);
         window.native_views.push(Rc::downgrade(&state));
         Ok(Self(state))
     }
@@ -274,12 +275,17 @@ impl Window {
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let hit_test = self.rendered_frame.hit_test(position);
         let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
-        self.rendered_frame
+        let hit = self
+            .rendered_frame
             .scene
             .native_views
             .iter()
-            .find(|native_view| hovered.contains(&native_view.hitbox_id))
-            .map(|native_view| native_view.id)
+            .find(|native_view| hovered.contains(&native_view.hitbox_id))?;
+        self.native_views
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|view| view.id == hit.id)
+            .map(|view| view.id)
     }
 
     /// Dispatches a key press that the focused native view has not seen yet, if
@@ -703,6 +709,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hit_testing_ignores_a_native_view_dropped_before_redraw(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        cx.run_until_parked();
+        let platform_window = cx.platform().expect_window(window.into());
+        let position = point(px(75.), px(75.));
+
+        let old = window
+            .update(cx, |view, window, cx| {
+                std::mem::replace(&mut view.native_view, new_native_view(window, cx))
+            })
+            .unwrap();
+        assert_eq!(
+            platform_window.hit_test_native_view(position),
+            Some(old.0.id)
+        );
+
+        drop(old);
+        assert_eq!(platform_window.attached_native_view_count(), 1);
+        assert_eq!(platform_window.hit_test_native_view(position), None);
+    }
+
+    #[gpui::test]
     fn mouse_press_on_a_native_view_reaches_nothing_behind_it(cx: &mut TestAppContext) {
         let window = open_window(cx);
         cx.run_until_parked();
@@ -1013,6 +1041,27 @@ mod tests {
                 assert_eq!(labels, ["quads (1)", "native views (1)", "quads (1)"]);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn attaching_native_views_prunes_dropped_views_without_focus_changes(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let first = new_native_view(window, cx);
+            for _ in 0..32 {
+                drop(new_native_view(window, cx));
+            }
+            let last = new_native_view(window, cx);
+
+            assert_eq!(window.native_views.len(), 2);
+            assert_eq!(
+                window.native_view_for_focus(first.0.focus_handle.id),
+                Some(first.0.id)
+            );
+            assert_eq!(
+                window.native_view_for_focus(last.0.focus_handle.id),
+                Some(last.0.id)
+            );
+        });
     }
 
     #[gpui::test]

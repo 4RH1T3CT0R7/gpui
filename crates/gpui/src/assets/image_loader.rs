@@ -150,11 +150,12 @@ async fn fetch_remote_image(
         .with_context(|| format!("loading image asset from {uri:?}"))?;
 
     if !response.status().is_success() {
+        use futures::AsyncBufReadExt as _;
+
         let mut body = Vec::new();
-        response
-            .body_mut()
-            .take(MAX_ERROR_BODY_BYTES)
-            .read_to_end(&mut body)
+        let reader = response.body_mut().take(MAX_ERROR_BODY_BYTES);
+        futures::io::BufReader::with_capacity(MAX_ERROR_BODY_BYTES as usize, reader)
+            .read_until(b'\n', &mut body)
             .await?;
         let mut body = String::from_utf8_lossy(&body).into_owned();
         let first_line = body.lines().next().unwrap_or("").trim_end();
@@ -544,6 +545,21 @@ mod remote {
         let client =
             client_with_response(200, Some(1025), || AsyncBody::from_reader(UnreadableBody));
         assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1024)));
+    }
+
+    #[test]
+    fn failure_status_stops_reading_after_the_first_line() {
+        let client = client_with_response(404, None, || {
+            prefix_then_unreadable(b"not found\n".to_vec())
+        });
+
+        match block_on(fetch_remote_image(client, &test_uri(), 1024)) {
+            Err(ImageCacheError::BadStatus { status, body, .. }) => {
+                assert_eq!(status.as_u16(), 404);
+                assert_eq!(body, "not found");
+            }
+            other => panic!("expected a bad status error, got {other:?}"),
+        }
     }
 
     #[test]

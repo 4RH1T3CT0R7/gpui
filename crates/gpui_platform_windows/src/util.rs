@@ -15,10 +15,15 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::BOOL,
+    core::{BOOL, HSTRING},
 };
 
 use gpui::*;
+
+/// Text for a Win32 function that reads up to the first NUL, which would hide the rest.
+pub(crate) fn null_terminated(text: &str) -> HSTRING {
+    HSTRING::from(text.replace('\0', " "))
+}
 
 pub(crate) trait HiLoWord {
     fn hiword(&self) -> u16;

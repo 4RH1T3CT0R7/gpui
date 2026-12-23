@@ -705,13 +705,13 @@ impl Grid {
     }
 
     fn column_of(&self, x: f32) -> usize {
-        let column = (x - self.left) / self.cell_size;
-        column.fast_clamp(0.0, (self.columns - 1) as f32) as u32 as usize
+        let column = (f64::from(x) - f64::from(self.left)) / f64::from(self.cell_size);
+        (column as usize).min(self.columns - 1)
     }
 
     fn row_of(&self, y: f32) -> usize {
-        let row = (y - self.top) / self.cell_size;
-        row.fast_clamp(0.0, (self.rows - 1) as f32) as u32 as usize
+        let row = (f64::from(y) - f64::from(self.top)) / f64::from(self.cell_size);
+        (row as usize).min(self.rows - 1)
     }
 
     // The offset can overflow f32 even when adding the origin brings
@@ -1156,6 +1156,36 @@ mod tests {
         outline.line_to(point(f32::NAN, 5.));
         outline.line_to(point(30., 10.));
         assert!(outline.into_curves().is_err());
+    }
+
+    #[test]
+    fn distant_contour_keeps_partial_pixels_across_grid_edges() {
+        let far = -33_554_368.0;
+        let mut builder = PathBuilder::fill();
+        for (lo, hi) in [(far, far + 8.), (63.75, 72.)] {
+            builder.add_polygon(
+                &[
+                    point(px(lo), px(lo)),
+                    point(px(hi), px(lo)),
+                    point(px(hi), px(hi)),
+                    point(px(lo), px(hi)),
+                ],
+                true,
+            );
+        }
+
+        let tiles = builder.build().unwrap().bin(1.);
+        for (x, y) in [(63.5, 65.5), (65.5, 63.5)] {
+            assert!(
+                tiles.tiles().iter().any(|tile| {
+                    tile.top_left.x <= x
+                        && tile.top_left.y <= y
+                        && tile.bottom_right.x > x
+                        && tile.bottom_right.y > y
+                }),
+                "missing partial pixel at ({x}, {y})"
+            );
+        }
     }
 
     /// The shader's backdrop corrections need curves that meet to share

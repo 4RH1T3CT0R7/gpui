@@ -435,9 +435,34 @@ fn read_files() -> Option<ClipboardEntry> {
     )))
 }
 
+/// Whether a DIB with a complete header is long enough for the rows it announces.
+fn dib_holds_every_row(dib: &[u8]) -> Option<bool> {
+    let dword = |at: usize| Some(u32::from_le_bytes(dib[at..at + 4].try_into().ok()?));
+    let (header, bits) = (dword(0)?, u64::from(dword(12)? >> 16));
+    let (compression, used) = (dword(16)?, dword(32)?);
+    // BITMAPCOREHEADER has other fields, and other compressions have no fixed size.
+    if header < 40 || !matches!(compression, 0 | 3) {
+        return Some(true);
+    }
+    let colors = match bits {
+        ..=8 if used == 0 => 1 << bits,
+        _ => u64::from(used),
+    };
+    let masks = if compression == 3 && header == 40 {
+        12
+    } else {
+        0
+    };
+    // BI_RGB and BI_BITFIELDS store DWORD-aligned rows, top-down with a negative height.
+    let stride = (u64::from(dword(4)?) * bits).div_ceil(32) * 4;
+    let rows = stride.checked_mul(u64::from(dword(8)?.cast_signed().unsigned_abs()))?;
+    let start = u64::from(header) + colors * 4 + masks;
+    Some(start.checked_add(rows)? <= dib.len() as u64)
+}
+
 /// DIB is BMP without the 14-byte BITMAPFILEHEADER. Prepend one.
 fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
+    if dib.len() < 40 || !dib_holds_every_row(dib)? {
         return None;
     }
 
@@ -1005,6 +1030,34 @@ mod tests {
             ],
         };
         assert!(png_fallback(&item).is_none());
+    }
+
+    #[test]
+    fn clipboard_rejects_truncated_uncompressed_dibs() {
+        for height in [2i32, -2] {
+            let mut dib = [0u8; 56];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+
+            // Two 24-bit pixels occupy eight bytes including row padding.
+            assert!(convert_dib_to_bmp(&dib[..48]).is_none());
+            assert!(convert_dib_to_bmp(&dib[..55]).is_none());
+            assert!(convert_dib_to_bmp(&dib).is_some());
+
+            // A palette of one color can precede the pixels.
+            dib[32..36].copy_from_slice(&1u32.to_le_bytes());
+            assert!(convert_dib_to_bmp(&dib).is_none());
+        }
+
+        let mut core = [0u8; 48];
+        core[0..4].copy_from_slice(&12u32.to_le_bytes());
+        core[4..6].copy_from_slice(&4u16.to_le_bytes());
+        core[6..8].copy_from_slice(&3u16.to_le_bytes());
+        core[10..12].copy_from_slice(&24u16.to_le_bytes());
+        assert!(dib_holds_every_row(&core).unwrap());
     }
 
     #[test]

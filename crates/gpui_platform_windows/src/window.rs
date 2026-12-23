@@ -46,7 +46,8 @@ use crate::messages::{
 use crate::platform::WindowsPlatformInner;
 use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
-    configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
+    configure_dwm_dark_mode, get_window_long, logical_point, null_terminated, set_window_long,
+    windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
 use crate::window::events::ime_caret_rect;
@@ -954,7 +955,7 @@ impl WindowResources {
             .as_ref()
             .map(|titlebar| titlebar.appears_transparent)
             .unwrap_or(true);
-        let window_name = HSTRING::from(
+        let window_name = null_terminated(
             params
                 .titlebar
                 .as_ref()
@@ -1431,7 +1432,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        unsafe { SetWindowTextW(self.inner.hwnd, &HSTRING::from(title)) }
+        unsafe { SetWindowTextW(self.inner.hwnd, &null_terminated(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
             .ok();
     }
@@ -6764,6 +6765,26 @@ pub(crate) mod tests {
         worker: &crate::vsync_worker::VsyncWorker,
     ) -> bool {
         vsync.request_frames(worker, None, gpui::FrameRequestSource::LocalSchedule)
+    }
+
+    #[test]
+    fn window_titles_keep_the_text_after_a_nul() -> anyhow::Result<()> {
+        let _desktop = private_desktop()?;
+        inspect_window(
+            gpui::WindowBounds::Windowed,
+            Some(gpui::TitlebarOptions {
+                title: Some("Draft\0 1".into()),
+                ..Default::default()
+            }),
+            async move |cx, _, _| {
+                cx.update(|window, _| {
+                    anyhow::ensure!(window.window_title() == "Draft  1");
+                    window.set_window_title("Draft\0 2");
+                    anyhow::ensure!(window.window_title() == "Draft  2");
+                    Ok(())
+                })?
+            },
+        )?
     }
 
     /// Delivers `WM_PAINT` now if the window is invalid.

@@ -125,6 +125,9 @@ impl ForegroundQueue {
     }
 }
 
+#[cfg(test)]
+mod wake_tests;
+
 struct WindowsDispatcher {
     wake_posted: AtomicBool,
     main_sender: PriorityQueueSender<RunnableVariant>,
@@ -264,8 +267,10 @@ impl PlatformDispatcher for WindowsDispatcher {
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         match self.main_sender.send(priority, runnable) {
             Ok(_) => {
-                if !self.wake_posted.swap(true, Ordering::AcqRel) {
-                    self.post_wake().log_err();
+                if !self.wake_posted.swap(true, Ordering::AcqRel)
+                    && self.post_wake().log_err().is_none()
+                {
+                    self.wake_posted.store(false, Ordering::Release);
                 }
             }
             Err(runnable) => {

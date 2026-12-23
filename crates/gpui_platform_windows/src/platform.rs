@@ -1271,16 +1271,19 @@ impl WindowsPlatformInner {
             .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
     }
 
-    /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.
+    /// Restores the callback unless it registered a replacement during dispatch.
     fn with_callback<T>(
         &self,
         project: impl Fn(&PlatformCallbacks) -> &Cell<Option<T>>,
         f: impl FnOnce(&mut T),
     ) {
-        let callback = project(&self.state.callbacks).take();
-        if let Some(mut callback) = callback {
+        let slot = project(&self.state.callbacks);
+        if let Some(mut callback) = slot.take() {
             f(&mut callback);
-            project(&self.state.callbacks).set(Some(callback));
+            match slot.take() {
+                Some(replacement) => slot.set(Some(replacement)),
+                None => slot.set(Some(callback)),
+            }
         }
     }
 
@@ -2415,6 +2418,34 @@ mod tests {
         unsafe { CredFree(credentials as *const _ as _) };
         unsafe { CredDeleteW(target_name, CRED_TYPE_GENERIC, None) }.unwrap();
         result.unwrap()
+    }
+
+    #[test]
+    fn keyboard_layout_change_keeps_a_replacement_callback() -> anyhow::Result<()> {
+        use gpui::Platform as _;
+        use std::{cell::RefCell, rc::Rc};
+
+        let platform = Rc::new(super::WindowsPlatform::new(true)?);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        platform.on_keyboard_layout_change(Box::new({
+            let platform = Rc::downgrade(&platform);
+            let calls = calls.clone();
+            move || {
+                calls.borrow_mut().push("original");
+                let calls = calls.clone();
+                platform
+                    .upgrade()
+                    .unwrap()
+                    .on_keyboard_layout_change(Box::new(move || {
+                        calls.borrow_mut().push("replacement");
+                    }));
+            }
+        }));
+
+        assert_eq!(platform.inner.handle_keyboard_layout_change(), Some(0));
+        assert_eq!(platform.inner.handle_keyboard_layout_change(), Some(0));
+        assert_eq!(*calls.borrow(), ["original", "replacement"]);
+        Ok(())
     }
 
     #[test]

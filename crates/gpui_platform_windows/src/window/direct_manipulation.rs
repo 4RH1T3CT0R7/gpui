@@ -318,13 +318,20 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             content.GetContentTransform(&mut xform)?;
         }
 
+        self.update_transform(xform);
+        Ok(())
+    }
+}
+
+impl DirectManipulationEventHandler {
+    fn update_transform(&self, xform: [f32; 6]) {
         let scale = xform[0];
-        let scale_factor = self.scale_factor.get();
-        let x_offset = xform[4] / scale_factor;
-        let y_offset = xform[5] / scale_factor;
+        // Keep cumulative translations in physical pixels across DPI changes.
+        let x_offset = xform[4];
+        let y_offset = xform[5];
 
         if scale == 0.0 {
-            return Ok(());
+            return;
         }
 
         let last_scale = self.last_scale.get();
@@ -335,7 +342,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             && float_equals(x_offset, last_x)
             && float_equals(y_offset, last_y)
         {
-            return Ok(());
+            return;
         }
 
         let position = self.mouse_position();
@@ -365,8 +372,9 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
 
         match self.gesture_kind.get() {
             GestureKind::Scroll => {
-                let dx = x_offset - last_x;
-                let dy = y_offset - last_y;
+                let scale_factor = self.scale_factor.get();
+                let dx = (x_offset - last_x) / scale_factor;
+                let dy = (y_offset - last_y) / scale_factor;
                 let touch_phase = self.scroll_phase.get();
                 self.scroll_phase.set(TouchPhase::Moved);
                 self.pending_events
@@ -396,8 +404,6 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         self.last_scale.set(scale);
         self.last_x_offset.set(x_offset);
         self.last_y_offset.set(y_offset);
-
-        Ok(())
     }
 }
 
@@ -424,4 +430,52 @@ impl IDirectManipulationInteractionEventHandler_Impl for DirectManipulationEvent
 fn float_equals(f1: f32, f2: f32) -> bool {
     const EPSILON_SCALE: f32 = 0.00001;
     (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirectManipulationEventHandler;
+    use gpui::{PlatformInput, ScrollDelta, TouchPhase, point, px};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+    #[test]
+    fn scroll_delta_survives_a_scale_factor_change() {
+        let scale_factor = Rc::new(Cell::new(1.0));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let handler = DirectManipulationEventHandler::new(
+            // SAFETY: The desktop window stays alive throughout the test.
+            unsafe { GetDesktopWindow() },
+            scale_factor.clone(),
+            Rc::new(Cell::new(true)),
+            events.clone(),
+        );
+
+        let transform = |x, y| [1.0, 0.0, 0.0, 1.0, x, y];
+        handler.update_transform(transform(120.0, -80.0));
+        events.borrow_mut().clear();
+
+        scale_factor.set(2.0);
+        handler.update_transform(transform(124.0, -86.0));
+
+        {
+            let events = events.borrow();
+            let [PlatformInput::Scroll(scroll)] = events.as_slice() else {
+                panic!("expected one scroll event");
+            };
+            let ScrollDelta::Pixels(delta) = &scroll.delta else {
+                panic!("expected a pixel delta");
+            };
+            assert_eq!(*delta, point(px(2.0), px(-3.0)));
+            assert_eq!(scroll.touch_phase, TouchPhase::Moved);
+        }
+
+        events.borrow_mut().clear();
+        scale_factor.set(1.0);
+        handler.update_transform(transform(124.0, -86.0));
+        assert!(events.borrow().is_empty());
+    }
 }

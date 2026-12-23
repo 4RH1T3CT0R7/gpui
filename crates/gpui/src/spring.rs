@@ -533,8 +533,11 @@ impl SpringAnimation<()> {
 
 impl<T> SpringAnimation<T> {
     /// Sets the settling tolerance in the target's scalar coordinate space.
+    /// Negative and non-finite tolerances are ignored.
     pub fn with_epsilon(mut self, epsilon: f32) -> Self {
-        self.epsilon = epsilon;
+        if epsilon.is_finite() && epsilon >= 0.0 {
+            self.epsilon = epsilon;
+        }
         self
     }
 
