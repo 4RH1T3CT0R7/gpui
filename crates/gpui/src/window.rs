@@ -1647,6 +1647,7 @@ pub struct Window {
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    long_press_cleanup: Option<Box<dyn FnOnce(&mut Window)>>,
     refreshing: bool,
     /// Whether every view on screen was drawn during the active drag.
     drag_drawn: bool,
@@ -2896,6 +2897,7 @@ impl Window {
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            long_press_cleanup: None,
             refreshing: false,
             drag_drawn: false,
             activation_observers: SingleSubscriberSet::new(),
@@ -4323,6 +4325,17 @@ impl Window {
     /// Returns whether the given entity has captured the current long press.
     pub fn has_long_press_capture<T: 'static>(&self, entity: &Entity<T>) -> bool {
         self.long_press_capture == Some(entity.entity_id())
+    }
+
+    pub(crate) fn set_long_press_cleanup(&mut self, cleanup: impl FnOnce(&mut Window) + 'static) {
+        self.long_press_cleanup = Some(Box::new(cleanup));
+    }
+
+    fn finish_long_press(&mut self) {
+        self.long_press_capture = None;
+        if let Some(cleanup) = self.long_press_cleanup.take() {
+            cleanup(self);
+        }
     }
 
     /// The current state of the keyboard's modifiers
@@ -7618,7 +7631,7 @@ impl Window {
                     long_press.position
                 };
                 if long_press.phase == crate::TouchPhase::Started {
-                    self.long_press_capture = None;
+                    self.finish_long_press();
                 }
                 PlatformInput::LongPress(long_press)
             }
@@ -7680,7 +7693,7 @@ impl Window {
                     self.long_press_capture = None;
                 }
                 crate::TouchPhase::Ended | crate::TouchPhase::Cancelled => {
-                    self.long_press_capture = None;
+                    self.finish_long_press();
                 }
                 crate::TouchPhase::Started | crate::TouchPhase::Moved => {}
             }
@@ -7753,7 +7766,7 @@ impl Window {
         if event.phase == crate::TouchPhase::Started
             && self.touch_gestures.pending_long_press().is_some()
         {
-            self.long_press_capture = None;
+            self.finish_long_press();
         }
         let mut tapped = false;
         for gesture in recognized_gestures {
@@ -7829,7 +7842,7 @@ impl Window {
                     }
                 }
                 if ended {
-                    self.long_press_capture = None;
+                    self.finish_long_press();
                 }
             }
         }
