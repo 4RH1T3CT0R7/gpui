@@ -2,11 +2,11 @@ use crate::{
     Bounds, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign,
     point, px, size,
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
+use hashbrown::{Equivalent, HashMap};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
-    borrow::Borrow,
     cell::RefCell,
     cmp,
     hash::{Hash, Hasher},
@@ -3289,7 +3289,7 @@ fn wrapped_line_bytes(key: &CacheKey, line: &WrappedLineLayout) -> usize {
 }
 
 struct LayoutTable<T> {
-    entries: FxHashMap<Arc<CacheKey>, T>,
+    entries: HashMap<Arc<CacheKey>, T, FxBuildHasher>,
     previous: Vec<Arc<CacheKey>>,
     /// Records uses, not just insertions: a cached view can replay a range that
     /// doesn't include the first request for a layout.
@@ -3299,7 +3299,7 @@ struct LayoutTable<T> {
 impl<T> Default for LayoutTable<T> {
     fn default() -> Self {
         Self {
-            entries: FxHashMap::default(),
+            entries: HashMap::default(),
             previous: Vec::new(),
             current: Vec::new(),
         }
@@ -3309,7 +3309,7 @@ impl<T> Default for LayoutTable<T> {
 impl<T> LayoutTable<T> {
     fn lookup(
         &mut self,
-        key: &dyn AsCacheKeyRef,
+        key: &CacheKeyRef<'_>,
         recording: bool,
         accepts: impl FnOnce(&T) -> bool,
     ) -> Option<(&CacheKey, &T)> {
@@ -3325,7 +3325,7 @@ impl<T> LayoutTable<T> {
     }
 
     fn insert(&mut self, key: CacheKey, layout: T) {
-        let entry = self.entries.entry(Arc::new(key)).insert_entry(layout);
+        let entry = self.entries.entry(Arc::new(key)).insert(layout);
         entry.key().used.store(true, Ordering::Relaxed);
         self.current.push(entry.key().clone());
     }
@@ -3890,7 +3890,7 @@ impl LineLayoutCache {
             wrap_width: None,
             max_lines: None,
             force_width,
-        } as &dyn AsCacheKeyRef;
+        };
 
         if let Some((key, line)) = state.lines.lookup(key, state.has_layout_index, |_| true) {
             return f(line, key, true);
@@ -3994,10 +3994,6 @@ pub struct FontRun {
     pub font_id: FontId,
 }
 
-trait AsCacheKeyRef {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
-}
-
 #[derive(Debug)]
 struct CacheKey {
     text: SharedString,
@@ -4019,21 +4015,13 @@ struct CacheKeyRef<'a> {
     force_width: Option<Pixels>,
 }
 
-impl PartialEq for dyn AsCacheKeyRef + '_ {
-    fn eq(&self, other: &dyn AsCacheKeyRef) -> bool {
-        self.as_cache_key_ref() == other.as_cache_key_ref()
+impl Equivalent<Arc<CacheKey>> for CacheKeyRef<'_> {
+    fn equivalent(&self, key: &Arc<CacheKey>) -> bool {
+        *self == key.as_cache_key_ref()
     }
 }
 
-impl Eq for dyn AsCacheKeyRef + '_ {}
-
-impl Hash for dyn AsCacheKeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_cache_key_ref().hash(state)
-    }
-}
-
-impl AsCacheKeyRef for CacheKey {
+impl CacheKey {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         let Self {
             text,
@@ -4069,18 +4057,6 @@ impl Hash for CacheKey {
     }
 }
 
-impl<'a> Borrow<dyn AsCacheKeyRef + 'a> for Arc<CacheKey> {
-    fn borrow(&self) -> &(dyn AsCacheKeyRef + 'a) {
-        self.as_ref() as &dyn AsCacheKeyRef
-    }
-}
-
-impl AsCacheKeyRef for CacheKeyRef<'_> {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
-        *self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4113,6 +4089,36 @@ mod tests {
             assert_eq!((end.lines_index, end.wrapped_lines_index), (4, 2));
             cache.finish_frame();
         }
+    }
+
+    #[test]
+    fn layout_lookup_matches_equal_text_and_runs_from_different_buffers() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let shape = |text: &str, second: usize, width: f32, limit| {
+            let runs = [
+                FontRun {
+                    len: 6,
+                    font_id: FontId(1),
+                },
+                FontRun {
+                    len: 2,
+                    font_id: FontId(second),
+                },
+            ];
+            cache.layout_wrapped_line(text.to_owned(), px(14.), &runs, Some(px(width)), limit)
+        };
+        let original = shape("first א", 2, 45., Some(2));
+        let same = shape("first א", 2, 45., Some(2));
+        let wider = shape("first א", 2, 80., Some(2));
+        assert!(Arc::ptr_eq(&original, &same));
+        assert!(!Arc::ptr_eq(&original, &wider));
+        assert!(Arc::ptr_eq(
+            &original.unwrapped_layout,
+            &wider.unwrapped_layout
+        ));
+        assert!(!Arc::ptr_eq(&original, &shape("first ב", 2, 45., Some(2))));
+        assert!(!Arc::ptr_eq(&original, &shape("first א", 3, 45., Some(2))));
+        assert!(!Arc::ptr_eq(&original, &shape("first א", 2, 45., None)));
     }
 
     #[test]
