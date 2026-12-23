@@ -235,6 +235,30 @@ impl MetalRenderer {
     }
 }
 
+/// Splits a run of backdrop blurs into groups in which none samples what an earlier one draws. Other
+/// runs stay whole.
+pub(super) fn groups(run: &[PaintCustom]) -> impl Iterator<Item = &[PaintCustom]> {
+    let blurs = run
+        .first()
+        .is_some_and(|custom| custom.reads_target && custom.effect().is_none());
+    let (whole, split) = if blurs {
+        (None, run)
+    } else {
+        (Some(run), &run[..0])
+    };
+    whole.into_iter().chain(effect::groups(split, samples))
+}
+
+/// Whether the backdrop blur `item` samples pixels which the backdrop blur `other` draws.
+fn samples(item: &PaintCustom, other: &PaintCustom) -> bool {
+    let drawn = other
+        .data
+        .downcast_ref::<Draw>()
+        .and_then(|draw| draw.backdrop.as_ref())
+        .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds));
+    drawn.is_some_and(|drawn| item.bounds.intersects(&drawn))
+}
+
 fn scissor(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
