@@ -1329,6 +1329,17 @@ mod tests {
         cx.update(|window, _| assert_eq!(window.mouse_position(), position));
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn hiding_the_app_and_showing_the_character_palette_do_not_panic(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            cx.hide();
+            window.show_character_palette();
+        });
+    }
+
     #[gpui::test]
     fn modifier_and_capslock_changes_keep_each_other(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
