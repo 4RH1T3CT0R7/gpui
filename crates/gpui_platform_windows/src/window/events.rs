@@ -595,13 +595,12 @@ impl WindowsWindowInner {
             CaptionButtonPress::Idle
         };
 
-        let click_count = self.state.click_state.current_count.get();
         let logical_position = logical_point(
             position.x as f32,
             position.y as f32,
             self.state.scale_factor.get(),
         );
-        let result = self.dispatch_mouse_up(button, logical_position, click_count);
+        let result = self.dispatch_mouse_up(button, logical_position);
         if !press.is_held() {
             return if result.is_some_and(|result| !result.propagate) {
                 Some(0)
@@ -642,14 +641,13 @@ impl WindowsWindowInner {
         &self,
         button: MouseButton,
         position: Point<Pixels>,
-        click_count: usize,
     ) -> Option<DispatchEventResult> {
         let mut func = self.state.callbacks.input.take()?;
         let result = func(PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
             modifiers: current_modifiers(),
-            click_count,
+            click_count: self.state.click_state.count(button).get(),
         }));
         self.state.callbacks.input.set(Some(func));
         Some(result)
@@ -1364,11 +1362,7 @@ impl WindowsWindowInner {
                 return;
             };
             // An off-window release can still click a captured hitbox (gpui#615).
-            window.dispatch_mouse_up(
-                MouseButton::Left,
-                point(px(-1.), px(-1.)),
-                window.state.click_state.current_count.get(),
-            );
+            window.dispatch_mouse_up(MouseButton::Left, point(px(-1.), px(-1.)));
             window.handle_mouse_leave_msg(handle);
         });
         self.state.pending_caption_cancel.set(Some(cancel));
@@ -1472,9 +1466,8 @@ impl WindowsWindowInner {
                 position.y as f32,
                 self.state.scale_factor.get(),
             );
-            let click_count = self.state.click_state.current_count.get();
             if self
-                .dispatch_mouse_up(button, position, click_count)
+                .dispatch_mouse_up(button, position)
                 .is_none_or(|result| result.propagate && !result.default_prevented)
             {
                 self.request_window_menu(lparam);

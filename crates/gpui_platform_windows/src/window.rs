@@ -1981,7 +1981,7 @@ struct ClickState {
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
     double_click_interval: Cell<Duration>,
-    current_count: Cell<usize>,
+    counts: [Cell<usize>; 5],
 }
 
 impl ClickState {
@@ -1997,22 +1997,33 @@ impl ClickState {
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
             double_click_interval: Cell::new(double_click_interval),
-            current_count: Cell::new(0),
+            counts: Default::default(),
         }
     }
 
-    /// update self and return the needed click count
+    // Another button can start a new click sequence before this one is released.
+    fn count(&self, button: MouseButton) -> &Cell<usize> {
+        &self.counts[match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Navigate(NavigationDirection::Back) => 3,
+            MouseButton::Navigate(NavigationDirection::Forward) => 4,
+        }]
+    }
+
     fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+        let count = self.count(button);
         if self.button.get() == button && self.is_double_click(new_position) {
-            self.current_count.update(|it| it + 1);
+            count.update(|it| it + 1);
         } else {
-            self.current_count.set(1);
+            count.set(1);
         }
         self.last_click.set(Instant::now());
         self.last_position.set(new_position);
         self.button.set(button);
 
-        self.current_count.get()
+        count.get()
     }
 
     fn system_update(&self, wparam: usize) {
@@ -4058,20 +4069,19 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+    fn mouse_release_counts(
+        send: impl FnOnce(super::HWND) + 'static,
+    ) -> anyhow::Result<Vec<(MouseButton, usize)>> {
         use gpui::{DispatchEventResult, PlatformInput};
         use std::{cell::RefCell, rc::Rc};
-        use windows::Win32::{
-            Foundation::WPARAM,
-            UI::WindowsAndMessaging::{
-                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-            },
-        };
 
-        let counts = with_custom_title_bar(|_, hwnd, _, platform| {
+        with_custom_title_bar(move |_, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            inner
+                .state
+                .click_state
+                .double_click_interval
+                .set(Duration::MAX);
             let counts = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let counts = counts.clone();
@@ -4086,6 +4096,59 @@ pub(crate) mod tests {
                     }
                 }
             })));
+            send(hwnd);
+            counts.take()
+        })
+    }
+
+    #[test]
+    fn overlapping_mouse_buttons_keep_their_own_click_counts() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            System::SystemServices::{MK_LBUTTON, MK_RBUTTON},
+            UI::WindowsAndMessaging::{
+                SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            },
+        };
+
+        let counts = mouse_release_counts(|hwnd| {
+            for (message, held) in [
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_LBUTTONUP, 0),
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_RBUTTONDOWN, MK_LBUTTON.0 | MK_RBUTTON.0),
+                (WM_LBUTTONUP, MK_RBUTTON.0),
+                (WM_RBUTTONUP, 0),
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_LBUTTONUP, 0),
+            ] {
+                // SAFETY: The test owns this window and the messages carry only button flags and coordinates.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(held as usize)), None) };
+            }
+        })?;
+        assert_eq!(
+            counts,
+            [
+                (MouseButton::Left, 1),
+                (MouseButton::Left, 2),
+                (MouseButton::Right, 1),
+                (MouseButton::Left, 1),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let counts = mouse_release_counts(|hwnd| {
             for message in [
                 WM_NCLBUTTONDOWN,
                 WM_NCLBUTTONUP,
@@ -4099,7 +4162,6 @@ pub(crate) mod tests {
                 // SAFETY: These mouse messages carry coordinates, not pointers.
                 unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
             }
-            counts.take()
         })?;
         assert_eq!(
             counts,
