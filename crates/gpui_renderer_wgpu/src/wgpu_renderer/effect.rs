@@ -8,6 +8,11 @@ use gpui::{
 use std::rc::Weak;
 use wgpu::util::DeviceExt;
 
+/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
+const POOL_BYTES: u64 = 128 << 20;
+/// How many frames a temporary texture survives without being used.
+const IDLE_FRAMES: u64 = 2;
+
 type DrawKey = (
     *const u8,
     &'static str,
@@ -32,8 +37,10 @@ pub(super) struct Effects {
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
     pool: Vec<PooledTexture>,
+    pool_bytes_limit: u64,
     images: FxHashMap<*const EffectImage, CachedImage>,
     frame: u64,
+    run: u64,
 }
 
 struct PooledTexture {
@@ -41,6 +48,7 @@ struct PooledTexture {
     texture: wgpu::Texture,
     in_use: bool,
     last_used: u64,
+    last_run: u64,
 }
 
 struct CachedImage {
@@ -128,8 +136,10 @@ impl Effects {
             sampler: None,
             snapshot: None,
             pool: Vec::new(),
+            pool_bytes_limit: POOL_BYTES,
             images: Default::default(),
             frame: 0,
+            run: 0,
         }
     }
 
@@ -158,7 +168,11 @@ impl Effects {
     pub(super) fn begin_frame(&mut self, has_effects: bool) {
         self.frame += 1;
         let frame = self.frame;
-        self.pool.retain(|pooled| pooled.last_used + 2 >= frame);
+        self.pool
+            .retain(|pooled| pooled.last_used + IDLE_FRAMES >= frame);
+        if self.pool.is_empty() {
+            self.pool.shrink_to_fit();
+        }
         for pooled in &mut self.pool {
             // A frame that failed may not have returned its textures.
             pooled.in_use = false;
@@ -173,6 +187,7 @@ impl Effects {
     /// Drops the textures that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
         self.pool.clear();
+        self.pool.shrink_to_fit();
         self.snapshot = None;
     }
 
@@ -190,6 +205,7 @@ impl Effects {
         frame: &Frame<'_>,
         group: &[&PlacedEffect],
     ) -> Result<()> {
+        self.run += 1;
         let snapshot = self.snapshot(device, frame.texture);
         let mut runs = Vec::new();
         for placed in group {
@@ -216,16 +232,44 @@ impl Effects {
                 Err(error) => log::error!("skipping a backdrop effect: {error:#}"),
             }
         }
+        let mut result = Ok(());
         while runs.iter().any(|run| run.step().is_some()) {
             copy_stale_areas(encoder, frame.texture, &snapshot, &mut runs);
-            self.run_computes(device, encoder, &snapshot, &mut runs)?;
-            self.run_offscreen_draws(device, encoder, &snapshot, &mut runs)?;
-            self.run_frame_draws(device, encoder, frame, &snapshot, &mut runs)?;
+            if let Err(error) = self
+                .run_computes(device, encoder, &snapshot, &mut runs)
+                .and_then(|()| self.run_offscreen_draws(device, encoder, &snapshot, &mut runs))
+                .and_then(|()| self.run_frame_draws(device, encoder, frame, &snapshot, &mut runs))
+            {
+                result = Err(error);
+                break;
+            }
         }
         for index in runs.iter().flat_map(|run| &run.pool_indices) {
             self.pool[*index].in_use = false;
         }
-        Ok(())
+        self.trim();
+        result
+    }
+
+    /// Drops the textures unused for longest, down to `pool_bytes_limit`, keeping those of the latest run.
+    fn trim(&mut self) {
+        let mut bytes: u64 = self
+            .pool
+            .iter()
+            .map(|pooled| texture_bytes(pooled.description))
+            .sum();
+        while bytes > self.pool_bytes_limit {
+            let oldest = self
+                .pool
+                .iter()
+                .enumerate()
+                .filter(|(_, pooled)| pooled.last_run != self.run && !pooled.in_use)
+                .min_by_key(|(_, pooled)| pooled.last_run);
+            let Some((index, _)) = oldest else {
+                break;
+            };
+            bytes -= texture_bytes(self.pool.swap_remove(index).description);
+        }
     }
 
     fn snapshot(&mut self, device: &wgpu::Device, frame: &wgpu::Texture) -> wgpu::Texture {
@@ -278,12 +322,14 @@ impl Effects {
                     texture: new_texture(device, description, usage),
                     in_use: false,
                     last_used: 0,
+                    last_run: 0,
                 });
                 self.pool.len() - 1
             });
             let pooled = &mut self.pool[index];
             pooled.in_use = true;
             pooled.last_used = self.frame;
+            pooled.last_run = self.run;
             textures.push(pooled.texture.clone());
             indices.push(index);
         }
@@ -1108,6 +1154,15 @@ fn mip_view(texture: &wgpu::Texture, mip: u32) -> wgpu::TextureView {
     })
 }
 
+fn texture_bytes(texture: EffectTexture) -> u64 {
+    (0..texture.mip_levels)
+        .map(|mip| {
+            let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
+            width * height * u64::from(texture.format.bytes_per_texel())
+        })
+        .sum()
+}
+
 fn texture_format(format: EffectFormat) -> wgpu::TextureFormat {
     match format {
         EffectFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
@@ -1274,6 +1329,111 @@ mod tests {
         assert!(!renderer.supports_backdrop_effects());
         let image = renderer.render_scene_to_image(&scene(gpui::red(), 64.), size())?;
         assert_eq!(pixel(&image, 12, 12), RED);
+        Ok(())
+    }
+
+    #[test]
+    fn texture_bytes_accounts_for_format_and_mips() {
+        assert_eq!(
+            texture_bytes(EffectTexture {
+                size: [64, 64],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 3,
+            }),
+            (64 * 64 + 32 * 32 + 16 * 16) * 4
+        );
+        assert_eq!(
+            texture_bytes(EffectTexture {
+                size: [16, 8],
+                format: EffectFormat::Rgba16Float,
+                mip_levels: 1,
+            }),
+            16 * 8 * 8
+        );
+        assert_eq!(
+            texture_bytes(EffectTexture {
+                size: [4, 2],
+                format: EffectFormat::R32Float,
+                mip_levels: 4,
+            }),
+            (4 * 2 + 2 + 1 + 1) * 4
+        );
+        assert_eq!(
+            texture_bytes(EffectTexture {
+                size: [16, 16],
+                format: EffectFormat::R8Unorm,
+                mip_levels: 1,
+            }),
+            16 * 16
+        );
+    }
+
+    fn rotation_scene(effect_size: [u32; 2]) -> Scene {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            &mut scene,
+            test_effects::channel_rotation([0., 0., 64., 64.], effect_size),
+            64.,
+        );
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn effect_pool_evicts_oldest_idle_textures_over_budget() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bytes_32 = 32 * 32 * 4;
+        let bytes_48 = 48 * 48 * 4;
+        let bytes_64 = 64 * 64 * 4;
+        let budget = bytes_48 + bytes_64;
+        assert!(bytes_32 + bytes_48 <= budget);
+        assert!(bytes_32 + bytes_48 + bytes_64 > budget);
+        renderer.core.effects.pool_bytes_limit = budget;
+
+        renderer.render_scene(&rotation_scene([32, 32]), size())?;
+        renderer.render_scene(&rotation_scene([48, 48]), size())?;
+        assert_eq!(renderer.core.effects.pool.len(), 2);
+
+        renderer.render_scene(&rotation_scene([64, 64]), size())?;
+        let sizes: Vec<[u32; 2]> = renderer
+            .core
+            .effects
+            .pool
+            .iter()
+            .map(|pooled| pooled.description.size)
+            .collect();
+        let pooled_bytes: u64 = renderer
+            .core
+            .effects
+            .pool
+            .iter()
+            .map(|pooled| texture_bytes(pooled.description))
+            .sum();
+        assert!(pooled_bytes <= budget);
+        assert_eq!(sizes.len(), 2);
+        assert!(sizes.contains(&[48, 48]));
+        assert!(sizes.contains(&[64, 64]));
+        assert!(!sizes.contains(&[32, 32]));
+
+        let len_before = renderer.core.effects.pool.len();
+        renderer.render_scene(&rotation_scene([64, 64]), size())?;
+        assert_eq!(renderer.core.effects.pool.len(), len_before);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_pool_keeps_latest_run_textures_even_above_budget() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.core.effects.pool_bytes_limit = 1;
+        renderer.render_scene(&rotation_scene([64, 64]), size())?;
+        assert_eq!(renderer.core.effects.pool.len(), 1);
+        assert_eq!(renderer.core.effects.pool[0].description.size, [64, 64]);
+        assert!(!renderer.core.effects.pool[0].in_use);
+
+        renderer.core.effects.release_temporaries();
+        assert!(renderer.core.effects.pool.is_empty());
+        assert!(renderer.core.effects.snapshot.is_none());
         Ok(())
     }
 }
