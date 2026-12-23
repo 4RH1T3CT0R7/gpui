@@ -1151,8 +1151,17 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
+    fn register_url_scheme(&self, scheme: &str) -> Task<Result<()>> {
+        // By default Windows redirects the registry writes of a packaged app to a private hive,
+        // which the shell does not read.
+        if self.has_package_identity {
+            return Task::ready(Err(anyhow!(
+                "a packaged app declares its URL schemes in its manifest"
+            )));
+        }
+        let scheme = scheme.to_owned();
+        let executor = self.foreground_executor.background_executor();
+        executor.spawn(async move { crate::url_scheme::register(&scheme) })
     }
 
     fn perform_dock_menu_action(&self, action: usize) {

@@ -26,6 +26,8 @@ mod system_notifications;
 #[cfg(target_os = "windows")]
 mod system_settings;
 #[cfg(target_os = "windows")]
+mod url_scheme;
+#[cfg(target_os = "windows")]
 mod util;
 #[cfg(target_os = "windows")]
 mod vsync;
